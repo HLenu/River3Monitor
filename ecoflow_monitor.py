@@ -995,6 +995,7 @@ class AppSource:
         self._lock = threading.Lock()
         self._new_data = threading.Event()
         self._last_get = 0.0
+        self._read_sequence = 0
 
     # -- 主题 --------------------------------------------------------------
     @property
@@ -1103,6 +1104,7 @@ class AppSource:
         with self._lock:
             self._new_data.clear()
             now = time.monotonic()
+            self._read_sequence = self.decoded_count
             snapshot = {key: value for key, value in self.latest.items()
                         if now - self._field_received_at[key] <= 30.0}
         if not snapshot:
@@ -1220,6 +1222,7 @@ class BleSource:
         self.telemetry: dict = {}
         self._field_received_at: dict[str, float] = {}
         self._sample_sequence = 0
+        self._read_sequence = 0
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.thread: threading.Thread | None = None
@@ -1318,6 +1321,7 @@ class BleSource:
         stale = 30.0
         with self.lock:
             now = time.monotonic()
+            self._read_sequence = self._sample_sequence
             snapshot = {key: value for key, value in self.telemetry.items()
                         if key in self._field_received_at
                         and now - self._field_received_at[key] <= stale}
@@ -1990,7 +1994,7 @@ class Machine:
         return cur >= start or cur < end  # 跨零点
 
     # -- 主入口 ------------------------------------------------------------
-    def feed(self, metrics: Metrics | None, ts: float | None = None) -> list[Notice]:
+    def feed(self, metrics: Metrics | None, ts: float | None = None, *, fresh: bool = True) -> list[Notice]:
         ts = time.time() if ts is None else ts
         if metrics is None:
             return self._feed_failure(ts)
@@ -2003,6 +2007,7 @@ class Machine:
             float(self.cfg.get("monitor.ac_power_threshold", 5)),
         )
         if observed is GridState.UNKNOWN:
+            self._reset_pending()
             if self.grid_on is GridState.UNKNOWN:
                 self._no_field_warned = True  # 刚启动时数据还没到齐，属正常
             elif not getattr(self, "_no_field_warned", False):
@@ -2010,6 +2015,8 @@ class Machine:
                 self._no_field_warned = True
             return []
         self._no_field_warned = False
+        if not fresh:
+            return []
 
         notices: list[Notice] = []
         if self.grid_on is GridState.UNKNOWN:  # 首次明确采样：只记录状态，不推送
@@ -2207,7 +2214,12 @@ class Machine:
         return notices
 
     # -- 取数失败 ----------------------------------------------------------
+    def _reset_pending(self) -> None:
+        self.pending = 0
+        self.pending_value = GridState.UNKNOWN
+
     def _feed_failure(self, ts: float) -> list[Notice]:
+        self._reset_pending()
         self.offline_streak += 1
         limit = int(self.cfg.get("monitor.notify_device_offline_after", 5) or 0)
         if limit <= 0 or self.offline_streak < limit or self.offline_alerted:
@@ -2929,6 +2941,7 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
     public_client: EcoFlowClient | None = None
     heartbeat: HeartbeatListener | None = None
     ble_source: BleSource | None = None
+    sample_token: tuple | None = None  # 只在进程内部传递快照序号，不加入设备数据
     sn = cfg.device_sn
 
     hb_enabled = bool(cfg.get("heartbeat.enabled", False)) or source == "heartbeat"
@@ -2961,6 +2974,7 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
         fallback: dict = {"app": None, "tried": False, "deadline": time.time() + 60}
 
         def cloud_reader() -> dict | None:
+            nonlocal sample_token
             if fallback["app"] is None and not fallback["tried"]:
                 fallback["tried"] = True
                 log("蓝牙通道 60 秒没有数据 → 改用 App 云端通道（蓝牙仍在后台重连）", "WARN")
@@ -2973,11 +2987,16 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
                     return None
             if fallback["app"] is None:
                 return None
-            return fallback["app"].read(wait=5)
+            data = fallback["app"].read(wait=5)
+            sample_token = ("app", id(fallback["app"]), fallback["app"]._read_sequence)
+            return data
 
         def read_fn() -> dict | None:
+            nonlocal sample_token
+            sample_token = None
             data = ble_source.read()
             if data:
+                sample_token = ("ble", id(ble_source), ble_source._read_sequence)
                 return data
             if allow_fallback and time.time() > fallback["deadline"]:
                 return cloud_reader()
@@ -3029,7 +3048,10 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
         name = f"睿3 ({sn})"
 
         def read_fn() -> dict | None:
-            return app_source.read(wait=min(interval, 10))  # type: ignore[union-attr]
+            nonlocal sample_token
+            data = app_source.read(wait=min(interval, 10))  # type: ignore[union-attr]
+            sample_token = ("app", id(app_source), app_source._read_sequence)
+            return data
 
     elif source == "public":
         require_credentials(cfg)
@@ -3083,6 +3105,7 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
     failures = 0
     cached: dict | None = None
     last_read = 0.0
+    last_sample_sequences: dict[tuple, int] = {}
     is_hb_only = source == "heartbeat"
     # 有心跳时每秒判一次（秒级停电告警）；云端数据该多久读一次还是多久读一次
     tick = 1.0 if (heartbeat is not None or is_hb_only) else interval
@@ -3118,12 +3141,19 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
     while True:
         loop_started = time.time()
         did_read = is_hb_only or (loop_started - last_read >= interval)
+        fresh_sample = False
         if did_read:
             last_read = loop_started
             try:
                 raw = read_fn()
                 if raw:
                     cached = raw
+                    if sample_token is None:
+                        fresh_sample = True  # 同步读取的成功结果是一份新的采样
+                    else:
+                        source_key, sequence = sample_token[:2], sample_token[2]
+                        fresh_sample = sequence != last_sample_sequences.get(source_key)
+                        last_sample_sequences[source_key] = sequence
                     failures = 0
                 else:
                     failures += 1
@@ -3162,17 +3192,18 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
                         "WARN" if not hb_state else "INFO",
                     )
                 metrics.ac_line = hb_state
+                fresh_sample = True  # 每秒重新检查到的心跳结论，不是复用云端采样
                 hb_override_count += 1
 
         try:
             if metrics is not None:
-                notices = machine.feed(metrics, loop_started)
+                notices = machine.feed(metrics, loop_started, fresh=fresh_sample)
             elif did_read and cached is None:
                 notices = machine.feed(None, loop_started)
             else:
                 notices = []
             # 历史落盘 + 局域网状态页数据（只在实际拿到采样时更新）
-            if metrics is not None and did_read:
+            if metrics is not None and did_read and fresh_sample:
                 # 剩余时间统一用「按当前负载自算」的值：设备自报字段在充电/空闲时是残值，
                 # 会让界面显示成 80 小时这种离谱数字（遥测行与 history.csv 都按这个口径）。
                 remain_minutes = estimate_runtime_minutes(
@@ -3186,7 +3217,7 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
                 if bus is not None:
                     bus.update(machine, metrics, source, name)
             # 低电量自动安全关机
-            if metrics is not None:
+            if metrics is not None and fresh_sample:
                 guard_notice = guard.check(metrics, machine.grid_on)
                 if guard_notice is not None:
                     notices.append(guard_notice)
@@ -3215,15 +3246,23 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
                     log(f"[{ctx['name']}] 读取失败：{exc}", "WARN")
                     extra_raw = None
                 if not extra_raw:
+                    ctx["machine"]._reset_pending()
                     continue
                 ex_metrics = extract_metrics(extra_raw)
-                history.append_sample(
-                    cfg.base_dir, cfg, ctx["name"], ctx["source"], grid_wire_value(ctx["machine"].grid_on),
-                    ex_metrics.soc, ex_metrics.out_w or ex_metrics.ac_in_w,
-                    ex_metrics.in_sum_w or ex_metrics.ac_in_w, ex_metrics.remain_min,
-                    (ex_metrics.raw or {}).get("bms_max_cell_temp"),
-                )
-                for n in ctx["machine"].feed(ex_metrics, loop_started):
+                if not ex_metrics.used_keys:
+                    ctx["machine"]._reset_pending()
+                    continue
+                sequence = ctx["sequence"]() if ctx.get("sequence") else None
+                extra_fresh = sequence is None or sequence != ctx.get("last_sequence")
+                ctx["last_sequence"] = sequence
+                if extra_fresh:
+                    history.append_sample(
+                        cfg.base_dir, cfg, ctx["name"], ctx["source"], grid_wire_value(ctx["machine"].grid_on),
+                        ex_metrics.soc, ex_metrics.out_w or ex_metrics.ac_in_w,
+                        ex_metrics.in_sum_w or ex_metrics.ac_in_w, ex_metrics.remain_min,
+                        (ex_metrics.raw or {}).get("bms_max_cell_temp"),
+                    )
+                for n in ctx["machine"].feed(ex_metrics, loop_started, fresh=extra_fresh):
                     n.title = f"[{ctx['name']}] {n.title}"
                     try:
                         pusher.send(n)
@@ -3652,10 +3691,12 @@ def setup_extra_device(cfg: Config, entry: dict, log: Logger) -> dict | None:
         return None
     timeout = int(cfg.get("monitor.http_timeout", 20))
     closer = None
+    sequence = None
     if source == "app":
         app = AppSource(cfg, log, sn, ProtoDecoder(load_fieldmap(cfg.base_dir)))
         app.start()
         reader = lambda: app.read(wait=5)
+        sequence = lambda: app._read_sequence
         closer = app.close
     else:
         client = EcoFlowClient(cfg.host, cfg.access_key, cfg.secret_key, timeout)
@@ -3664,7 +3705,7 @@ def setup_extra_device(cfg: Config, entry: dict, log: Logger) -> dict | None:
     machine.device_name = name
     log(f"已加入额外设备：{name}（{source}，SN {sn}）")
     return {"name": name, "sn": sn, "source": source, "read": reader,
-            "machine": machine, "close": closer}
+            "machine": machine, "close": closer, "sequence": sequence, "last_sequence": None}
 
 
 def cmd_history(cfg: Config, log: Logger, args) -> int:
