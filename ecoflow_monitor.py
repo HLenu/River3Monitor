@@ -523,7 +523,9 @@ def flatten_quota(data, sn: str) -> dict:
 
 
 class MqttError(Exception):
-    pass
+    def __init__(self, message: str = "", *, return_code: int | None = None):
+        super().__init__(message)
+        self.return_code = return_code
 
 
 # 报文类型（已右移 4 位后的值）
@@ -566,6 +568,7 @@ class MqttClient:
         on_message=None,
         log=None,
         tls_insecure: bool = False,
+        on_auth_failure=None,
     ):
         self.host = host
         self.port = int(port)
@@ -577,6 +580,7 @@ class MqttClient:
         self.on_message = on_message
         self.log = log or (lambda *a, **k: None)
         self.tls_insecure = tls_insecure
+        self.on_auth_failure = on_auth_failure
 
         self._sock: socket.socket | None = None
         self._lock = threading.RLock()  # 可重入：connect() 持锁期间还会调用 _send()
@@ -654,7 +658,8 @@ class MqttClient:
                     4: "用户名或密码错误",
                     5: "未授权",
                 }
-                raise MqttError(f"MQTT 连接被拒绝：{codes.get(ack[1], ack[1])}")
+                self._close_socket()
+                raise MqttError(f"MQTT 连接被拒绝：{codes.get(ack[1], ack[1])}", return_code=ack[1])
             try:
                 for topic, qos in self._subscriptions:
                     self._subscribe_locked(topic, qos, timeout)
@@ -848,6 +853,12 @@ class MqttClient:
                 if self.connected:
                     self.log(f"MQTT 连接中断：{exc}，{backoff} 秒后重连", "WARN")
                 self._close_socket()
+                if (isinstance(exc, MqttError) and exc.return_code in (4, 5)
+                        and self.on_auth_failure is not None and not self._stop.is_set()):
+                    try:
+                        self.on_auth_failure()
+                    except Exception as refresh_exc:
+                        self.log(f"刷新 MQTT 凭证失败：{refresh_exc}", "WARN")
                 self._stop.wait(backoff)
                 backoff = min(backoff * 2, 60)
         self._reader_running = False
@@ -1034,6 +1045,7 @@ class AppSource:
         self._new_data = threading.Event()
         self._last_get = 0.0
         self._read_sequence = 0
+        self._next_credential_refresh = 0.0
 
     # -- 主题 --------------------------------------------------------------
     @property
@@ -1064,13 +1076,7 @@ class AppSource:
         kind = "邮箱" if "@" in self.cfg.app_email else f"手机号(+{self.cfg.app_area_code})"
         self.log(f"登录成功（{kind}）：{self.client.user_name or self.cfg.app_email}（userId {self.client.user_id}）")
         cert = self.client.certification()
-        try:
-            url = str(cert["url"])
-            port = int(cert["port"])
-            username = str(cert["certificateAccount"])
-            password = str(cert["certificatePassword"])
-        except KeyError as exc:
-            raise ApiError(f"MQTT 凭证缺少字段 {exc}：{str(cert)[:200]}") from exc
+        url, port, username, password = self._mqtt_credentials(cert)
         client_id = f"ANDROID_{uuid_hex().upper()}_{self.client.user_id}"
         self.log(f"获取到 MQTT 凭证：{url}:{port}")
         self.mqtt = MqttClient(
@@ -1082,6 +1088,7 @@ class AppSource:
             use_tls=port != 1883,
             on_message=self._on_message,
             log=self.log,
+            on_auth_failure=self._refresh_credentials,
         )
         # 先同步连接并订阅（此时还没有读取线程，避免两个线程抢同一个 socket 的包），
         # 之后再启动读取线程负责收数据与断线重连。
@@ -1094,6 +1101,49 @@ class AppSource:
         self.mqtt.subscribe(self.topic_get_reply(), 0)
         self.log(f"已订阅：{self.topic_property} 和 get_reply")
         self.mqtt.start()
+
+    @staticmethod
+    def _mqtt_credentials(cert: dict) -> tuple[str, int, str, str]:
+        try:
+            values = (cert["url"], cert["port"], cert["certificateAccount"], cert["certificatePassword"])
+            if any(value is None for value in values):
+                raise ValueError("空凭证字段")
+            host, port, username, password = str(values[0]), int(values[1]), str(values[2]), str(values[3])
+            if not host or not username or not password or not 1 <= port <= 65535:
+                raise ValueError("无效凭证字段")
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ApiError("MQTT 凭证字段缺失或格式无效") from exc
+        return host, port, username, password
+
+    def _refresh_credentials(self) -> None:
+        """认证被明确拒绝后续期；失败不覆盖当前登录与 MQTT 凭证。"""
+        mqtt, old_client = self.mqtt, self.client
+        if mqtt is None or old_client is None or mqtt._stop.is_set():
+            return
+        now = time.monotonic()
+        if now < self._next_credential_refresh:
+            return
+        self._next_credential_refresh = now + 60.0
+        _, _, area = normalize_login_identity(self.cfg.app_email, self.cfg.app_area_code)
+        refreshed = EcoFlowAppClient(
+            self.cfg.app_host, self.cfg.app_email, self.cfg.app_password,
+            int(self.cfg.get("monitor.http_timeout", 20)), area,
+        )
+        self.log("MQTT 认证失效，尝试重新登录并获取凭证", "WARN")
+        refreshed.login()
+        if mqtt._stop.is_set():
+            return
+        if refreshed.user_id != old_client.user_id:
+            raise ApiError("续期登录身份发生变化，保留原通道；请重新启动监控")
+        host, port, username, password = self._mqtt_credentials(refreshed.certification())
+        with mqtt._lock:
+            if mqtt._stop.is_set() or self.mqtt is not mqtt:
+                return
+            mqtt.host, mqtt.port = host, port
+            mqtt.username, mqtt.password = username, password
+            mqtt.use_tls = port != 1883
+            self.client = refreshed
+        self.log("MQTT 凭证已更新，使用现有订阅重连")
 
     def _on_message(self, topic: str, payload: bytes) -> None:
         self.raw_count += 1
