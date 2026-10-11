@@ -1,0 +1,29 @@
+# Local configuration, credentials and runtime data
+/config*.toml
+!/config.example.toml
+/config.toml.*
+/logs/
+/state/
+/work*/
+*.log
+*.csv
+*.bak
+*.bak.*
+*.pem
+*.key
+
+# Python environments and caches
+__pycache__/
+*.py[cod]
+.venv*/
+venv/
+.pytest_cache/
+
+# Build outputs and downloaded build tools
+/dist/
+/build/_work/
+/build/River3Monitor/
+/build/innosetup*.exe
+/build/languages/
+/.rc-*/
+*.exe
