@@ -1637,6 +1637,32 @@ def grid_wire_value(state: bool | GridState) -> bool | None:
     return state if isinstance(state, bool) else None
 
 
+def status_line(metrics: Metrics | None, grid: bool | GridState, *,
+                ts: float, source: str, fresh: bool) -> str:
+    """版本 1 的当前状态协议；不包含历史或诊断原始数据。"""
+    return json.dumps({
+        "type": "river3_status",
+        "version": 1,
+        "ts": ts,
+        "source": {"ble": "ble", "app": "cloud", "public": "cloud",
+                   "cloud": "cloud", "local": "local", "heartbeat": "local"}[source],
+        "grid": "online" if grid is True else "offline" if grid is False else "unknown",
+        "fresh": fresh,
+        "soc": metrics.soc if metrics is not None else None,
+        "out_w": metrics.out_w if metrics is not None else None,
+        "in_w": (metrics.ac_in_w if metrics.ac_in_w is not None else metrics.in_sum_w)
+                if metrics is not None else None,
+    }, allow_nan=False, separators=(",", ":"))
+
+
+def emit_status_line(line: str) -> None:
+    """输出协议行；管道关闭不能中断监控。"""
+    try:
+        print(line, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 @dataclasses.dataclass
 class Metrics:
     soc: float | None = None
@@ -3302,6 +3328,25 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
                 f"采样：市电={grid_text} 电量={metrics.soc} "
                 f"AC压={metrics.ac_in_vol} AC功率={metrics.ac_in_w} 状态={metrics.chg_state}"
             )
+
+        # 仅序列化现有判定：未知采样显示 unknown，明确采样沿用已确认状态。
+        try:
+            reported_grid = GridState.UNKNOWN
+            if metrics is not None:
+                observed = metrics.grid_on(
+                    str(cfg.get("monitor.grid_rule", "auto")).lower(),
+                    float(cfg.get("monitor.ac_vol_threshold", 100)),
+                    float(cfg.get("monitor.ac_power_threshold", 5)),
+                )
+                if observed is not GridState.UNKNOWN:
+                    reported_grid = machine.grid_on
+            emit_status_line(status_line(
+                metrics, reported_grid, ts=loop_started,
+                source=sample_token[0] if sample_token is not None else source,
+                fresh=metrics is not None and fresh_sample,
+            ))
+        except (TypeError, ValueError, OverflowError) as exc:
+            log(f"状态协议输出失败：{exc}", "WARN")
 
         try:
             time.sleep(tick)
