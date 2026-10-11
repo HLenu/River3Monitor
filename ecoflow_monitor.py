@@ -2391,11 +2391,14 @@ def http_post_json(url: str, payload: dict, timeout: int = 15, headers: dict | N
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", "replace")
-        return True, body[:300]
+        if not 200 <= resp.status < 300:
+            return False, f"REJECTED: HTTP {resp.status}"
+        return True, body
     except urllib.error.HTTPError as exc:
-        return False, f"HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:200]}"
+        exc.close()
+        return False, f"REJECTED: HTTP {exc.code}"
     except Exception as exc:
-        return False, str(exc)
+        return False, f"UNKNOWN: 网络请求结果未确认（{type(exc).__name__}）"
 
 
 def http_post_form(url: str, fields: dict, timeout: int = 15) -> tuple[bool, str]:
@@ -2406,11 +2409,96 @@ def http_post_form(url: str, fields: dict, timeout: int = 15) -> tuple[bool, str
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", "replace")
-        return True, body[:300]
+        if not 200 <= resp.status < 300:
+            return False, f"REJECTED: HTTP {resp.status}"
+        return True, body
     except urllib.error.HTTPError as exc:
-        return False, f"HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:200]}"
+        exc.close()
+        return False, f"REJECTED: HTTP {exc.code}"
     except Exception as exc:
-        return False, str(exc)
+        return False, f"UNKNOWN: 网络请求结果未确认（{type(exc).__name__}）"
+
+
+def notification_result(channel: str, body: str) -> tuple[bool, str]:
+    """确认接口受理结果；保持现有 (bool, str) 渠道接口，不宣称最终送达。"""
+    accepted = (True, "ACCEPTED: 服务端已受理，最终送达未确认")
+    generic = (True, "ACCEPTED: HTTP 已受理，业务结果未确认")
+    if not body.strip():
+        return generic if channel == "webhook" else (False, "UNKNOWN: 响应为空")
+    def invalid_constant(value):
+        raise ValueError("非法 JSON 常量")
+
+    try:
+        response = json.loads(body, parse_constant=invalid_constant)
+    except (ValueError, TypeError):
+        return False, "UNKNOWN: 响应不是合法 JSON"
+    if not isinstance(response, dict):
+        return False, "UNKNOWN: 响应不是 JSON 对象"
+
+    # 明确拒绝优先，不能被同一响应里的成功字段覆盖。
+    malformed = False
+    for key in ("ok", "success"):
+        if key in response:
+            if response[key] is False:
+                return False, f"REJECTED: {key}=false"
+            malformed |= type(response[key]) is not bool
+    if response.get("error") not in (None, "", False, 0, {}, []):
+        return False, "REJECTED: 响应包含 error"
+    for key in ("errcode", "errno", "error_code", "StatusCode"):
+        if key in response:
+            value = response[key]
+            if type(value) is int:
+                if value != 0:
+                    return False, f"REJECTED: {key}={value}"
+            else:
+                malformed = True
+    if malformed:
+        return False, "UNKNOWN: 业务结果字段格式异常"
+
+    if channel == "webhook":
+        if "code" in response:
+            value = response["code"]
+            if type(value) is not int:
+                return False, "UNKNOWN: code 格式异常"
+            if value != 0 and not 200 <= value < 300:
+                return False, f"REJECTED: code={value}"
+        if str(response.get("status", "")).lower() in ("error", "failed", "failure", "rejected"):
+            return False, "REJECTED: status 表示失败"
+        return generic
+
+    if channel == "telegram":
+        if response.get("ok") is True:
+            result = response.get("result")
+            if isinstance(result, dict) and type(result.get("message_id")) is int:
+                return accepted
+        return False, "UNKNOWN: 缺少 Telegram 消息确认"
+    if channel == "ntfy":
+        if (response.get("event") == "message" and isinstance(response.get("id"), str)
+                and response["id"] and isinstance(response.get("topic"), str) and response["topic"]):
+            return accepted
+        return False, "UNKNOWN: 缺少 ntfy 消息确认"
+
+    if channel in ("wecom", "dingtalk"):
+        key, expected = "errcode", 0
+    elif channel == "feishu":
+        key, expected = ("code" if "code" in response else "StatusCode"), 0
+    elif channel == "serverchan":
+        key, expected = "code", 0
+        detail = response.get("data")
+        if isinstance(detail, dict) and "errno" in detail:
+            if type(detail["errno"]) is not int:
+                return False, "UNKNOWN: Server酱 errno 格式异常"
+            if detail["errno"] != 0:
+                return False, f"REJECTED: errno={detail['errno']}"
+    elif channel in ("pushplus", "bark"):
+        key, expected = "code", 200
+    else:
+        return False, "UNKNOWN: 未定义渠道响应校验"
+    if type(response.get(key)) is not int:
+        return False, f"UNKNOWN: 缺少有效 {key}"
+    if response[key] != expected:
+        return False, f"REJECTED: {key}={response[key]}"
+    return accepted
 
 
 TOAST_PS = r"""
@@ -2460,12 +2548,27 @@ class Pusher:
         results: dict[str, str] = {}
         for channel in self.cfg.channels:
             ok, info = self._send_one(channel, notice)
-            results[channel] = ("ok" if ok else "失败: " + info)
-            level = "INFO" if ok else "WARN"
-            self.log(f"推送[{channel}] {'成功' if ok else '失败'}：{notice.title}" + ("" if ok else f"（{info}）"), level)
+            results[channel] = self._report_result(channel, notice, ok, info)
         return results
 
+    def _report_result(self, channel: str, notice: Notice, ok: bool, info: str) -> str:
+        if ok:
+            label = "已接收" if info.startswith("ACCEPTED:") else "成功"
+        else:
+            label = "结果未知" if info.startswith("UNKNOWN:") else "失败"
+        detail = "" if info == "ok" else f"（{info}）"
+        self.log(f"推送[{channel}] {label}：{notice.title}{detail}", "INFO" if ok else "WARN")
+        return "ok" if ok else "失败: " + info
+
     def _send_one(self, channel: str, notice: Notice) -> tuple[bool, str]:
+        def post_json(*args, **kwargs):
+            ok, info = http_post_json(*args, **kwargs)
+            return notification_result(channel, info) if ok else (ok, info)
+
+        def post_form(*args, **kwargs):
+            ok, info = http_post_form(*args, **kwargs)
+            return notification_result(channel, info) if ok else (ok, info)
+
         title, body = notice.title, notice.body
         try:
             if channel == "console":
@@ -2476,7 +2579,7 @@ class Pusher:
                 hook = self.cfg.get("push.wecom.webhook", "")
                 if not hook:
                     return False, "未配置 push.wecom.webhook"
-                return http_post_json(hook, {"msgtype": "text", "text": {"content": f"{title}\n{body}"}})
+                return post_json(hook, {"msgtype": "text", "text": {"content": f"{title}\n{body}"}})
 
             if channel == "dingtalk":
                 hook = self.cfg.get("push.dingtalk.webhook", "")
@@ -2484,19 +2587,19 @@ class Pusher:
                     return False, "未配置 push.dingtalk.webhook"
                 keyword = str(self.cfg.get("push.dingtalk.keyword", "") or "")
                 text = f"{keyword} {title}\n{body}".strip()
-                return http_post_json(hook, {"msgtype": "text", "text": {"content": text}})
+                return post_json(hook, {"msgtype": "text", "text": {"content": text}})
 
             if channel == "feishu":
                 hook = self.cfg.get("push.feishu.webhook", "")
                 if not hook:
                     return False, "未配置 push.feishu.webhook"
-                return http_post_json(hook, {"msg_type": "text", "content": {"text": f"{title}\n{body}"}})
+                return post_json(hook, {"msg_type": "text", "content": {"text": f"{title}\n{body}"}})
 
             if channel == "serverchan":
                 key = self.cfg.get("push.serverchan.sendkey", "")
                 if not key:
                     return False, "未配置 push.serverchan.sendkey"
-                return http_post_form(
+                return post_form(
                     f"https://sctapi.ftqq.com/{key}.send", {"title": title, "desp": body}
                 )
 
@@ -2504,7 +2607,7 @@ class Pusher:
                 token = self.cfg.get("push.pushplus.token", "")
                 if not token:
                     return False, "未配置 push.pushplus.token"
-                return http_post_json(
+                return post_json(
                     "https://www.pushplus.plus/send",
                     {"token": token, "title": title, "content": body, "template": "txt"},
                 )
@@ -2521,7 +2624,7 @@ class Pusher:
                     "level": self.cfg.get("push.bark.level", "timeSensitive"),
                     "group": "睿3监控",
                 }
-                return http_post_json(f"{server}/{key}", payload)
+                return post_json(f"{server}/{key}", payload)
 
             if channel == "ntfy":
                 server = str(self.cfg.get("push.ntfy.server", "https://ntfy.sh")).rstrip("/")
@@ -2533,7 +2636,7 @@ class Pusher:
                 token = self.cfg.get("push.ntfy.token", "")
                 if token:
                     headers["Authorization"] = f"Bearer {token}"
-                return http_post_json(
+                return post_json(
                     server,
                     {
                         "topic": topic,
@@ -2550,7 +2653,7 @@ class Pusher:
                 chat_id = self.cfg.get("push.telegram.chat_id", "")
                 if not token or not chat_id:
                     return False, "未配置 push.telegram"
-                return http_post_json(
+                return post_json(
                     f"https://api.telegram.org/bot{token}/sendMessage",
                     {"chat_id": chat_id, "text": f"{title}\n{body}"},
                 )
@@ -2562,7 +2665,7 @@ class Pusher:
                 url = self.cfg.get("push.webhook.url", "")
                 if not url:
                     return False, "未配置 push.webhook.url"
-                return http_post_json(
+                return post_json(
                     url,
                     {"source": "ecoflow-river3-monitor", "kind": notice.kind, "title": title, "text": body},
                 )
@@ -2614,7 +2717,9 @@ class Pusher:
             with server:
                 if username:
                     server.login(username, password)
-                server.send_message(msg)
+                refused = server.send_message(msg)
+                if refused:
+                    return False, "REJECTED: SMTP 未接受全部收件人"
         except smtplib.SMTPAuthenticationError as exc:
             return False, (
                 f"认证失败（{exc.smtp_code}）：国内邮箱通常要用「授权码」而不是登录密码；"
@@ -2622,7 +2727,7 @@ class Pusher:
             )
         except Exception as exc:
             return False, f"{type(exc).__name__}: {exc}"
-        return True, f"已发送到 {', '.join(recipients)}"
+        return True, "ACCEPTED: SMTP 已受理，最终送达未确认"
 
 
 # --------------------------------------------------------------------------------------
@@ -3038,7 +3143,7 @@ def cmd_test_notify(cfg: Config, log: Logger, args) -> int:
     )
     results = Pusher(cfg, log).send(notice)
     failed = [k for k, v in results.items() if v != "ok"]
-    log(f"完成：成功 {len(results) - len(failed)} 个，失败 {len(failed)} 个" + (f"（{failed}）" if failed else ""))
+    log(f"完成：已受理/完成 {len(results) - len(failed)} 个，未确认或失败 {len(failed)} 个" + (f"（{failed}）" if failed else ""))
     return 1 if failed and len(failed) == len(results) else 0
 
 
