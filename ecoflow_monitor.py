@@ -2997,19 +2997,31 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
         name = f"睿3 蓝牙直读 ({cfg.device_sn})"
         # auto 模式下允许回退云端：蓝牙 60 秒还拿不到数据，就切到 App 云端通道
         allow_fallback = cfg.source == "auto" and bool(cfg.app_email and cfg.app_password)
-        fallback: dict = {"app": None, "tried": False, "deadline": time.time() + 60}
+        fallback: dict = {"app": None, "retry_at": 0.0, "backoff": 5.0,
+                          "deadline": time.time() + 60}
 
         def cloud_reader() -> dict | None:
             nonlocal sample_token
-            if fallback["app"] is None and not fallback["tried"]:
-                fallback["tried"] = True
-                log("蓝牙通道 60 秒没有数据 → 改用 App 云端通道（蓝牙仍在后台重连）", "WARN")
+            if fallback["app"] is None:
+                if time.monotonic() < fallback["retry_at"]:
+                    return None
+                log("尝试启动 App 云端回退通道（蓝牙仍在后台重连）", "WARN")
+                app = None
                 try:
                     app = AppSource(cfg, log, cfg.device_sn, ProtoDecoder(load_fieldmap(cfg.base_dir)))
                     app.start()
                     fallback["app"] = app
+                    fallback["backoff"] = 5.0
                 except Exception as exc:
-                    log(f"云端通道也没起来：{exc}", "WARN")
+                    if app is not None:
+                        try:
+                            app.close()
+                        except Exception as cleanup_exc:
+                            log(f"云端失败实例清理失败：{cleanup_exc}", "WARN")
+                    delay = fallback["backoff"]
+                    fallback["retry_at"] = time.monotonic() + delay
+                    fallback["backoff"] = min(delay * 2, 120.0)
+                    log(f"云端通道启动失败：{exc}；{delay:g} 秒后可重试", "WARN")
                     return None
             if fallback["app"] is None:
                 return None
