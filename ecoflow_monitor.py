@@ -1648,6 +1648,8 @@ class Metrics:
         """
         if self.ac_line is not None:  # 本机 USB-UPS 直读最可靠，优先
             return bool(self.ac_line)
+        if rule == "ac_vol":
+            return self.ac_in_vol >= ac_vol_threshold if self.ac_in_vol is not None else None
 
         power_known = self.ac_in_w is not None or self.in_sum_w is not None
         power = self.ac_in_w if self.ac_in_w is not None else self.in_sum_w
