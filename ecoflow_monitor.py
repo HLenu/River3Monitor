@@ -1959,7 +1959,7 @@ class Notice:
 
 
 class SafetyGuard:
-    """低电量自动安全关机：到点前先推送提醒，再执行带倒计时的关机（可取消）。
+    """低电量自动安全关机：新鲜采样明确停电时执行带倒计时的关机，并报告结果。
 
     默认关闭。开启后只在「停电中且电量跌破阈值」时触发一次，
     执行的是系统自带关机命令（`shutdown /s /t 60`），期间随时可用
@@ -1975,8 +1975,8 @@ class SafetyGuard:
         self.grace = max(10, int(cfg.get("safety.grace_seconds", 60)))
         self.triggered = False
 
-    def check(self, metrics: Metrics, grid_on: bool | GridState) -> Notice | None:
-        if not self.enabled or self.triggered or metrics.soc is None:
+    def check(self, metrics: Metrics, grid_on: bool | GridState, *, fresh: bool = True) -> Notice | None:
+        if not fresh or not self.enabled or self.triggered or metrics.soc is None:
             return None
         if grid_on is GridState.UNKNOWN:
             return None
@@ -1985,21 +1985,33 @@ class SafetyGuard:
             float(self.cfg.get("monitor.ac_vol_threshold", 100)),
             float(self.cfg.get("monitor.ac_power_threshold", 5)),
         )
-        if observed is GridState.UNKNOWN:  # 不能沿用上次确认的停电状态执行关机
+        if observed is not False:  # 新鲜采样必须明确停电，不能沿用上次确认的停电状态
             return None
         if self.only_on_outage and grid_on is not False:
             return None
         if float(metrics.soc) > self.threshold:
             return None
 
-        self.triggered = True
-        template = str(self.cfg.get("safety.command", "") or "")
-        command = template.format(seconds=self.grace) if template else (
-            f'shutdown /s /t {self.grace} /c "RIVER 3 battery low ({metrics.soc:.0f}%)"'
-        )
-        ok, info = self._run(command)
+        command = ""
+        try:
+            template = str(self.cfg.get("safety.command", "") or "")
+            command = template.format(seconds=self.grace) if template else (
+                f'shutdown /s /t {self.grace} /c "RIVER 3 battery low ({metrics.soc:.0f}%)"'
+            )
+            self.triggered = True  # 执行期间抑制重复调用，只有执行成功才保持锁定。
+            ok, info = self._run(command)
+        except Exception as exc:
+            ok, info = False, f"{type(exc).__name__}: {exc}"
+        self.triggered = bool(ok)
         state = "已执行" if ok else f"执行失败（{info}）"
         self.log(f"低电量安全关机：{state} → {command}", "WARN" if ok else "ERROR")
+        if not ok:
+            return Notice(
+                "shutdown", "⏻ 低电量安全关机执行失败",
+                f"{script_name()}\n剩余电量：{metrics.soc:.0f}%（阈值 {self.threshold:g}%）\n"
+                f"关机命令执行失败：{info}\n未确认关机倒计时已启动。下一份新鲜停电采样会重新检查。",
+                urgent=True,
+            )
 
         body = (
             f"{script_name()}\n"
@@ -3609,7 +3621,7 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
                         bus.update(machine, metrics, source, name)
                 # 低电量自动安全关机
                 if metrics is not None and fresh_sample:
-                    guard_notice = guard.check(metrics, machine.grid_on)
+                    guard_notice = guard.check(metrics, machine.grid_on, fresh=fresh_sample)
                     if guard_notice is not None:
                         notices.append(guard_notice)
                 # 每天一份小结
