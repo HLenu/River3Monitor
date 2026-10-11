@@ -29,6 +29,7 @@ import dataclasses
 import hashlib
 import hmac
 import json
+import math
 import os
 import random
 import re
@@ -1708,7 +1709,7 @@ def extract_metrics(raw: dict) -> Metrics:
     def pick(field: str):
         # 带 msg32_2_1_ 这类嵌套前缀的键优先级最低，避免盖掉顶层同名字段
         keys = sorted(
-            (str(k) for k in raw),
+            (k for k in raw if isinstance(k, str)),
             key=lambda k: (1 if re.match(r"^msg\d+_\d+", k) else 0, len(k)),
         )
         for pattern in KEY_CANDIDATES[field]:
@@ -1718,9 +1719,21 @@ def extract_metrics(raw: dict) -> Metrics:
                     if isinstance(value, bool) or value is None:
                         continue
                     try:
-                        return real_key, float(value)
-                    except (TypeError, ValueError):
+                        value = float(value)
+                    except (TypeError, ValueError, OverflowError):
                         continue
+                    if not math.isfinite(value):
+                        continue
+                    # 已支持的 SOC 和充放电限值字段使用百分比，不能按数值大小猜单位。
+                    if field in ("soc", "max_chg_soc", "min_dsg_soc") and not 0 <= value <= 100:
+                        continue
+                    if field == "chg_state" and value not in (0, 1, 2):
+                        continue
+                    if field == "local_ac_line" and value not in (0, 1):
+                        continue
+                    if field in ("ac_in_vol", "ac_in_w", "in_sum_w", "pv_w", "remain_min", "local_battery_minutes") and value < 0:
+                        continue
+                    return real_key, value
         return None, None
 
     for field in (
@@ -1764,8 +1777,6 @@ def extract_metrics(raw: dict) -> Metrics:
         and m.remain_min <= 2400
     ):
         m.remain_min = m.remain_min / 60.0
-    if m.soc is not None and 0 < m.soc <= 1.5:
-        m.soc = m.soc * 100.0
     return m
 
 
@@ -3083,7 +3094,16 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
                 failures += 1
                 log(f"意外错误（第 {failures} 次）：{exc!r}", "ERROR")
 
-        metrics: Metrics | None = extract_metrics(cached) if cached else None
+        try:
+            metrics: Metrics | None = extract_metrics(cached) if cached else None
+            if metrics is not None and not metrics.used_keys:
+                raise ValueError("采样没有可用的数值指标")
+        except (TypeError, ValueError, OverflowError) as exc:
+            metrics = None
+            cached = None
+            if did_read:
+                failures += 1
+            log(f"采样指标无效，按读取失败处理：{exc}", "WARN")
         remain_minutes: float | None = None      # 本轮采样对应的「预计可用」，见下方 history/遥测
         # 心跳有结论时优先采用它（局域网秒级，比云端更快也更可靠）
         if metrics is not None and heartbeat is not None and not is_hb_only:
