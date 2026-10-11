@@ -960,13 +960,14 @@ class EcoFlowAppClient:
                 last_error = None
                 break
             except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", "replace")[:300] if exc.fp else ""
+                # 认证响应可能包含 Token 或 MQTT 凭据，不写入异常文本。
+                exc.close()
                 # HTTP 层错误里，5xx 才值得重试
                 if exc.code >= 500 and attempt < retries:
-                    last_error = ApiError(f"HTTP {exc.code}: {detail}", http_status=exc.code)
+                    last_error = ApiError(f"App 接口 HTTP {exc.code}（{path}）", http_status=exc.code)
                     time.sleep(2 * attempt)
                     continue
-                raise ApiError(f"HTTP {exc.code}: {detail}", http_status=exc.code) from exc
+                raise ApiError(f"App 接口 HTTP {exc.code}（{path}）", http_status=exc.code) from exc
             except Exception as exc:  # 超时/断网等
                 last_error = exc
                 if attempt < retries:
@@ -977,12 +978,12 @@ class EcoFlowAppClient:
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise ApiError(f"响应不是合法 JSON：{raw[:200]}") from exc
+            raise ApiError(f"App 接口响应不是合法 JSON（{path}）") from exc
         message = str(payload.get("message", ""))
         code = payload.get("code")
         ok = message.lower() in ("success", "") or str(code) in ("0", "200")
         if not ok or "data" not in payload:
-            raise ApiError(message or "接口返回失败", code=None if code is None else str(code))
+            raise ApiError(f"App 接口返回失败（{path}，code={code}）", code=None if code is None else str(code))
         return payload
 
     def login(self) -> dict:
@@ -999,7 +1000,7 @@ class EcoFlowAppClient:
             self.user_id = str(data["user"]["userId"])
             self.user_name = str(data["user"].get("name", ""))
         except (KeyError, TypeError) as exc:
-            raise ApiError(f"登录响应缺少字段：{exc}；原始响应 {str(payload)[:200]}") from exc
+            raise ApiError(f"登录响应缺少字段：{exc}") from exc
         return data
 
     def certification(self) -> dict:

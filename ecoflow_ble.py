@@ -567,7 +567,7 @@ class River3Ble:
 
     async def _handshake(self) -> None:
         priv, pub_raw = generate_keypair()
-        self.log(f"① 发送本机 ECDH 公钥 {pub_raw.hex()[:24]}…")
+        self.log(f"① 发送本机 ECDH 公钥（{len(pub_raw)} 字节）")
         self._reset_inbox()
         await self._write(build_enc_packet(FRAME_TYPE_COMMAND, bytes([0x01, 0x00]) + pub_raw))
 
@@ -576,7 +576,7 @@ class River3Ble:
             self.log("没收到设备公钥（超时）", "ERROR")
             return
         payload = parse_enc_packet(frame)["payload"]
-        self.log(f"② 收到设备公钥响应 {len(payload)} 字节：{payload.hex()[:32]}…")
+        self.log(f"② 收到设备公钥响应 {len(payload)} 字节")
         if len(payload) < 3:
             self.log("公钥响应过短", "ERROR")
             return
@@ -586,7 +586,7 @@ class River3Ble:
         secret = shared_secret(priv, dev_pub)
         self.session_key = secret[:16]
         self.iv = md5(secret)
-        self.log(f"   共享密钥 {secret.hex()[:32]}…（curve_num={curve_num}，公钥长度 {len(dev_pub)}）")
+        self.log(f"   ECDH 完成（curve_num={curve_num}，公钥长度 {len(dev_pub)}）")
 
         self.log("③ 请求会话密钥……")
         self._reset_inbox()
@@ -597,15 +597,15 @@ class River3Ble:
             return
         payload = parse_enc_packet(frame)["payload"]
         if payload[:1] != b"\x02":
-            self.log(f"会话密钥响应类型异常：{payload[:4].hex()}", "ERROR")
+            self.log(f"会话密钥响应类型异常：{payload[0] if payload else None}", "ERROR")
             return
         key_info = decrypt_aes_cbc(payload[1:], self.session_key, self.iv)
         if len(key_info) < 18:
-            self.log(f"会话密钥数据过短：{key_info.hex()}", "ERROR")
+            self.log(f"会话密钥数据过短：{len(key_info)} 字节", "ERROR")
             return
         srand, seed = key_info[:16], key_info[16:18]
         self.session_key = generate_session_key(load_keydata(), seed, srand)
-        self.log(f"④ 会话密钥已生成（seed={seed.hex()}）")
+        self.log("④ 会话密钥已生成")
 
         self.log("⑤ 查询认证状态（只读，不绑定）……")
         self._reset_inbox()
@@ -628,7 +628,7 @@ class River3Ble:
             return
 
         payload = auth_payload(self.user_id, self.serial)
-        self.log(f"⑥ 提交认证哈希 {payload.decode()}（userId={self.user_id}）")
+        self.log("⑥ 提交认证请求")
         self._reset_inbox()
         await self._send_encrypted(build_packet(0x21, 0x35, 0x35, 0x86, payload))
         frame = await self._wait_enc_frame(8)
