@@ -586,6 +586,7 @@ class MqttClient:
         self._need_resub = False
         self._packet_id = 0
         self._last_tx = 0.0
+        self._ping_sent_at: float | None = None
         self._subscriptions: list[tuple[str, int]] = []
         self.connected = False
         self.messages_received = 0
@@ -641,7 +642,7 @@ class MqttClient:
             body = variable + payload
             sock.sendall(bytes([0x10]) + _mqtt_remaining_length(len(body)) + body)
             self._sock = sock
-            self._last_tx = time.time()
+            self._last_tx = time.monotonic()
             ptype, _flags, ack = self._read_packet(timeout)
             if ptype != MQTT_CONNACK or len(ack) < 2:
                 raise MqttError(f"CONNACK 异常：type={ptype:#x} body={ack!r}")
@@ -654,13 +655,18 @@ class MqttClient:
                     5: "未授权",
                 }
                 raise MqttError(f"MQTT 连接被拒绝：{codes.get(ack[1], ack[1])}")
+            try:
+                for topic, qos in self._subscriptions:
+                    self._subscribe_locked(topic, qos, timeout)
+            except Exception:
+                self._close_socket()
+                raise
             self.connected = True
-            for topic, qos in self._subscriptions:
-                self._subscribe_locked(topic, qos, timeout)
 
     # -- 读写 --------------------------------------------------------------
     def _close_socket(self) -> None:
         self.connected = False
+        self._ping_sent_at = None
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -673,7 +679,7 @@ class MqttClient:
             raise MqttError("尚未连接")
         with self._lock:
             self._sock.sendall(data)
-            self._last_tx = time.time()
+            self._last_tx = time.monotonic()
 
     def _read_exact(self, count: int, started: bool = False) -> bytes:
         assert self._sock is not None
@@ -718,13 +724,24 @@ class MqttClient:
         # 睿3 的 property 主题数据很密，实测就撞上过「SUBACK 异常：type=0x3」，
         # 直接把监控进程打死（计划任务里表现为启动即退出、LastTaskResult=1）。
         # 所以这里循环读：PUBLISH 交给 on_message 正常处理，SUBACK 才算订阅完成。
-        deadline = time.time() + max(1.0, float(timeout))
+        deadline = time.monotonic() + max(1.0, float(timeout))
         while True:
-            remaining = deadline - time.time()
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise MqttError(f"等待 SUBACK 超时（topic={topic}）")
             ptype, flags, ack = self._read_packet(remaining)
             if ptype == MQTT_SUBACK:
+                if flags != 0 or len(ack) != 3:
+                    raise MqttError("SUBACK 格式异常")
+                ack_id = struct.unpack(">H", ack[:2])[0]
+                if ack_id != packet_id:
+                    self.log(f"忽略不匹配的 SUBACK：{ack_id}，当前订阅编号 {packet_id}", "WARN")
+                    continue
+                granted = ack[2]
+                if granted == 0x80:
+                    raise MqttError(f"MQTT 订阅被拒绝（topic={topic}）")
+                if granted not in (0, 1, 2) or granted > qos:
+                    raise MqttError(f"SUBACK 返回码异常：{granted:#x}")
                 return
             self._dispatch(ptype, flags, ack)
             if ptype not in (MQTT_PUBLISH, MQTT_PUBACK, MQTT_PINGRESP):
@@ -740,7 +757,11 @@ class MqttClient:
             self._need_resub = True
             return
         with self._lock:
-            self._subscribe_locked(topic, qos, timeout)
+            try:
+                self._subscribe_locked(topic, qos, timeout)
+            except Exception:
+                self._close_socket()
+                raise
 
     def publish(self, topic: str, payload, qos: int = 0, timeout: float = 10) -> None:
         if isinstance(payload, str):
@@ -753,10 +774,30 @@ class MqttClient:
         self._send(packet)
 
     def ping(self) -> None:
-        self._send(b"\xc0\x00")
+        with self._lock:
+            if self._ping_sent_at is not None:
+                return
+            self._send(b"\xc0\x00")
+            self._ping_sent_at = self._last_tx
+
+    def _check_keepalive(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            if self._ping_sent_at is not None:
+                if now - self._ping_sent_at >= self.keepalive * 0.5:
+                    raise MqttError("PINGRESP 超时，触发重连")
+                return
+            if now - self._last_tx >= self.keepalive * 0.7:
+                self.ping()
 
     # -- 后台循环 ----------------------------------------------------------
     def _dispatch(self, ptype: int, flags: int, body: bytes) -> None:
+        if ptype == MQTT_PINGRESP:
+            if flags != 0 or body:
+                raise MqttError("PINGRESP 格式异常")
+            with self._lock:
+                self._ping_sent_at = None
+            return
         if ptype == 3:  # PUBLISH
             topic_len = struct.unpack(">H", body[:2])[0]
             topic = body[2 : 2 + topic_len].decode("utf-8", "replace")
@@ -798,14 +839,11 @@ class MqttClient:
                         except Exception as exc:
                             self.log(f"补订阅 {topic} 失败：{exc}", "WARN")
                             raise
+                self._check_keepalive()
                 ptype, flags, body = self._read_packet(2)
                 self._dispatch(ptype, flags, body)
             except socket.timeout:
-                if time.time() - self._last_tx > self.keepalive * 0.7:
-                    try:
-                        self.ping()
-                    except Exception:
-                        self._close_socket()
+                pass  # 下一轮检查独立的 PINGRESP 截止时间
             except Exception as exc:
                 if self.connected:
                     self.log(f"MQTT 连接中断：{exc}，{backoff} 秒后重连", "WARN")
