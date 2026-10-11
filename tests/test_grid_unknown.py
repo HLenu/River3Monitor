@@ -155,6 +155,7 @@ class UnknownGridTests(unittest.TestCase):
         cfg.data["ecoflow"].update(source="public", access_key="test", secret_key="test", device_sn="TEST")
         machine = monitor.Machine(cfg, Mock())
         clock = itertools.count(100, 20)
+        mono_clock = itertools.count(0, 20)
         raw = {"pow_get_ac_in": 0, "bms_chg_dsg_state": 1, "bms_batt_soc": 95, "cms_max_chg_soc": 80}
         with patch.object(monitor, "pick_device", return_value={"sn": "TEST"}), \
              patch.object(monitor.EcoFlowClient, "quota_all", return_value=raw), \
@@ -162,6 +163,7 @@ class UnknownGridTests(unittest.TestCase):
              patch.object(monitor, "save_state") as save, \
              patch.object(monitor, "Machine", return_value=machine), \
              patch.object(monitor.time, "time", side_effect=lambda: next(clock)), \
+             patch.object(monitor.time, "monotonic", side_effect=lambda: next(mono_clock)), \
              patch.object(monitor.time, "sleep", side_effect=[None] * 9 + [KeyboardInterrupt]), \
              patch.object(history, "append_sample") as write, \
              patch.object(monitor.Pusher, "send"), \

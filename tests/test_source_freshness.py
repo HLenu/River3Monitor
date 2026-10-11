@@ -111,6 +111,7 @@ class SourceFreshnessTests(unittest.TestCase):
                 readings = [{"local_battery_percent": 80, "local_ac_line": 1}, error,
                             {"local_battery_percent": 82, "local_ac_line": 1}]
                 clock = itertools.count(100, 20)
+                mono_clock = itertools.count(0, 20)
                 with patch.object(monitor, "pick_device", return_value={"sn": "TEST"}), \
                      patch.object(monitor.EcoFlowClient, "quota_all", side_effect=readings), \
                      patch.object(monitor, "load_state", return_value={}), \
@@ -118,6 +119,7 @@ class SourceFreshnessTests(unittest.TestCase):
                      patch.object(monitor, "Machine", return_value=machine), \
                      patch.object(machine, "feed", wraps=machine.feed) as feed, \
                      patch.object(monitor.time, "time", side_effect=lambda: next(clock)), \
+                     patch.object(monitor.time, "monotonic", side_effect=lambda: next(mono_clock)), \
                      patch.object(monitor.time, "sleep", side_effect=[None, None, KeyboardInterrupt]), \
                      patch.object(history, "append_sample") as write, \
                      patch.object(monitor.Pusher, "send"), \

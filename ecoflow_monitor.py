@@ -1178,13 +1178,13 @@ class AppSource:
         )
         try:
             self.mqtt.publish(self.topic_get(), payload)
-            self._last_get = time.time()
+            self._last_get = time.monotonic()
         except Exception as exc:
             self.log(f"发送刷新请求失败：{exc}", "WARN")
 
     def read(self, wait: float = 5.0) -> dict | None:
         """返回最近一次合并到的数据快照；若迟迟没有新数据则返回 None（按读取失败处理）。"""
-        if not self._new_data.is_set() and time.time() - self._last_get > 30:
+        if not self._new_data.is_set() and time.monotonic() - self._last_get > 30:
             self.request_refresh()
         self._new_data.wait(wait)
         with self._lock:
@@ -1243,7 +1243,7 @@ class HeartbeatListener:
             try:
                 data, addr = self.sock.recvfrom(512)
                 self.packets += 1
-                self.last_seen = time.time()
+                self.last_seen = time.monotonic()
                 if addr[0] != self.last_sender:
                     self.last_sender = addr[0]
                     self.log(f"收到了来自 {addr[0]} 的市电心跳")
@@ -1256,7 +1256,7 @@ class HeartbeatListener:
     def status(self) -> bool | None:
         if self.last_seen is None:
             return None  # 还没收到过任何包，无法判断（避免误报）
-        return (time.time() - self.last_seen) <= self.timeout
+        return (time.monotonic() - self.last_seen) <= self.timeout
 
     def stop(self) -> None:
         self._stop.set()
@@ -1279,10 +1279,10 @@ class HeartbeatListener:
 def heartbeat_send(host: str, port: int, seconds: float, interval: float = 1.0) -> None:
     """本机当一次「心跳发送方」，用于测试告警链路（真用时发送方要插在市电墙上）。"""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    deadline = time.time() + max(1.0, seconds)
+    deadline = time.monotonic() + max(1.0, seconds)
     sent = 0
     print(f"开始向 {host}:{port} 发心跳，持续 {seconds:g} 秒（每 {interval:g} 秒一个）……")
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         try:
             sock.sendto(f"hb {time.time():.3f}".encode(), (host, port))
             sent += 1
@@ -3093,8 +3093,8 @@ def cmd_probe(cfg: Config, log: Logger, args) -> int:
         log("启动蓝牙直读（Type 7 加密，只读，不绑定）……")
         ble_source = BleSource(cfg, log)
         ble_source.start()
-        deadline = time.time() + 60
-        while time.time() < deadline and not ble_source.telemetry:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and not ble_source.telemetry:
             time.sleep(1)
         raw = ble_source.read() or {}
         log(f"蓝牙状态：{ble_source.state}；已解出 {len(raw)} 个字段；重连次数 {ble_source.reconnects}")
@@ -3119,8 +3119,8 @@ def cmd_probe(cfg: Config, log: Logger, args) -> int:
             port = cfg.get("heartbeat.port", 9999)
             log(f"听 15 秒心跳（UDP {port}）。现在去把墙上的小设备打开，或者在本机执行：")
             log(f"    py -3 ecoflow_monitor.py heartbeat-send --host 127.0.0.1 --port {port} --seconds 20")
-            deadline = time.time() + 15
-            while time.time() < deadline:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
                 time.sleep(1)
             state = listener.status()
             if state is None:
@@ -3168,14 +3168,14 @@ def cmd_probe(cfg: Config, log: Logger, args) -> int:
                 log("排查：确认网络能访问 EcoFlow 云端；再核对账号密码与区域设置。", "ERROR")
             return 2
         log("监听真实数据中，最多等 40 秒（可在此时拔掉市电，观察字段变化）……")
-        deadline = time.time() + 40
-        while time.time() < deadline:
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
             snapshot = app.read(wait=1) or {}
             metrics_now = extract_metrics(snapshot) if snapshot else None
             # 等到「电量 + 交流输入功率」都拿到，或者超时
             if metrics_now and metrics_now.soc is not None and metrics_now.ac_in_w is not None:
                 break
-            if time.time() - app._last_get > 10:
+            if time.monotonic() - app._last_get > 10:
                 app.request_refresh()
             time.sleep(1)
         raw = app.read(wait=3) or {}
@@ -3272,8 +3272,8 @@ def cmd_dump(cfg: Config, log: Logger, args) -> int:
         app.start()
         app.request_refresh()
         log("等待设备上报（最多 30 秒）……")
-        deadline = time.time() + 30
-        while time.time() < deadline and app.decoded_count == 0:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and app.decoded_count == 0:
             time.sleep(1)
         raw = app.read(wait=3) or {}
         log(f"MQTT 消息 {app.raw_count} 条，解出 {app.decoded_count} 条")
@@ -3349,7 +3349,7 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
         # auto 模式下允许回退云端：蓝牙 60 秒还拿不到数据，就切到 App 云端通道
         allow_fallback = cfg.source == "auto" and bool(cfg.app_email and cfg.app_password)
         fallback: dict = {"app": None, "retry_at": 0.0, "backoff": 5.0,
-                          "deadline": time.time() + 60}
+                          "deadline": time.monotonic() + 60}
 
         def cloud_reader() -> dict | None:
             nonlocal sample_token
@@ -3387,7 +3387,7 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
             if data:
                 sample_token = ("ble", id(ble_source), ble_source._read_sequence)
                 return data
-            if allow_fallback and time.time() > fallback["deadline"]:
+            if allow_fallback and time.monotonic() > fallback["deadline"]:
                 return cloud_reader()
             return None
 
@@ -3494,7 +3494,7 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
 
         failures = 0
         cached: dict | None = None
-        last_read = 0.0
+        last_read: float | None = None
         last_sample_sequences: dict[tuple, int] = {}
         is_hb_only = source == "heartbeat"
         # 有心跳时每秒判一次（秒级停电告警）；云端数据该多久读一次还是多久读一次
@@ -3529,11 +3529,12 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
                 log(f"局域网状态页启动失败：{exc}", "WARN")
         _ = hb_override_count
         while True:
-            loop_started = time.time()
-            did_read = is_hb_only or (loop_started - last_read >= interval)
+            loop_started = time.time()  # 调度使用单调时钟；日历时间保留给现有状态和输出
+            loop_started_mono = time.monotonic()
+            did_read = is_hb_only or last_read is None or (loop_started_mono - last_read >= interval)
             fresh_sample = False
             if did_read:
-                last_read = loop_started
+                last_read = loop_started_mono
                 try:
                     raw = read_fn()
                     if raw:
@@ -3713,7 +3714,7 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
                 log(f"状态协议输出失败：{exc}", "WARN")
 
             try:
-                time.sleep(max(0.0, tick - max(0.0, time.time() - loop_started)))
+                time.sleep(max(0.0, tick - max(0.0, time.monotonic() - loop_started_mono)))
             except KeyboardInterrupt:
                 log("收到中断信号，退出监控")
                 if app_source is not None:

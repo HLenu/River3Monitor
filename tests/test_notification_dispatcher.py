@@ -395,6 +395,7 @@ class NotificationDispatcherTests(unittest.TestCase):
              patch.object(monitor, "load_state", return_value={}), \
              patch.object(monitor, "save_state"), \
              patch.object(monitor.time, "time", side_effect=lambda: now[0]), \
+             patch.object(monitor.time, "monotonic", side_effect=lambda: now[0]), \
              patch.object(monitor.time, "sleep", side_effect=sleep), \
              patch.object(history, "append_sample"), \
              patch.object(monitor.Pusher, "_send_one", side_effect=send), \

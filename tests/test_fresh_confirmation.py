@@ -110,6 +110,7 @@ class FreshConfirmationTests(unittest.TestCase):
              patch.object(monitor, "Machine", return_value=machine), \
              patch.object(monitor, "setup_extra_device", return_value=extra), \
              patch.object(monitor.time, "time", side_effect=lambda: now[0]), \
+             patch.object(monitor.time, "monotonic", side_effect=lambda: now[0]), \
              patch.object(monitor.time, "sleep", side_effect=sleep), \
              patch.object(history, "append_sample") as write, \
              patch.object(monitor.Pusher, "send") as send, \
