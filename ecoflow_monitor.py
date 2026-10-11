@@ -27,6 +27,7 @@ import argparse
 import base64
 import dataclasses
 import hashlib
+import heapq
 import hmac
 import json
 import math
@@ -49,6 +50,7 @@ from pathlib import Path
 
 APP_NAME = "睿3 监控"
 VERSION = "1.0.1"
+_OUTPUT_LOCK = threading.RLock()
 
 # 后台运行时不弹黑框（Windows）
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -391,24 +393,25 @@ class Logger:
 
     def __call__(self, msg: str, level: str = "INFO") -> None:
         line = f"[{now_str()}] {level:<5} {msg}"
-        try:
-            print(line, flush=True)
-        except UnicodeEncodeError:
-            # 控制台代码页不是 UTF-8 时（例如老式 GBK 控制台），降级输出，绝不让日志把监控打崩
+        with _OUTPUT_LOCK:
             try:
-                enc = getattr(sys.stdout, "encoding", None) or "utf-8"
-                print(line.encode(enc, "replace").decode(enc, "replace"), flush=True)
-            except Exception:
-                pass
-        except (OSError, ValueError):
-            # 标准输出不可用时仍继续尝试文件输出，不能中断监控。
-            pass
-        if self.file:
-            try:
-                with self.file.open("a", encoding="utf-8") as fh:
-                    fh.write(line + "\n")
+                print(line, flush=True)
+            except UnicodeEncodeError:
+                # 控制台代码页不是 UTF-8 时（例如老式 GBK 控制台），降级输出，绝不让日志把监控打崩
+                try:
+                    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+                    print(line.encode(enc, "replace").decode(enc, "replace"), flush=True)
+                except Exception:
+                    pass
             except (OSError, ValueError):
+                # 标准输出不可用时仍继续尝试文件输出，不能中断监控。
                 pass
+            if self.file:
+                try:
+                    with self.file.open("a", encoding="utf-8") as fh:
+                        fh.write(line + "\n")
+                except (OSError, ValueError):
+                    pass
 
 
 # --------------------------------------------------------------------------------------
@@ -1740,10 +1743,11 @@ def status_line(metrics: Metrics | None, grid: bool | GridState, *,
 
 def emit_status_line(line: str) -> None:
     """输出协议行；管道关闭不能中断监控。"""
-    try:
-        print(line, flush=True)
-    except (OSError, ValueError):
-        pass
+    with _OUTPUT_LOCK:
+        try:
+            print(line, flush=True)
+        except (OSError, ValueError):
+            pass
 
 
 @dataclasses.dataclass
@@ -2543,11 +2547,15 @@ class Pusher:
     def __init__(self, cfg: Config, log: Logger):
         self.cfg = cfg
         self.log = log
+        self._delivery_stop: threading.Event | None = None
 
     def send(self, notice: Notice) -> dict[str, str]:
         results: dict[str, str] = {}
         for channel in self.cfg.channels:
-            ok, info = self._send_one(channel, notice)
+            if self._delivery_stop is not None and self._delivery_stop.is_set():
+                ok, info = False, "UNKNOWN: 停止发送，尚未尝试该渠道"
+            else:
+                ok, info = self._send_one(channel, notice)
             results[channel] = self._report_result(channel, notice, ok, info)
         return results
 
@@ -2728,6 +2736,161 @@ class Pusher:
         except Exception as exc:
             return False, f"{type(exc).__name__}: {exc}"
         return True, "ACCEPTED: SMTP 已受理，最终送达未确认"
+
+
+class NotificationDispatcher:
+    """仅用于常驻监控：有界待发送队列和单一工作线程。"""
+    def __init__(self, pusher: Pusher, *, capacity: int = 64, max_attempts: int = 3, retry_delay: float = 5):
+        self.pusher = pusher
+        self.log = pusher.log
+        self.capacity = max(1, capacity)
+        self.max_attempts = max(1, max_attempts)
+        self.retry_delay = max(0, retry_delay)
+        self._condition = threading.Condition()
+        self._queue: list[tuple] = []
+        self._active: dict[tuple, dict] = {}
+        self._serial = 0
+        self._closing = False
+        self._abort = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.pusher._delivery_stop = self._abort
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+
+    def _enqueue(self, job: dict, delay: float = 0) -> None:
+        self._serial += 1
+        heapq.heappush(self._queue, (time.monotonic() + delay, self._serial, job))
+        self._condition.notify_all()
+
+    def _cancel_obsolete(self, notice: Notice, scope: str) -> None:
+        obsolete = {"outage", "low_battery"} if notice.kind == "recovery" else (
+            {"recovery"} if notice.kind == "outage" else set())
+        for job in self._active.values():
+            if job["scope"] == scope and job["notice"].kind in obsolete:
+                job["cancel_retry"] = True
+        kept = []
+        for item in self._queue:
+            job = item[2]
+            if job["attempt"] > 1 and job["cancel_retry"]:
+                self._active.pop(job["key"], None)
+                self.log(f"取消已过时的通知重试：{job['notice'].title}")
+            else:
+                kept.append(item)
+        self._queue = kept
+        heapq.heapify(self._queue)
+
+    def submit(self, notice: Notice, *, scope: str = "") -> bool:
+        snapshot = dataclasses.replace(notice)
+        key = (scope, snapshot.kind, snapshot.title, snapshot.body, snapshot.urgent)
+        with self._condition:
+            if self._closing:
+                self.log(f"通知未入队（正在停止）：{snapshot.title}", "WARN")
+                return False
+            if key in self._active:
+                return True  # 仅合并尚未完成的同一通知，不抑制下一次新事件。
+            self._cancel_obsolete(snapshot, scope)
+            if len(self._queue) >= self.capacity:
+                self.log(f"通知未入队（队列已满）：{snapshot.title}", "WARN")
+                return False
+            job = dict(key=key, scope=scope, notice=snapshot, attempt=1, channels=None, cancel_retry=False)
+            self._active[key] = job
+            self._enqueue(job)
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name="river3-notify", daemon=True)
+                try:
+                    self._thread.start()
+                except Exception as exc:
+                    self._thread = None
+                    self._queue.clear()
+                    self._active.pop(key, None)
+                    self.log(f"通知未入队（线程启动失败 {type(exc).__name__}）：{snapshot.title}", "WARN")
+                    return False
+        return True
+
+    @staticmethod
+    def _retryable(result: str) -> bool:
+        # 业务拒绝和响应格式未知不盲目重发；网络异常/限流/5xx 允许有限重试。
+        match = re.search(r"REJECTED: HTTP (\d+)", result)
+        if match:
+            status = int(match[1])
+            return status == 429 or 500 <= status < 600
+        if "UNKNOWN:" in result:
+            return "网络请求结果未确认" in result
+        return "REJECTED:" not in result and "未配置" not in result and "未知渠道" not in result
+
+    def _deliver(self, job: dict) -> list[str]:
+        if job["channels"] is None:
+            results = self.pusher.send(job["notice"])
+        else:
+            results = {}
+            for channel in job["channels"]:
+                if self._abort.is_set():
+                    break
+                ok, info = self.pusher._send_one(channel, job["notice"])
+                results[channel] = self.pusher._report_result(channel, job["notice"], ok, info)
+        if not isinstance(results, dict):
+            self.log(f"通知发送结果未知：{job['notice'].title}", "WARN")
+            return []
+        return [channel for channel, result in results.items()
+                if isinstance(result, str) and result != "ok" and self._retryable(result)]
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                while not self._queue:
+                    if self._closing:
+                        return
+                    self._condition.wait()
+                delay = self._queue[0][0] - time.monotonic()
+                if delay > 0 and not self._closing:
+                    self._condition.wait(delay)
+                    continue
+                _, _, job = heapq.heappop(self._queue)
+            try:
+                pending = self._deliver(job)
+            except Exception as exc:
+                self.log(f"通知工作线程发送异常（{type(exc).__name__}）：{job['notice'].title}", "WARN")
+                pending = list(job["channels"] or self.pusher.cfg.channels)
+            with self._condition:
+                if pending and not self._closing and not job["cancel_retry"]:
+                    if job["attempt"] < self.max_attempts and len(self._queue) < self.capacity:
+                        delay = self.retry_delay * (2 ** (job["attempt"] - 1))
+                        job["attempt"] += 1
+                        job["channels"] = pending
+                        self._enqueue(job, delay)
+                        self.log(f"通知将重试（第 {job['attempt']} 次，仅失败渠道 {pending}）：{job['notice'].title}", "WARN")
+                        continue
+                    reason = "重试次数已用尽" if job["attempt"] >= self.max_attempts else "重试队列已满"
+                    self.log(f"通知停止重试（{reason}）：{job['notice'].title}", "WARN")
+                self._active.pop(job["key"], None)
+                self._condition.notify_all()
+
+    def close(self, timeout: float = 5) -> None:
+        with self._condition:
+            self._closing = True
+            # 退出时完成首次发送，不再等待或安排重试。
+            for _, _, job in self._queue:
+                if job["attempt"] > 1:
+                    self._active.pop(job["key"], None)
+                    self.log(f"停止期间取消通知重试：{job['notice'].title}", "WARN")
+            self._queue = [item for item in self._queue if item[2]["attempt"] == 1]
+            heapq.heapify(self._queue)
+            self._condition.notify_all()
+        if self._thread is not None:
+            self._thread.join(max(0, timeout))
+            if self._thread.is_alive():
+                with self._condition:
+                    self._abort.set()
+                    dropped = len(self._queue)
+                    for _, _, job in self._queue:
+                        self._active.pop(job["key"], None)
+                    self._queue.clear()
+                    self._condition.notify_all()
+                self.log(f"通知停止等待超时：丢弃 {dropped} 条排队通知；在途请求结束后线程退出", "WARN")
 
 
 # --------------------------------------------------------------------------------------
@@ -3319,248 +3482,249 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
         )
     pusher = Pusher(cfg, log)
 
-    if cfg.get("monitor.notify_on_start", False):
-        pusher.send(
-            Notice(
-                "startup",
-                "🟢 睿3 监控已启动",
-                f"设备：{name}\n轮询间隔：{interval:g} 秒\n时间：{now_str()}",
+    with NotificationDispatcher(pusher) as delivery:
+        if cfg.get("monitor.notify_on_start", False):
+            delivery.submit(
+                Notice(
+                    "startup",
+                    "🟢 睿3 监控已启动",
+                    f"设备：{name}\n轮询间隔：{interval:g} 秒\n时间：{now_str()}",
+                )
             )
-        )
 
-    failures = 0
-    cached: dict | None = None
-    last_read = 0.0
-    last_sample_sequences: dict[tuple, int] = {}
-    is_hb_only = source == "heartbeat"
-    # 有心跳时每秒判一次（秒级停电告警）；云端数据该多久读一次还是多久读一次
-    tick = 1.0 if (heartbeat is not None or is_hb_only) else interval
-    ticks_since_save = 0
-    hb_verdict: bool | None = None
-    hb_override_count = 0
-    extras: list[dict] = []
-    for entry in (cfg.get("device") or []):
-        try:
-            ctx = setup_extra_device(cfg, entry, log)
-            if ctx:
-                extras.append(ctx)
-        except Exception as exc:
-            log(f"额外设备初始化失败（{entry.get('name') or entry.get('sn')}）：{exc}", "WARN")
-
-    guard = SafetyGuard(cfg, log)
-    if guard.enabled:
-        log(f"已启用低电量自动安全关机：电量 ≤ {guard.threshold:g}% 且停电时，"
-            f"执行关机（倒计时 {guard.grace} 秒，可用 cancel-shutdown 取消）", "WARN")
-    import ecoflow_history as history
-
-    last_digest_day = ""
-    bus = None
-    if cfg.get("web.enabled", False):
-        try:
-            import ecoflow_web
-
-            bus = ecoflow_web.StatusBus(cfg)
-            ecoflow_web.start_server(bus, cfg, log, base_dir=cfg.base_dir)
-        except Exception as exc:
-            log(f"局域网状态页启动失败：{exc}", "WARN")
-    _ = hb_override_count
-    while True:
-        loop_started = time.time()
-        did_read = is_hb_only or (loop_started - last_read >= interval)
-        fresh_sample = False
-        if did_read:
-            last_read = loop_started
+        failures = 0
+        cached: dict | None = None
+        last_read = 0.0
+        last_sample_sequences: dict[tuple, int] = {}
+        is_hb_only = source == "heartbeat"
+        # 有心跳时每秒判一次（秒级停电告警）；云端数据该多久读一次还是多久读一次
+        tick = 1.0 if (heartbeat is not None or is_hb_only) else interval
+        ticks_since_save = 0
+        hb_verdict: bool | None = None
+        hb_override_count = 0
+        extras: list[dict] = []
+        for entry in (cfg.get("device") or []):
             try:
-                raw = read_fn()
-                if raw:
-                    cached = raw
-                    if sample_token is None:
-                        fresh_sample = True  # 同步读取的成功结果是一份新的采样
-                    else:
-                        source_key, sequence = sample_token[:2], sample_token[2]
-                        fresh_sample = sequence != last_sample_sequences.get(source_key)
-                        last_sample_sequences[source_key] = sequence
-                    failures = 0
-                else:
-                    failures += 1
-                    if not is_hb_only:
-                        cached = None
-                    log("接口返回空数据，按读取失败处理", "WARN")
-            except ApiError as exc:
-                failures += 1
-                cached = None
-                log(f"读取数据失败（第 {failures} 次）：{exc}", "WARN")
-            except Exception as exc:  # 兜底，避免守护进程退出
-                failures += 1
-                cached = None
-                log(f"意外错误（第 {failures} 次）：{exc!r}", "ERROR")
+                ctx = setup_extra_device(cfg, entry, log)
+                if ctx:
+                    extras.append(ctx)
+            except Exception as exc:
+                log(f"额外设备初始化失败（{entry.get('name') or entry.get('sn')}）：{exc}", "WARN")
 
-        try:
-            metrics: Metrics | None = extract_metrics(cached) if cached else None
-            if metrics is not None and not metrics.used_keys:
-                raise ValueError("采样没有可用的数值指标")
-        except (TypeError, ValueError, OverflowError) as exc:
-            metrics = None
-            cached = None
+        guard = SafetyGuard(cfg, log)
+        if guard.enabled:
+            log(f"已启用低电量自动安全关机：电量 ≤ {guard.threshold:g}% 且停电时，"
+                f"执行关机（倒计时 {guard.grace} 秒，可用 cancel-shutdown 取消）", "WARN")
+        import ecoflow_history as history
+
+        last_digest_day = ""
+        bus = None
+        if cfg.get("web.enabled", False):
+            try:
+                import ecoflow_web
+
+                bus = ecoflow_web.StatusBus(cfg)
+                ecoflow_web.start_server(bus, cfg, log, base_dir=cfg.base_dir)
+            except Exception as exc:
+                log(f"局域网状态页启动失败：{exc}", "WARN")
+        _ = hb_override_count
+        while True:
+            loop_started = time.time()
+            did_read = is_hb_only or (loop_started - last_read >= interval)
+            fresh_sample = False
             if did_read:
-                failures += 1
-            log(f"采样指标无效，按读取失败处理：{exc}", "WARN")
-        remain_minutes: float | None = None      # 本轮采样对应的「预计可用」，见下方 history/遥测
-        # 心跳有结论时优先采用它（局域网秒级，比云端更快也更可靠）
-        if metrics is not None and heartbeat is not None and not is_hb_only:
-            hb_state = heartbeat.status()
-            if hb_state is not None:
-                if hb_verdict is not hb_state:  # 只在结论变化时提示，避免每秒刷屏
-                    hb_verdict = hb_state
-                    log(
-                        f"市电心跳：{'有信号（市电在线）' if hb_state else '已静默 → 判定停电'}"
-                        f"（云端功率 {metrics.ac_in_w} W，心跳包累计 {heartbeat.packets} 个）",
-                        "WARN" if not hb_state else "INFO",
-                    )
-                metrics.ac_line = hb_state
-                fresh_sample = True  # 每秒重新检查到的心跳结论，不是复用云端采样
-                hb_override_count += 1
+                last_read = loop_started
+                try:
+                    raw = read_fn()
+                    if raw:
+                        cached = raw
+                        if sample_token is None:
+                            fresh_sample = True  # 同步读取的成功结果是一份新的采样
+                        else:
+                            source_key, sequence = sample_token[:2], sample_token[2]
+                            fresh_sample = sequence != last_sample_sequences.get(source_key)
+                            last_sample_sequences[source_key] = sequence
+                        failures = 0
+                    else:
+                        failures += 1
+                        if not is_hb_only:
+                            cached = None
+                        log("接口返回空数据，按读取失败处理", "WARN")
+                except ApiError as exc:
+                    failures += 1
+                    cached = None
+                    log(f"读取数据失败（第 {failures} 次）：{exc}", "WARN")
+                except Exception as exc:  # 兜底，避免守护进程退出
+                    failures += 1
+                    cached = None
+                    log(f"意外错误（第 {failures} 次）：{exc!r}", "ERROR")
 
-        try:
-            if metrics is not None:
-                notices = machine.feed(metrics, loop_started, fresh=fresh_sample)
-            elif did_read and cached is None:
-                notices = machine.feed(None, loop_started)
-            else:
-                notices = []
-            # 历史落盘 + 局域网状态页数据（只在实际拿到采样时更新）
-            if metrics is not None and did_read and fresh_sample:
-                # 剩余时间统一用「按当前负载自算」的值：设备自报字段在充电/空闲时是残值，
-                # 会让界面显示成 80 小时这种离谱数字（遥测行与 history.csv 都按这个口径）。
-                remain_minutes = estimate_runtime_minutes(
-                    metrics, float(cfg.get("monitor.capacity_wh", 245))
-                ) or metrics.remain_min
-                history.append_sample(
-                    cfg.base_dir, cfg, name, source, grid_wire_value(machine.grid_on),
-                    metrics.soc, metrics.out_w or metrics.ac_in_w, metrics.in_sum_w or metrics.ac_in_w,
-                    remain_minutes, (metrics.raw or {}).get("bms_max_cell_temp"),
-                )
-                if bus is not None:
-                    bus.update(machine, metrics, source, name)
-            # 低电量自动安全关机
-            if metrics is not None and fresh_sample:
-                guard_notice = guard.check(metrics, machine.grid_on)
-                if guard_notice is not None:
-                    notices.append(guard_notice)
-            # 每天一份小结
-            digest_hour = int(cfg.get("monitor.digest_hour", 9) or -1)
-            if digest_hour >= 0 and metrics is not None:
-                today = datetime.fromtimestamp(loop_started).strftime("%Y-%m-%d")
-                if (
-                    datetime.fromtimestamp(loop_started).hour == digest_hour
-                    and last_digest_day != today
-                ):
-                    last_digest_day = today
-                    try:
-                        notices.append(
-                            Notice("digest", "📊 睿3 昨日小结",
-                                   f"{history.digest_text(cfg.base_dir, cfg, 24)}\n时间：{now_str(loop_started)}")
+            try:
+                metrics: Metrics | None = extract_metrics(cached) if cached else None
+                if metrics is not None and not metrics.used_keys:
+                    raise ValueError("采样没有可用的数值指标")
+            except (TypeError, ValueError, OverflowError) as exc:
+                metrics = None
+                cached = None
+                if did_read:
+                    failures += 1
+                log(f"采样指标无效，按读取失败处理：{exc}", "WARN")
+            remain_minutes: float | None = None      # 本轮采样对应的「预计可用」，见下方 history/遥测
+            # 心跳有结论时优先采用它（局域网秒级，比云端更快也更可靠）
+            if metrics is not None and heartbeat is not None and not is_hb_only:
+                hb_state = heartbeat.status()
+                if hb_state is not None:
+                    if hb_verdict is not hb_state:  # 只在结论变化时提示，避免每秒刷屏
+                        hb_verdict = hb_state
+                        log(
+                            f"市电心跳：{'有信号（市电在线）' if hb_state else '已静默 → 判定停电'}"
+                            f"（云端功率 {metrics.ac_in_w} W，心跳包累计 {heartbeat.packets} 个）",
+                            "WARN" if not hb_state else "INFO",
                         )
-                    except Exception as exc:
-                        log(f"生成日报失败：{exc!r}", "WARN")
-            for ctx in extras:
-                if not did_read:
-                    continue
-                try:
-                    extra_raw = ctx["read"]()
-                except Exception as exc:
-                    log(f"[{ctx['name']}] 读取失败：{exc}", "WARN")
-                    extra_raw = None
-                if not extra_raw:
-                    ctx["machine"]._reset_pending()
-                    continue
-                ex_metrics = extract_metrics(extra_raw)
-                if not ex_metrics.used_keys:
-                    ctx["machine"]._reset_pending()
-                    continue
-                sequence = ctx["sequence"]() if ctx.get("sequence") else None
-                extra_fresh = sequence is None or sequence != ctx.get("last_sequence")
-                ctx["last_sequence"] = sequence
-                if extra_fresh:
+                    metrics.ac_line = hb_state
+                    fresh_sample = True  # 每秒重新检查到的心跳结论，不是复用云端采样
+                    hb_override_count += 1
+
+            try:
+                if metrics is not None:
+                    notices = machine.feed(metrics, loop_started, fresh=fresh_sample)
+                elif did_read and cached is None:
+                    notices = machine.feed(None, loop_started)
+                else:
+                    notices = []
+                # 历史落盘 + 局域网状态页数据（只在实际拿到采样时更新）
+                if metrics is not None and did_read and fresh_sample:
+                    # 剩余时间统一用「按当前负载自算」的值：设备自报字段在充电/空闲时是残值，
+                    # 会让界面显示成 80 小时这种离谱数字（遥测行与 history.csv 都按这个口径）。
+                    remain_minutes = estimate_runtime_minutes(
+                        metrics, float(cfg.get("monitor.capacity_wh", 245))
+                    ) or metrics.remain_min
                     history.append_sample(
-                        cfg.base_dir, cfg, ctx["name"], ctx["source"], grid_wire_value(ctx["machine"].grid_on),
-                        ex_metrics.soc, ex_metrics.out_w or ex_metrics.ac_in_w,
-                        ex_metrics.in_sum_w or ex_metrics.ac_in_w, ex_metrics.remain_min,
-                        (ex_metrics.raw or {}).get("bms_max_cell_temp"),
+                        cfg.base_dir, cfg, name, source, grid_wire_value(machine.grid_on),
+                        metrics.soc, metrics.out_w or metrics.ac_in_w, metrics.in_sum_w or metrics.ac_in_w,
+                        remain_minutes, (metrics.raw or {}).get("bms_max_cell_temp"),
                     )
-                for n in ctx["machine"].feed(ex_metrics, loop_started, fresh=extra_fresh):
-                    n.title = f"[{ctx['name']}] {n.title}"
+                    if bus is not None:
+                        bus.update(machine, metrics, source, name)
+                # 低电量自动安全关机
+                if metrics is not None and fresh_sample:
+                    guard_notice = guard.check(metrics, machine.grid_on)
+                    if guard_notice is not None:
+                        notices.append(guard_notice)
+                # 每天一份小结
+                digest_hour = int(cfg.get("monitor.digest_hour", 9) or -1)
+                if digest_hour >= 0 and metrics is not None:
+                    today = datetime.fromtimestamp(loop_started).strftime("%Y-%m-%d")
+                    if (
+                        datetime.fromtimestamp(loop_started).hour == digest_hour
+                        and last_digest_day != today
+                    ):
+                        last_digest_day = today
+                        try:
+                            notices.append(
+                                Notice("digest", "📊 睿3 昨日小结",
+                                       f"{history.digest_text(cfg.base_dir, cfg, 24)}\n时间：{now_str(loop_started)}")
+                            )
+                        except Exception as exc:
+                            log(f"生成日报失败：{exc!r}", "WARN")
+                for ctx in extras:
+                    if not did_read:
+                        continue
                     try:
-                        pusher.send(n)
+                        extra_raw = ctx["read"]()
                     except Exception as exc:
+                        log(f"[{ctx['name']}] 读取失败：{exc}", "WARN")
+                        extra_raw = None
+                    if not extra_raw:
+                        ctx["machine"]._reset_pending()
+                        continue
+                    ex_metrics = extract_metrics(extra_raw)
+                    if not ex_metrics.used_keys:
+                        ctx["machine"]._reset_pending()
+                        continue
+                    sequence = ctx["sequence"]() if ctx.get("sequence") else None
+                    extra_fresh = sequence is None or sequence != ctx.get("last_sequence")
+                    ctx["last_sequence"] = sequence
+                    if extra_fresh:
+                        history.append_sample(
+                            cfg.base_dir, cfg, ctx["name"], ctx["source"], grid_wire_value(ctx["machine"].grid_on),
+                            ex_metrics.soc, ex_metrics.out_w or ex_metrics.ac_in_w,
+                            ex_metrics.in_sum_w or ex_metrics.ac_in_w, ex_metrics.remain_min,
+                            (ex_metrics.raw or {}).get("bms_max_cell_temp"),
+                        )
+                    for n in ctx["machine"].feed(ex_metrics, loop_started, fresh=extra_fresh):
+                        n.title = f"[{ctx['name']}] {n.title}"
+                        try:
+                            delivery.submit(n, scope=str(ctx["sn"]))
+                        except Exception as exc:
+                            log(f"推送异常：{exc!r}", "ERROR")
+
+                notices = machine.filter_quiet(notices, metrics, loop_started)
+                for notice in notices:
+                    try:
+                        delivery.submit(notice, scope=sn)
+                    except Exception as exc:  # 单条推送失败绝不能中断监控
                         log(f"推送异常：{exc!r}", "ERROR")
+                ticks_since_save += 1
+                if notices or ticks_since_save >= 10:
+                    ticks_since_save = 0
+                    save_state(
+                        cfg,
+                        {
+                            "grid_on": grid_wire_value(machine.grid_on),
+                            "updated_at": now_str(loop_started),
+                            "updated_ts": loop_started,
+                            "device": name,
+                            "sn": sn,
+                        },
+                    )
+            except Exception as exc:
+                log(f"状态机异常：{exc!r}", "ERROR")
 
-            notices = machine.filter_quiet(notices, metrics, loop_started)
-            for notice in notices:
-                try:
-                    pusher.send(notice)
-                except Exception as exc:  # 单条推送失败绝不能中断监控
-                    log(f"推送异常：{exc!r}", "ERROR")
-            ticks_since_save += 1
-            if notices or ticks_since_save >= 10:
-                ticks_since_save = 0
-                save_state(
-                    cfg,
-                    {
-                        "grid_on": grid_wire_value(machine.grid_on),
-                        "updated_at": now_str(loop_started),
-                        "updated_ts": loop_started,
-                        "device": name,
-                        "sn": sn,
-                    },
+            if metrics is not None and args.verbose and did_read:
+                grid_text = "正常" if machine.grid_on is True else ("中断" if machine.grid_on is False else "未知")
+                # 界面按这一行填「电量 / 输出功率 / 市电输入 / 预计可用」四个格子，
+                # 所有通道都必须打（蓝牙通道由 ecoflow_ble 自己打）。
+                # 优先用「按当前负载自算」的续航：设备自报的剩余时间字段在充电/空闲时是残值
+                # （实测会显示成 80 小时这种离谱数字），只在负载太小算不出时才回退到设备值。
+                log(telemetry_line(metrics, remain_minutes=remain_minutes))
+                log(
+                    f"采样：市电={grid_text} 电量={metrics.soc} "
+                    f"AC压={metrics.ac_in_vol} AC功率={metrics.ac_in_w} 状态={metrics.chg_state}"
                 )
-        except Exception as exc:
-            log(f"状态机异常：{exc!r}", "ERROR")
 
-        if metrics is not None and args.verbose and did_read:
-            grid_text = "正常" if machine.grid_on is True else ("中断" if machine.grid_on is False else "未知")
-            # 界面按这一行填「电量 / 输出功率 / 市电输入 / 预计可用」四个格子，
-            # 所有通道都必须打（蓝牙通道由 ecoflow_ble 自己打）。
-            # 优先用「按当前负载自算」的续航：设备自报的剩余时间字段在充电/空闲时是残值
-            # （实测会显示成 80 小时这种离谱数字），只在负载太小算不出时才回退到设备值。
-            log(telemetry_line(metrics, remain_minutes=remain_minutes))
-            log(
-                f"采样：市电={grid_text} 电量={metrics.soc} "
-                f"AC压={metrics.ac_in_vol} AC功率={metrics.ac_in_w} 状态={metrics.chg_state}"
-            )
+            # 仅序列化现有判定：未知采样显示 unknown，明确采样沿用已确认状态。
+            try:
+                reported_grid = GridState.UNKNOWN
+                if metrics is not None:
+                    observed = metrics.grid_on(
+                        str(cfg.get("monitor.grid_rule", "auto")).lower(),
+                        float(cfg.get("monitor.ac_vol_threshold", 100)),
+                        float(cfg.get("monitor.ac_power_threshold", 5)),
+                    )
+                    if observed is not GridState.UNKNOWN:
+                        reported_grid = machine.grid_on
+                emit_status_line(status_line(
+                    metrics, reported_grid, ts=loop_started,
+                    source=sample_token[0] if sample_token is not None else source,
+                    fresh=metrics is not None and fresh_sample,
+                ))
+            except (TypeError, ValueError, OverflowError) as exc:
+                log(f"状态协议输出失败：{exc}", "WARN")
 
-        # 仅序列化现有判定：未知采样显示 unknown，明确采样沿用已确认状态。
-        try:
-            reported_grid = GridState.UNKNOWN
-            if metrics is not None:
-                observed = metrics.grid_on(
-                    str(cfg.get("monitor.grid_rule", "auto")).lower(),
-                    float(cfg.get("monitor.ac_vol_threshold", 100)),
-                    float(cfg.get("monitor.ac_power_threshold", 5)),
-                )
-                if observed is not GridState.UNKNOWN:
-                    reported_grid = machine.grid_on
-            emit_status_line(status_line(
-                metrics, reported_grid, ts=loop_started,
-                source=sample_token[0] if sample_token is not None else source,
-                fresh=metrics is not None and fresh_sample,
-            ))
-        except (TypeError, ValueError, OverflowError) as exc:
-            log(f"状态协议输出失败：{exc}", "WARN")
-
-        try:
-            time.sleep(tick)
-        except KeyboardInterrupt:
-            log("收到中断信号，退出监控")
-            if app_source is not None:
-                app_source.close()
-            if heartbeat is not None:
-                heartbeat.stop()
-            if ble_source is not None:
-                ble_source.stop()
-            if source == "ble" and fallback.get("app") is not None:  # type: ignore[possibly-undefined]
-                fallback["app"].close()
-            return 0
+            try:
+                time.sleep(max(0.0, tick - max(0.0, time.time() - loop_started)))
+            except KeyboardInterrupt:
+                log("收到中断信号，退出监控")
+                if app_source is not None:
+                    app_source.close()
+                if heartbeat is not None:
+                    heartbeat.stop()
+                if ble_source is not None:
+                    ble_source.stop()
+                if source == "ble" and fallback.get("app") is not None:  # type: ignore[possibly-undefined]
+                    fallback["app"].close()
+                return 0
 
 
 # --------------------------------------------------------------------------------------
