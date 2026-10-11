@@ -987,6 +987,7 @@ class AppSource:
         self.client: EcoFlowAppClient | None = None
         self.mqtt: MqttClient | None = None
         self.latest: dict = {}
+        self._field_received_at: dict[str, float] = {}
         self.raw_last: bytes = b""
         self.raw_count = 0
         self.decoded_count = 0
@@ -1065,8 +1066,10 @@ class AppSource:
             return
         with self._lock:
             self.latest.update(decoded)
+            received_at = time.monotonic()
+            self._field_received_at.update(dict.fromkeys(decoded, received_at))
             self.decoded_count += 1
-        self._new_data.set()
+            self._new_data.set()
 
     @staticmethod
     def _try_json_quota(payload: bytes) -> dict:
@@ -1096,9 +1099,11 @@ class AppSource:
         if not self._new_data.is_set() and time.time() - self._last_get > 30:
             self.request_refresh()
         self._new_data.wait(wait)
-        self._new_data.clear()
         with self._lock:
-            snapshot = dict(self.latest)
+            self._new_data.clear()
+            now = time.monotonic()
+            snapshot = {key: value for key, value in self.latest.items()
+                        if now - self._field_received_at[key] <= 30.0}
         if not snapshot:
             return None
         return snapshot
@@ -1212,6 +1217,8 @@ class BleSource:
         self.cfg = cfg
         self.log = log
         self.telemetry: dict = {}
+        self._field_received_at: dict[str, float] = {}
+        self._sample_sequence = 0
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.thread: threading.Thread | None = None
@@ -1270,7 +1277,10 @@ class BleSource:
                 self.state = "连接中"
                 device = ble.River3Ble(address, serial, user_id, allow_auth=True, log_fn=self.log)
                 self.state = "已连接"
-                asyncio.run(device.run_forever(self.stop_event, on_update=self._on_update))
+                def on_update(telemetry):
+                    self._on_update(telemetry, field_times=device._field_received_at)
+
+                asyncio.run(device.run_forever(self.stop_event, on_update=on_update))
                 if self.stop_event.is_set():
                     break
                 raise RuntimeError("蓝牙连接结束")
@@ -1288,26 +1298,32 @@ class BleSource:
                 backoff = min(backoff * 2, 120)
         self.state = "已停止"
 
-    def _on_update(self, telemetry: dict) -> None:
+    def _on_update(self, telemetry: dict, *, field_times: dict | None = None) -> None:
+        if not telemetry:
+            return
+        received_at = time.monotonic()
         with self.lock:
-            self.telemetry.update(telemetry)
-            self.last_update = time.time()
+            self.telemetry = dict(telemetry)
+            self._field_received_at = (dict(field_times) if field_times is not None
+                                       else dict.fromkeys(telemetry, received_at))
+            self.last_update = received_at
+            self._sample_sequence += 1
         if self.auth_result is None:
             self.auth_result = 0
             self.state = "已认证，接收数据中"
 
     # -- 数据读取 ----------------------------------------------------------
     def read(self) -> dict | None:
-        with self.lock:
-            snapshot = dict(self.telemetry)
-            updated = self.last_update
-        if not snapshot:
-            return None
         stale = 30.0
-        if updated and time.time() - updated > stale:
+        with self.lock:
+            now = time.monotonic()
+            snapshot = {key: value for key, value in self.telemetry.items()
+                        if key in self._field_received_at
+                        and now - self._field_received_at[key] <= stale}
+            had_data = bool(self.telemetry)
+        if not snapshot and had_data:
             self.log(f"蓝牙数据已 {stale:.0f} 秒没有更新", "WARN")
-            return None
-        return snapshot
+        return snapshot or None
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -3089,9 +3105,11 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
                     log("接口返回空数据，按读取失败处理", "WARN")
             except ApiError as exc:
                 failures += 1
+                cached = None
                 log(f"读取数据失败（第 {failures} 次）：{exc}", "WARN")
             except Exception as exc:  # 兜底，避免守护进程退出
                 failures += 1
+                cached = None
                 log(f"意外错误（第 {failures} 次）：{exc!r}", "ERROR")
 
         try:

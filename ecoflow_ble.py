@@ -461,6 +461,8 @@ class River3Ble:
         self.all_packets: list[dict] = []
         self._diagnostic_limit: int | None = None
         self._telemetry_count = 0
+        self._telemetry_version = 0
+        self._field_received_at: dict[str, float] = {}
         self.session_key: bytes | None = None
         self.iv: bytes = b""
         self.auth_result: int | None = None
@@ -711,6 +713,8 @@ class River3Ble:
             fields = decode_protobuf_fields(inner["payload"])
             if fields:
                 self.telemetry.update(fields)
+                self._field_received_at.update(dict.fromkeys(fields, time.monotonic()))
+                self._telemetry_version += 1
                 self._log_telemetry(fields)
         # 协议要求：对收到的一般报文原样回执（交换 src/dst），否则设备会主动断开
         # 例外：设备的时间同步请求（01:52）要回当前时间，而不是原样回显
@@ -790,6 +794,7 @@ class River3Ble:
                 raise RuntimeError(f"蓝牙认证未通过（结果={self.auth_result}，需要绑定={self.bind_needed}）")
             self.last_data_ts = time.time()
             self.log("蓝牙通道就绪，开始接收实时数据")
+            delivered_version = 0
             while not (stop_event is not None and stop_event.is_set()):
                 while self.cursor < len(self.inbox):
                     kind, frame = self.inbox[self.cursor]
@@ -799,9 +804,11 @@ class River3Ble:
                 self._discard_consumed_frames()
                 if self.last_data_ts and time.time() - self.last_data_ts > 25:
                     raise RuntimeError("蓝牙 25 秒没有数据，触发重连")
-                if on_update is not None and self.telemetry:
+                if (on_update is not None and self.telemetry
+                        and self._telemetry_version != delivered_version):
                     try:
-                        on_update(self.telemetry)
+                        on_update(dict(self.telemetry))
+                        delivered_version = self._telemetry_version
                     except Exception:
                         pass
                 await asyncio.sleep(0.2)
