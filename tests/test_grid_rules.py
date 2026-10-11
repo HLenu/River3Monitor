@@ -18,7 +18,7 @@ class ExplicitGridRuleTests(unittest.TestCase):
                     self.assertIs(self.verdict(m, "ac_vol"), expected)
 
     def test_voltage_rule_without_voltage_does_not_fall_back(self):
-        self.assertIsNone(self.verdict(monitor.Metrics(ac_in_w=200, chg_state=2), "ac_vol"))
+        self.assertIs(self.verdict(monitor.Metrics(ac_in_w=200, chg_state=2), "ac_vol"), monitor.GridState.UNKNOWN)
 
     def test_local_ac_signal_retains_priority_over_explicit_rules(self):
         for rule in ("auto", "ac_vol", "ac_power", "chg_state"):

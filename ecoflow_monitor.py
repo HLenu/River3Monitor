@@ -44,6 +44,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
+from enum import Enum
 from pathlib import Path
 
 APP_NAME = "睿3 监控"
@@ -1620,6 +1621,18 @@ RIVER3_SAMPLE_EXPECTED = {
 # --------------------------------------------------------------------------------------
 
 
+class GridState(Enum):
+    UNKNOWN = "unknown"
+
+    def __bool__(self) -> bool:
+        raise TypeError("UNKNOWN 市电状态必须显式判断，不能转成布尔值")
+
+
+def grid_wire_value(state: bool | GridState) -> bool | None:
+    """仅在旧 JSON/CSV 输出边界把 UNKNOWN 编码为 null/空值。"""
+    return state if isinstance(state, bool) else None
+
+
 @dataclasses.dataclass
 class Metrics:
     soc: float | None = None
@@ -1636,8 +1649,8 @@ class Metrics:
     used_keys: dict = dataclasses.field(default_factory=dict)
     raw: dict = dataclasses.field(default_factory=dict)
 
-    def grid_on(self, rule: str, ac_vol_threshold: float, ac_power_threshold: float) -> bool | None:
-        """判断市电是否正常。返回 None 表示当前规则拿不到足够信息。
+    def grid_on(self, rule: str, ac_vol_threshold: float, ac_power_threshold: float) -> bool | GridState:
+        """判断市电是否正常。UNKNOWN 表示缺少信息或 auto 无法排除停电。
 
         优先级（原因见 README 第 6 节）：
           1. 本机 USB-UPS 直读；
@@ -1649,12 +1662,12 @@ class Metrics:
         if self.ac_line is not None:  # 本机 USB-UPS 直读最可靠，优先
             return bool(self.ac_line)
         if rule == "ac_vol":
-            return self.ac_in_vol >= ac_vol_threshold if self.ac_in_vol is not None else None
+            return self.ac_in_vol >= ac_vol_threshold if self.ac_in_vol is not None else GridState.UNKNOWN
 
         power_known = self.ac_in_w is not None or self.in_sum_w is not None
         power = self.ac_in_w if self.ac_in_w is not None else self.in_sum_w
 
-        # 「电量高于充电上限」时，设备会用电池带负载但市电其实是通的，要单独识别
+        # 高于充电上限时可能带市电放电，但同样的指标也可能来自真正的停电。
         above_ceiling = (
             self.soc is not None and self.max_chg_soc is not None and self.soc > self.max_chg_soc + 1
         )
@@ -1663,7 +1676,10 @@ class Metrics:
             if power > ac_power_threshold:
                 return True
             if self.chg_state == 1:  # 正在放电且没有输入功率
-                return True if above_ceiling else False
+                if above_ceiling:
+                    # 显式功率规则保留旧判定；auto 缺少可靠市电信号时不猜测。
+                    return GridState.UNKNOWN if rule == "auto" else True
+                return False
             return True  # 空闲 / 充电 → 市电在
         if rule == "ac_power" and power is not None:
             return power > ac_power_threshold
@@ -1675,7 +1691,7 @@ class Metrics:
             return self.ac_in_vol >= ac_vol_threshold
         if rule == "auto" and power is not None:
             return power > ac_power_threshold
-        return None
+        return GridState.UNKNOWN
 
 
 # 有序候选：前面的优先（同一指标有多个字段时，优先取语义最准确的）
@@ -1842,8 +1858,17 @@ class SafetyGuard:
         self.grace = max(10, int(cfg.get("safety.grace_seconds", 60)))
         self.triggered = False
 
-    def check(self, metrics: Metrics, grid_on: bool | None) -> Notice | None:
+    def check(self, metrics: Metrics, grid_on: bool | GridState) -> Notice | None:
         if not self.enabled or self.triggered or metrics.soc is None:
+            return None
+        if grid_on is GridState.UNKNOWN:
+            return None
+        observed = metrics.grid_on(
+            str(self.cfg.get("monitor.grid_rule", "auto")).lower(),
+            float(self.cfg.get("monitor.ac_vol_threshold", 100)),
+            float(self.cfg.get("monitor.ac_power_threshold", 5)),
+        )
+        if observed is GridState.UNKNOWN:  # 不能沿用上次确认的停电状态执行关机
             return None
         if self.only_on_outage and grid_on is not False:
             return None
@@ -1902,9 +1927,9 @@ class Machine:
     def __init__(self, cfg: Config, log: Logger):
         self.cfg = cfg
         self.log = log
-        self.grid_on: bool | None = None  # 已确认的状态
+        self.grid_on: bool | GridState = GridState.UNKNOWN  # 已确认的状态
         self.pending: int = 0  # 连续相反采样的次数
-        self.pending_value: bool | None = None
+        self.pending_value: bool | GridState = GridState.UNKNOWN
         self.outage_started_at: float | None = None
         self.last_outage_reminder: float = 0.0
         self.notified_thresholds: set[float] = set()
@@ -1977,17 +2002,17 @@ class Machine:
             float(self.cfg.get("monitor.ac_vol_threshold", 100)),
             float(self.cfg.get("monitor.ac_power_threshold", 5)),
         )
-        if observed is None:
-            if self.grid_on is None:
+        if observed is GridState.UNKNOWN:
+            if self.grid_on is GridState.UNKNOWN:
                 self._no_field_warned = True  # 刚启动时数据还没到齐，属正常
             elif not getattr(self, "_no_field_warned", False):
-                self.log("采样数据里没有可用于判断市电状态的字段，请检查设备上报或字段映射", "WARN")
+                self.log("当前采样不足以确认市电状态，保留已确认状态", "WARN")
                 self._no_field_warned = True
             return []
         self._no_field_warned = False
 
         notices: list[Notice] = []
-        if self.grid_on is None:  # 首次采样：只记录状态，不推送
+        if self.grid_on is GridState.UNKNOWN:  # 首次明确采样：只记录状态，不推送
             self.grid_on = observed
             self.log(
                 f"初始状态：市电{'正常' if observed else '中断'}（电量 {self._soc_text(metrics)}）"
@@ -2001,11 +2026,11 @@ class Machine:
             if self.pending >= self.confirm_samples:
                 self.grid_on = observed
                 self.pending = 0
-                self.pending_value = None
+                self.pending_value = GridState.UNKNOWN
                 notices.extend(self._on_transition(observed, metrics, ts))
         else:
             self.pending = 0
-            self.pending_value = None
+            self.pending_value = GridState.UNKNOWN
 
         notices.extend(self._check_low_battery(metrics, ts))
         notices.extend(self._check_outage_reminder(metrics, ts))
@@ -2844,7 +2869,7 @@ def _report_metrics(cfg: Config, log: Logger, raw: dict) -> None:
         log(f"    （电量取自字段：{metrics.used_keys['soc']}）")
     log(
         "  · 市电判断结果："
-        + ("市电正常（AC 供电中）" if grid else "市电中断（电池供电中）" if grid is False else "无法判断")
+        + ("市电正常（AC 供电中）" if grid is True else "市电中断（电池供电中）" if grid is False else "无法判断")
     )
 
 
@@ -3154,7 +3179,7 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
                     metrics, float(cfg.get("monitor.capacity_wh", 245))
                 ) or metrics.remain_min
                 history.append_sample(
-                    cfg.base_dir, cfg, name, source, machine.grid_on,
+                    cfg.base_dir, cfg, name, source, grid_wire_value(machine.grid_on),
                     metrics.soc, metrics.out_w or metrics.ac_in_w, metrics.in_sum_w or metrics.ac_in_w,
                     remain_minutes, (metrics.raw or {}).get("bms_max_cell_temp"),
                 )
@@ -3193,7 +3218,7 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
                     continue
                 ex_metrics = extract_metrics(extra_raw)
                 history.append_sample(
-                    cfg.base_dir, cfg, ctx["name"], ctx["source"], ctx["machine"].grid_on,
+                    cfg.base_dir, cfg, ctx["name"], ctx["source"], grid_wire_value(ctx["machine"].grid_on),
                     ex_metrics.soc, ex_metrics.out_w or ex_metrics.ac_in_w,
                     ex_metrics.in_sum_w or ex_metrics.ac_in_w, ex_metrics.remain_min,
                     (ex_metrics.raw or {}).get("bms_max_cell_temp"),
@@ -3217,7 +3242,7 @@ def cmd_run(cfg: Config, log: Logger, args) -> int:
                 save_state(
                     cfg,
                     {
-                        "grid_on": machine.grid_on,
+                        "grid_on": grid_wire_value(machine.grid_on),
                         "updated_at": now_str(loop_started),
                         "updated_ts": loop_started,
                         "device": name,
@@ -3310,11 +3335,19 @@ def cmd_selftest(cfg: Config, log: Logger, args) -> int:
         _mk(ac_in_vol=224, ac_in_w=0, chg_state=1, soc=60, max_chg_soc=100).grid_on("auto", 100, 5) is False,
     )
     check(
-        "电量高于充电上限时放电（市电其实在）不误报",
-        _mk(ac_in_w=0, chg_state=1, soc=95, max_chg_soc=80).grid_on("auto", 100, 5) is True,
+        "高于充电上限放电时 auto 不猜测市电",
+        _mk(ac_in_w=0, chg_state=1, soc=95, max_chg_soc=80).grid_on("auto", 100, 5) is GridState.UNKNOWN,
+    )
+    check(
+        "显式功率规则保留高于充电上限时的市电正常判定",
+        _mk(ac_in_w=0, chg_state=1, soc=95, max_chg_soc=80).grid_on("ac_power", 100, 5) is True,
+    )
+    check(
+        "高于充电上限时可靠在线信号仍判定市电正常",
+        _mk(ac_line=True, ac_in_w=0, chg_state=1, soc=95, max_chg_soc=80).grid_on("auto", 100, 5) is True,
     )
     check("只有电压时用电压判断", _mk(ac_in_vol=0).grid_on("auto", 100, 5) is False)
-    check("完全无字段 → 无法判断", _mk().grid_on("auto", 100, 1) is None)
+    check("完全无字段 → UNKNOWN", _mk().grid_on("auto", 100, 1) is GridState.UNKNOWN)
 
     log("3) 停电推送 / 防抖 / 恢复")
     local_cfg = Config(
