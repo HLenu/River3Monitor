@@ -605,21 +605,15 @@ class MqttClient:
         raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         if not self.use_tls:
             return raw
-        context = self._tls_context(verify=not self.tls_insecure)
         try:
+            context = self._tls_context(verify=not self.tls_insecure)
             return context.wrap_socket(raw, server_hostname=self.host)
-        except ssl.SSLCertVerificationError:
-            self.log(f"MQTT 证书校验失败（{self.host}），改用不校验模式重试", "WARN")
-        except ssl.SSLError as exc:
-            self.log(f"TLS 握手失败（{exc}），改用不校验模式重试", "WARN")
-        try:
-            raw.close()
         except Exception:
-            pass
-        # 握手失败的 socket 不能复用，必须重新建立连接
-        raw = socket.create_connection((self.host, self.port), timeout=timeout)
-        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        return self._tls_context(verify=False).wrap_socket(raw, server_hostname=self.host)
+            try:
+                raw.close()
+            except Exception:
+                pass
+            raise
 
     @staticmethod
     def _tls_context(verify: bool) -> ssl.SSLContext:
