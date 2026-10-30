@@ -1,0 +1,237 @@
+# =====================================================================================
+# 睿3（EcoFlow RIVER 3）停电 / 低电量推送监控 —— 配置文件
+# 用法：复制本文件为 config.toml，然后按下面注释填写。
+# =====================================================================================
+
+[ecoflow]
+# ---------------------------------------------------------------------------------
+# 取数通道：auto（推荐：优先蓝牙直读，蓝牙不可用时自动回退云端）/ ble / app / local / public / heartbeat
+#   app    = 用 EcoFlow App 的邮箱+密码（推荐；中国大陆账号也能用，不需要注册开发者平台）
+#   public = 开发者平台的 AccessKey/SecretKey（中国大陆账号目前无法注册开放平台）
+#   local  = 睿3 Plus / 睿3 Max：用 USB-B 线接到电脑，Windows 直接读 UPS 状态（零云端、秒级）
+#   ble    = 只用蓝牙直读（本地，断网也能用）
+#   auto   = 优先蓝牙直读；蓝牙拿不到数据就自动回退到 App 云端通道（推荐）
+# ---------------------------------------------------------------------------------
+source = "auto"
+
+# 【方式一】App 账号（推荐）
+# 手机 App 的登录账号：邮箱 或 手机号（填手机号时必须填下面的区号）
+app_email = ""
+app_password = ""
+# 手机号区号（用邮箱登录可忽略）；接口要求，缺了会报 "Please enter a valid email address"
+app_area_code = "86"
+# App 通道的接口主机（= 你 App 账号所属区域，选错会报「账号不存在或密码错误」）
+#   中国大陆版 App 账号：api-cn.ecoflow.com
+#   国际 / 美国：api.ecoflow.com        欧洲：api-e.ecoflow.com        亚太：api-a.ecoflow.com
+app_host = ""
+
+# 【方式二】开发者平台密钥（非大陆区域账号）
+access_key = ""
+secret_key = ""
+
+# 接口主机（区域要和你 EcoFlow App 账号所属区域一致）
+#   中国大陆 / 国际站：api.ecoflow.com     欧洲：api-e.ecoflow.com     亚太：api-a.ecoflow.com
+# 报错「8513」通常就是区域不对，换一个再试。
+host = "api.ecoflow.com"
+
+# 设备序列号：public 通道可留空（自动挑设备）；app / local 通道必须填。
+# 获取方式：EcoFlow App → 选中睿3 → 右上角 ⚙ → 设备信息 → SN
+device_sn = ""
+device_name_match = "RIVER 3"
+
+[monitor]
+# 轮询间隔（秒）。10 秒足够及时，也不至于把云端接口打爆。
+poll_seconds = 10
+
+# 连续多少次采样都判定异常才推送（防抖，避免瞬时抖动误报）
+confirm_samples = 2
+
+# 停电判断规则：auto / ac_vol / ac_power / chg_state
+# auto 会依次尝试：交流输入电压 → 交流输入功率 → 充放电状态
+grid_rule = "auto"
+
+# 交流输入电压低于该值（V）视为市电中断。国标 220V，取 100V 很安全。
+ac_vol_threshold = 100
+# 交流输入功率低于该值（W）视为没有市电。
+ac_power_threshold = 5
+
+# 电量告警门槛（%）：跌破哪一档就推一次，每档只推一次
+# 注意：睿3 的放电下限默认 5%，设备到下限会直接切断输出，
+# 所以最低档取 10%（设成 5% 或更低没有意义，程序也会自动补一档）。
+low_battery_thresholds = [50, 30, 20, 10]
+# 若最低档低于/等于设备的放电下限（低于下限设备会直接切断输出），自动补一个「下限+5%」的档
+auto_safe_threshold = true
+# 电池容量（Wh），只用于把「还能撑多久」算得更准：普通版睿3 是 245，Plus 按机身标签填
+capacity_wh = 245
+# true = 只在停电（电池供电）时才提醒低电量；false = 任何时候都提醒
+low_battery_only_on_outage = true
+# 电量回升超过「阈值 + 该值」后，重置该档提醒
+low_battery_hysteresis = 3
+# 仍然低于门槛时，每隔多少分钟再提醒一次（0 = 不重复）
+repeat_low_battery_minutes = 10
+# 停电持续期间，每隔多少分钟播报一次当前电量（0 = 不重复）
+repeat_outage_minutes = 30
+
+# 市电恢复时是否推送
+notify_recovery = true
+# 程序启动时是否推送一条「监控已启动」
+notify_on_start = false
+# 连续多少次读不到数据后告警（0 = 关闭）
+notify_device_offline_after = 5
+
+# 安静时段（例如 "23:30-07:00"）：该时段内只推送「停电」和电量 ≤ quiet_hours_min_soc 的紧急提醒
+quiet_hours = ""
+quiet_hours_min_soc = 10
+
+# 历史记录（每次采样追加一行，用于「6 · 历史」页、日报与统计）
+history_file = "logs/history.csv"
+# 每天几点推一条「昨日小结」（-1 = 关闭）
+digest_hour = 9
+
+log_file = "logs/monitor.log"
+state_file = "state/monitor_state.json"
+http_timeout = 20
+
+# =====================================================================================
+# 市电心跳（可选，秒级停电检测）
+#   把一台「由市电供电」的小设备（ESP32 / 旧手机 / 树莓派 / 另一台电脑）插在墙上，
+#   让它每秒朝本机发一个 UDP 包；市电一断，它立刻没电 → 心跳消失 → 本机 1~3 秒内判定停电。
+#   发送端脚本见同目录 hb_sender.py / hb_sender.ps1 / esp8266_heartbeat.ino。
+# =====================================================================================
+[heartbeat]
+enabled = false
+port = 9999
+timeout_seconds = 3
+
+# =====================================================================================
+# 低电量自动安全关机（默认关闭；开启后到点会执行系统关机）
+#   触发条件：停电中且电量 ≤ shutdown_at_soc → 推送提醒 + 执行带倒计时的关机命令。
+#   取消方式：py -3 ecoflow_monitor.py cancel-shutdown（或 shutdown /a）
+# =====================================================================================
+[safety]
+auto_shutdown = false
+shutdown_at_soc = 10
+grace_seconds = 60          # 倒计时，留出保存工作的时间
+only_on_outage = true       # 只在停电（电池供电）时触发
+command = ""                # 留空 = 用 Windows 的 shutdown /s /t {seconds} /c "..."
+
+# =====================================================================================
+# 局域网只读状态页（手机浏览器直接打开，不用装 App）
+#   启动后访问 http://<电脑局域网IP>:8765/   设了 token 就带 ?t=口令
+# =====================================================================================
+[web]
+enabled = false
+port = 8765
+token = ""
+bind = "0.0.0.0"
+
+# =====================================================================================
+# 多设备（可选）：再加一台电源时，在下面追加一段 [[device]]
+#   目前额外设备支持 source = "app"（同一个 EcoFlow 账号下的其它设备）
+#   主设备仍由上面的 [ecoflow] 段决定
+# =====================================================================================
+# [[device]]
+# name = "阳台 Delta 3"
+# source = "app"
+# sn = "P231ZE1CDJ4F0223"
+
+# =====================================================================================
+# 蓝牙直读（可选，本地取数：断网、云端不可用时也能读到电量与功率）
+#   安全说明：只做 ECDH 握手 + 用你的 userId 认证 + 读数据；不发任何设置命令，
+#             也绝不发送绑定命令（0x35:85）。需要 pip install bleak cryptography。
+#   先用界面「4. 蓝牙诊断」扫描并「记住这台设备」，这里会自动填好 address/name。
+# =====================================================================================
+[ble]
+enabled = false
+address = ""            # 形如 E4:B3:23:XX:XX:XX
+name = "EF-R3"          # 广播名前缀，用于自动查找
+user_id = ""            # EcoFlow 账号 userId；留空会自动云端获取并缓存在 state/ble_user_id.txt
+
+# =====================================================================================
+# 推送渠道：channels 里写要启用哪些，可多选。
+# 可选值：console, wecom, dingtalk, feishu, serverchan, pushplus, bark, ntfy,
+#        telegram, webhook, windows_toast
+# 只需要配好你要用的那个渠道即可，其余留空无影响。
+# =====================================================================================
+
+[push]
+# 推荐：wecom（企业微信群机器人，免费、无需装 App 以外的东西）
+# 手机党 iOS 推荐再加一个 bark；Android 推荐 ntfy
+channels = ["console", "wecom"]
+
+# 企业微信群机器人：群设置 → 群机器人 → 添加 → 复制 Webhook 地址
+[push.wecom]
+webhook = ""
+
+# 钉钉群机器人：安全设置若选「自定义关键词」，把关键词填到 keyword
+[push.dingtalk]
+webhook = ""
+keyword = "停电"
+
+# 飞书群机器人 Webhook
+[push.feishu]
+webhook = ""
+
+# Server酱³（微信推送）：https://sct.ftqq.com 获取 SendKey
+[push.serverchan]
+sendkey = ""
+
+# PushPlus（微信推送）：https://www.pushplus.plus 获取 token
+[push.pushplus]
+token = ""
+
+# Bark（iOS）：App 首页的推送地址里的那串 key
+[push.bark]
+server = "https://api.day.app"
+key = ""
+sound = "alarm"
+level = "timeSensitive"
+
+# ntfy（Android / 网页 / 自建）：topic 建议改成一串只有你知道的随机字符
+[push.ntfy]
+server = "https://ntfy.sh"
+topic = ""
+token = ""
+priority = 4
+
+# Telegram Bot
+[push.telegram]
+bot_token = ""
+chat_id = ""
+
+# 自定义 Webhook：收到 POST JSON {source, kind, title, text}
+[push.webhook]
+url = ""
+
+# 邮件推送（SMTP）—— 国内邮箱一般要用「授权码」，不是登录密码
+#   QQ 邮箱：   smtp.qq.com      465  ssl      授权码在「设置→账户→POP3/SMTP服务」里生成
+#   163 邮箱：  smtp.163.com     465  ssl      授权码在「设置→POP3/SMTP/IMAP」里生成
+#   企业微信邮箱：smtp.exmail.qq.com 465 ssl
+#   Gmail：     smtp.gmail.com   587  starttls 需要「应用专用密码」
+#   Outlook：   smtp.office365.com 587 starttls
+[push.smtp]
+host = ""
+port = 465
+security = "ssl"          # ssl（465）/ starttls（587/25）/ none（仅本地测试）
+username = ""             # 发件邮箱完整地址
+password = ""             # 授权码
+from = ""                 # 留空则用 username
+to = ""                   # 收件人，多个用逗号分隔
+subject_prefix = "[睿3 监控] "
+
+# Windows 桌面通知（电脑还开着时可以直接看到）
+[push.windows_toast]
+enabled = false
+
+# ---------------------------------------------------------------------------------
+# 界面（一般不用手改；在界面上调过会自动写回来）
+# ---------------------------------------------------------------------------------
+[ui]
+# 主题：auto（跟随系统）/ light / dark
+theme = "auto"
+# 窗口特效：smooth（默认，流畅优先）/ fancy（Win11 云母材质）
+effects = "smooth"
+# 迷你悬浮条：桌面置顶小条，随时看电量 / 功率（也可在「电源保护」页勾选）
+mini_bar = false
+# 迷你悬浮条的位置（拖动后自动记录为 "x,y"，留空 = 默认右下角）
+mini_bar_pos = ""

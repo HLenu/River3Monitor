@@ -1,0 +1,28 @@
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyd
+.pytest_cache/
+
+# PyInstaller & Build artifacts (saves ~380MB)
+build/River3Monitor/
+build/_work/
+dist/
+*.spec.bak
+
+# Sensitive user config & Runtime data (Strictly Excluded)
+config.toml
+*.bak
+*.bak.*
+logs/
+state/
+_gui_*.toml
+work_*.toml
+*.csv
+
+# OS & Editor
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini

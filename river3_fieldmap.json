@@ -1,0 +1,1807 @@
+{
+ "River3BMSHeartBeatReport": {
+  "accu_chg_cap": {
+   "label": "optional",
+   "num": 50,
+   "type": "uint32"
+  },
+  "accu_chg_energy": {
+   "label": "optional",
+   "num": 79,
+   "type": "uint32"
+  },
+  "accu_dsg_cap": {
+   "label": "optional",
+   "num": 51,
+   "type": "uint32"
+  },
+  "accu_dsg_energy": {
+   "label": "optional",
+   "num": 80,
+   "type": "uint32"
+  },
+  "act_soc": {
+   "label": "optional",
+   "num": 42,
+   "type": "float"
+  },
+  "afe_sys_status": {
+   "label": "optional",
+   "num": 71,
+   "type": "uint32"
+  },
+  "all_bms_fault": {
+   "label": "optional",
+   "num": 49,
+   "type": "uint32"
+  },
+  "all_err_code": {
+   "label": "optional",
+   "num": 48,
+   "type": "uint32"
+  },
+  "amp": {
+   "label": "optional",
+   "num": 8,
+   "type": "int32"
+  },
+  "balance_cmd": {
+   "label": "optional",
+   "num": 69,
+   "type": "uint32"
+  },
+  "balance_state": {
+   "label": "optional",
+   "num": 30,
+   "type": "uint32"
+  },
+  "bms_alarm_state1": {
+   "label": "optional",
+   "num": 74,
+   "type": "uint32"
+  },
+  "bms_alarm_state2": {
+   "label": "optional",
+   "num": 75,
+   "type": "uint32"
+  },
+  "bms_fault": {
+   "label": "optional",
+   "num": 22,
+   "type": "uint32"
+  },
+  "bms_fault_state": {
+   "label": "optional",
+   "num": 78,
+   "type": "uint32"
+  },
+  "bms_heartbeat_ver": {
+   "label": "optional",
+   "num": 37,
+   "type": "uint32"
+  },
+  "bms_protect_state1": {
+   "label": "optional",
+   "num": 76,
+   "type": "uint32"
+  },
+  "bms_protect_state2": {
+   "label": "optional",
+   "num": 77,
+   "type": "uint32"
+  },
+  "bms_sn": {
+   "label": "optional",
+   "num": 39,
+   "type": "string"
+  },
+  "bq_sys_stat_reg": {
+   "label": "optional",
+   "num": 23,
+   "type": "uint32"
+  },
+  "calendar_soh": {
+   "label": "optional",
+   "num": 53,
+   "type": "float"
+  },
+  "cell_id": {
+   "label": "optional",
+   "num": 3,
+   "type": "uint32"
+  },
+  "cell_ntc_num": {
+   "label": "optional",
+   "num": 34,
+   "type": "uint32"
+  },
+  "cell_series_num": {
+   "label": "optional",
+   "num": 32,
+   "type": "uint32"
+  },
+  "cell_temp": {
+   "label": "repeated",
+   "num": 35,
+   "type": "int32"
+  },
+  "cell_vol": {
+   "label": "repeated",
+   "num": 33,
+   "type": "uint32"
+  },
+  "chg_dsg_state": {
+   "label": "optional",
+   "num": 47,
+   "type": "uint32"
+  },
+  "cur_sensor_ntc_num": {
+   "label": "optional",
+   "num": 61,
+   "type": "uint32"
+  },
+  "cur_sensor_temp": {
+   "label": "repeated",
+   "num": 62,
+   "type": "int32"
+  },
+  "cycle_soh": {
+   "label": "optional",
+   "num": 54,
+   "type": "float"
+  },
+  "cycles": {
+   "label": "optional",
+   "num": 14,
+   "type": "uint32"
+  },
+  "design_cap": {
+   "label": "optional",
+   "num": 11,
+   "type": "uint32"
+  },
+  "diff_soc": {
+   "label": "optional",
+   "num": 43,
+   "type": "float"
+  },
+  "ecloud_ocv": {
+   "label": "optional",
+   "num": 38,
+   "type": "uint32"
+  },
+  "env_ntc_num": {
+   "label": "optional",
+   "num": 57,
+   "type": "uint32"
+  },
+  "env_temp": {
+   "label": "repeated",
+   "num": 58,
+   "type": "int32"
+  },
+  "err_code": {
+   "label": "optional",
+   "num": 4,
+   "type": "uint32"
+  },
+  "f32_show_soc": {
+   "label": "optional",
+   "num": 25,
+   "type": "float"
+  },
+  "full_cap": {
+   "label": "optional",
+   "num": 13,
+   "type": "uint32"
+  },
+  "heatfilm_ntc_num": {
+   "label": "optional",
+   "num": 59,
+   "type": "uint32"
+  },
+  "heatfilm_temp": {
+   "label": "repeated",
+   "num": 60,
+   "type": "int32"
+  },
+  "hw_ver": {
+   "label": "optional",
+   "num": 36,
+   "type": "string"
+  },
+  "input_watts": {
+   "label": "optional",
+   "num": 26,
+   "type": "uint32"
+  },
+  "max_cell_temp": {
+   "label": "optional",
+   "num": 18,
+   "type": "int32"
+  },
+  "max_cell_vol": {
+   "label": "optional",
+   "num": 16,
+   "type": "uint32"
+  },
+  "max_cur_sensor_temp": {
+   "label": "optional",
+   "num": 67,
+   "type": "int32"
+  },
+  "max_env_temp": {
+   "label": "optional",
+   "num": 63,
+   "type": "int32"
+  },
+  "max_heatfilm_temp": {
+   "label": "optional",
+   "num": 65,
+   "type": "int32"
+  },
+  "max_mos_temp": {
+   "label": "optional",
+   "num": 20,
+   "type": "int32"
+  },
+  "max_vol_diff": {
+   "label": "optional",
+   "num": 31,
+   "type": "uint32"
+  },
+  "mcu_pin_in_status": {
+   "label": "optional",
+   "num": 72,
+   "type": "uint32"
+  },
+  "mcu_pin_out_status": {
+   "label": "optional",
+   "num": 73,
+   "type": "uint32"
+  },
+  "min_cell_temp": {
+   "label": "optional",
+   "num": 19,
+   "type": "int32"
+  },
+  "min_cell_vol": {
+   "label": "optional",
+   "num": 17,
+   "type": "uint32"
+  },
+  "min_cur_sensor_temp": {
+   "label": "optional",
+   "num": 68,
+   "type": "int32"
+  },
+  "min_env_temp": {
+   "label": "optional",
+   "num": 64,
+   "type": "int32"
+  },
+  "min_heatfilm_temp": {
+   "label": "optional",
+   "num": 66,
+   "type": "int32"
+  },
+  "min_mos_temp": {
+   "label": "optional",
+   "num": 21,
+   "type": "int32"
+  },
+  "mos_ntc_num": {
+   "label": "optional",
+   "num": 55,
+   "type": "uint32"
+  },
+  "mos_state": {
+   "label": "optional",
+   "num": 29,
+   "type": "uint32"
+  },
+  "mos_temp": {
+   "label": "repeated",
+   "num": 56,
+   "type": "int32"
+  },
+  "num": {
+   "label": "optional",
+   "num": 1,
+   "type": "uint32"
+  },
+  "open_bms_flag": {
+   "label": "optional",
+   "num": 10,
+   "type": "uint32"
+  },
+  "output_watts": {
+   "label": "optional",
+   "num": 27,
+   "type": "uint32"
+  },
+  "pack_sn": {
+   "label": "optional",
+   "num": 81,
+   "type": "string"
+  },
+  "product_detail": {
+   "label": "optional",
+   "num": 41,
+   "type": "uint32"
+  },
+  "product_type": {
+   "label": "optional",
+   "num": 40,
+   "type": "uint32"
+  },
+  "real_soh": {
+   "label": "optional",
+   "num": 52,
+   "type": "float"
+  },
+  "remain_balance_time": {
+   "label": "repeated",
+   "num": 70,
+   "type": "uint32"
+  },
+  "remain_cap": {
+   "label": "optional",
+   "num": 12,
+   "type": "uint32"
+  },
+  "remain_time": {
+   "label": "optional",
+   "num": 28,
+   "type": "uint32"
+  },
+  "soc": {
+   "label": "optional",
+   "num": 6,
+   "type": "uint32"
+  },
+  "soh": {
+   "label": "optional",
+   "num": 15,
+   "type": "uint32"
+  },
+  "sys_loader_ver": {
+   "label": "optional",
+   "num": 45,
+   "type": "uint32"
+  },
+  "sys_state": {
+   "label": "optional",
+   "num": 46,
+   "type": "uint32"
+  },
+  "sys_ver": {
+   "label": "optional",
+   "num": 5,
+   "type": "uint32"
+  },
+  "tag_chg_amp": {
+   "label": "optional",
+   "num": 24,
+   "type": "uint32"
+  },
+  "target_soc": {
+   "label": "optional",
+   "num": 44,
+   "type": "float"
+  },
+  "temp": {
+   "label": "optional",
+   "num": 9,
+   "type": "int32"
+  },
+  "type": {
+   "label": "optional",
+   "num": 2,
+   "type": "uint32"
+  },
+  "vol": {
+   "label": "optional",
+   "num": 7,
+   "type": "uint32"
+  },
+  "water_in_flag": {
+   "label": "optional",
+   "num": 82,
+   "type": "uint32"
+  }
+ },
+ "River3CMSHeartBeatReport": {
+  "msg32_2_1": {
+   "label": "optional",
+   "msg": "River3CMSStatus1",
+   "num": 1,
+   "type": "message"
+  },
+  "msg32_2_2": {
+   "label": "optional",
+   "msg": "River3CMSStatus2",
+   "num": 2,
+   "type": "message"
+  }
+ },
+ "River3CMSStatus1": {
+  "ac_out_freq": {
+   "label": "optional",
+   "num": 9,
+   "type": "uint32"
+  },
+  "bms_is_conn_state": {
+   "label": "repeated",
+   "num": 16,
+   "type": "sint32"
+  },
+  "cms_batt_soc": {
+   "label": "optional",
+   "num": 15,
+   "type": "float"
+  },
+  "cms_batt_vol_mv": {
+   "label": "optional",
+   "num": 4,
+   "type": "sint32"
+  },
+  "cms_chg_dsg_state": {
+   "label": "optional",
+   "num": 14,
+   "type": "sint32"
+  },
+  "cms_chg_rem_time": {
+   "label": "optional",
+   "num": 12,
+   "type": "uint32"
+  },
+  "cms_chg_req_amp": {
+   "label": "optional",
+   "num": 5,
+   "type": "uint32"
+  },
+  "cms_dsg_rem_time": {
+   "label": "optional",
+   "num": 13,
+   "type": "uint32"
+  },
+  "cms_max_chg_soc": {
+   "label": "optional",
+   "num": 7,
+   "type": "uint32"
+  },
+  "cms_min_dsg_soc": {
+   "label": "optional",
+   "num": 8,
+   "type": "uint32"
+  },
+  "cms_oil_off_soc": {
+   "label": "optional",
+   "num": 23,
+   "type": "uint32"
+  },
+  "cms_status_misc1": {
+   "label": "optional",
+   "num": 1,
+   "type": "sint32"
+  },
+  "cms_status_misc10": {
+   "label": "optional",
+   "num": 20,
+   "type": "sint32"
+  },
+  "cms_status_misc11": {
+   "label": "optional",
+   "num": 21,
+   "type": "sint32"
+  },
+  "cms_status_misc12": {
+   "label": "optional",
+   "num": 22,
+   "type": "sint32"
+  },
+  "cms_status_misc2": {
+   "label": "optional",
+   "num": 2,
+   "type": "sint32"
+  },
+  "cms_status_misc3": {
+   "label": "optional",
+   "num": 3,
+   "type": "sint32"
+  },
+  "cms_status_misc4": {
+   "label": "optional",
+   "num": 6,
+   "type": "sint32"
+  },
+  "cms_status_misc5": {
+   "label": "optional",
+   "num": 10,
+   "type": "sint32"
+  },
+  "cms_status_misc6": {
+   "label": "optional",
+   "num": 11,
+   "type": "sint32"
+  },
+  "cms_status_misc7": {
+   "label": "optional",
+   "num": 17,
+   "type": "sint32"
+  },
+  "cms_status_misc8": {
+   "label": "optional",
+   "num": 18,
+   "type": "sint32"
+  },
+  "cms_status_misc9": {
+   "label": "optional",
+   "num": 19,
+   "type": "sint32"
+  }
+ },
+ "River3CMSStatus2": {
+  "cms_status_misc13": {
+   "label": "optional",
+   "num": 1,
+   "type": "sint32"
+  },
+  "cms_status_misc14": {
+   "label": "optional",
+   "num": 2,
+   "type": "sint32"
+  },
+  "cms_status_misc15": {
+   "label": "optional",
+   "num": 3,
+   "type": "sint32"
+  },
+  "cms_status_misc16": {
+   "label": "optional",
+   "num": 4,
+   "type": "sint32"
+  },
+  "cms_status_misc17": {
+   "label": "optional",
+   "num": 5,
+   "type": "sint32"
+  }
+ },
+ "River3CfgEnergyBackup": {
+  "energy_backup_en": {
+   "label": "optional",
+   "num": 1,
+   "type": "uint32"
+  },
+  "energy_backup_start_soc": {
+   "label": "optional",
+   "num": 2,
+   "type": "uint32"
+  }
+ },
+ "River3DisplayPropertyUpload": {
+  "ac_always_on_flag": {
+   "label": "optional",
+   "num": 22,
+   "type": "uint32"
+  },
+  "ac_always_on_mini_soc": {
+   "label": "optional",
+   "num": 23,
+   "type": "uint32"
+  },
+  "ac_out_freq": {
+   "label": "optional",
+   "num": 211,
+   "type": "uint32"
+  },
+  "ac_standby_time": {
+   "label": "optional",
+   "num": 19,
+   "type": "uint32"
+  },
+  "bms_batt_soc": {
+   "label": "optional",
+   "num": 242,
+   "type": "float"
+  },
+  "bms_batt_soh": {
+   "label": "optional",
+   "num": 243,
+   "type": "float"
+  },
+  "bms_chg_dsg_state": {
+   "label": "optional",
+   "num": 281,
+   "type": "uint32"
+  },
+  "bms_chg_rem_time": {
+   "label": "optional",
+   "num": 255,
+   "type": "uint32"
+  },
+  "bms_design_cap": {
+   "label": "optional",
+   "num": 248,
+   "type": "uint32"
+  },
+  "bms_dsg_rem_time": {
+   "label": "optional",
+   "num": 254,
+   "type": "uint32"
+  },
+  "bms_err_code": {
+   "label": "optional",
+   "num": 140,
+   "type": "uint32"
+  },
+  "bms_max_cell_temp": {
+   "label": "optional",
+   "num": 259,
+   "type": "int32"
+  },
+  "bms_max_mos_temp": {
+   "label": "optional",
+   "num": 261,
+   "type": "int32"
+  },
+  "bms_min_cell_temp": {
+   "label": "optional",
+   "num": 258,
+   "type": "int32"
+  },
+  "bms_min_mos_temp": {
+   "label": "optional",
+   "num": 260,
+   "type": "int32"
+  },
+  "cfg_ac_out_open": {
+   "label": "optional",
+   "num": 76,
+   "type": "uint32"
+  },
+  "cms_batt_soc": {
+   "label": "optional",
+   "num": 262,
+   "type": "float"
+  },
+  "cms_batt_soh": {
+   "label": "optional",
+   "num": 263,
+   "type": "float"
+  },
+  "cms_bms_run_state": {
+   "label": "optional",
+   "num": 275,
+   "type": "uint32"
+  },
+  "cms_chg_dsg_state": {
+   "label": "optional",
+   "num": 282,
+   "type": "uint32"
+  },
+  "cms_chg_rem_time": {
+   "label": "optional",
+   "num": 269,
+   "type": "uint32"
+  },
+  "cms_dsg_rem_time": {
+   "label": "optional",
+   "num": 268,
+   "type": "uint32"
+  },
+  "cms_max_chg_soc": {
+   "label": "optional",
+   "num": 270,
+   "type": "uint32"
+  },
+  "cms_min_dsg_soc": {
+   "label": "optional",
+   "num": 271,
+   "type": "uint32"
+  },
+  "dc_out_open": {
+   "label": "optional",
+   "num": 74,
+   "type": "uint32"
+  },
+  "dev_sleep_state": {
+   "label": "optional",
+   "num": 212,
+   "type": "uint32"
+  },
+  "dev_standby_time": {
+   "label": "optional",
+   "num": 17,
+   "type": "uint32"
+  },
+  "display_statistics_sum": {
+   "label": "optional",
+   "msg": "River3DisplayStatisticsRecordList",
+   "num": 463,
+   "type": "message"
+  },
+  "en_beep": {
+   "label": "optional",
+   "num": 195,
+   "type": "uint32"
+  },
+  "energy_backup_en": {
+   "label": "optional",
+   "num": 7,
+   "type": "uint32"
+  },
+  "energy_backup_start_soc": {
+   "label": "optional",
+   "num": 8,
+   "type": "uint32"
+  },
+  "errcode": {
+   "label": "optional",
+   "num": 1,
+   "type": "uint32"
+  },
+  "flow_info_12v": {
+   "label": "optional",
+   "num": 33,
+   "type": "uint32"
+  },
+  "flow_info_ac2dc": {
+   "label": "optional",
+   "num": 45,
+   "type": "uint32"
+  },
+  "flow_info_ac_in": {
+   "label": "optional",
+   "num": 47,
+   "type": "uint32"
+  },
+  "flow_info_ac_out": {
+   "label": "optional",
+   "num": 367,
+   "type": "uint32"
+  },
+  "flow_info_bms_chg": {
+   "label": "optional",
+   "num": 153,
+   "type": "uint32"
+  },
+  "flow_info_bms_dsg": {
+   "label": "optional",
+   "num": 152,
+   "type": "uint32"
+  },
+  "flow_info_dc2ac": {
+   "label": "optional",
+   "num": 46,
+   "type": "uint32"
+  },
+  "flow_info_dcp2_in": {
+   "label": "optional",
+   "num": 78,
+   "type": "uint32"
+  },
+  "flow_info_dcp2_out": {
+   "label": "optional",
+   "num": 79,
+   "type": "uint32"
+  },
+  "flow_info_dcp_in": {
+   "label": "optional",
+   "num": 423,
+   "type": "uint32"
+  },
+  "flow_info_dcp_out": {
+   "label": "optional",
+   "num": 424,
+   "type": "uint32"
+  },
+  "flow_info_pv": {
+   "label": "optional",
+   "num": 360,
+   "type": "uint32"
+  },
+  "flow_info_qcusb1": {
+   "label": "optional",
+   "num": 13,
+   "type": "uint32"
+  },
+  "flow_info_qcusb2": {
+   "label": "optional",
+   "num": 14,
+   "type": "uint32"
+  },
+  "flow_info_typec1": {
+   "label": "optional",
+   "num": 15,
+   "type": "uint32"
+  },
+  "flow_info_typec2": {
+   "label": "optional",
+   "num": 16,
+   "type": "uint32"
+  },
+  "led_mode": {
+   "label": "optional",
+   "num": 357,
+   "type": "uint32"
+  },
+  "llc_hv_lv_flag": {
+   "label": "optional",
+   "num": 227,
+   "type": "uint32"
+  },
+  "llc_inv_err_code": {
+   "label": "optional",
+   "num": 232,
+   "type": "uint32"
+  },
+  "low_power_alarm": {
+   "label": "optional",
+   "num": 358,
+   "type": "uint32"
+  },
+  "mppt_err_code": {
+   "label": "optional",
+   "num": 215,
+   "type": "uint32"
+  },
+  "output_power_off_memory": {
+   "label": "optional",
+   "num": 147,
+   "type": "uint32"
+  },
+  "pcs_fan_level": {
+   "label": "optional",
+   "num": 30,
+   "type": "uint32"
+  },
+  "pd_err_code": {
+   "label": "optional",
+   "num": 213,
+   "type": "uint32"
+  },
+  "plug_in_info_ac_charger_flag": {
+   "label": "optional",
+   "num": 202,
+   "type": "uint32"
+  },
+  "plug_in_info_ac_in_chg_hal_pow_max": {
+   "label": "optional",
+   "num": 458,
+   "type": "uint32"
+  },
+  "plug_in_info_ac_in_chg_pow_max": {
+   "label": "optional",
+   "num": 209,
+   "type": "uint32"
+  },
+  "plug_in_info_ac_in_feq": {
+   "label": "optional",
+   "num": 62,
+   "type": "uint32"
+  },
+  "plug_in_info_ac_in_flag": {
+   "label": "optional",
+   "num": 61,
+   "type": "uint32"
+  },
+  "plug_in_info_ac_out_dsg_pow_max": {
+   "label": "optional",
+   "num": 238,
+   "type": "uint32"
+  },
+  "plug_in_info_dcp2_charger_flag": {
+   "label": "optional",
+   "num": 85,
+   "type": "uint32"
+  },
+  "plug_in_info_dcp2_detail": {
+   "label": "optional",
+   "num": 87,
+   "type": "uint32"
+  },
+  "plug_in_info_dcp2_dsg_chg_type": {
+   "label": "optional",
+   "num": 84,
+   "type": "uint32"
+  },
+  "plug_in_info_dcp2_err_code": {
+   "label": "optional",
+   "num": 439,
+   "type": "uint32"
+  },
+  "plug_in_info_dcp2_firm_ver": {
+   "label": "optional",
+   "num": 90,
+   "type": "uint32"
+  },
+  "plug_in_info_dcp2_in_flag": {
+   "label": "optional",
+   "num": 83,
+   "type": "uint32"
+  },
+  "plug_in_info_dcp2_run_state": {
+   "label": "optional",
+   "num": 89,
+   "type": "uint32"
+  },
+  "plug_in_info_dcp2_sn": {
+   "label": "optional",
+   "num": 88,
+   "type": "string"
+  },
+  "plug_in_info_dcp2_type": {
+   "label": "optional",
+   "num": 86,
+   "type": "uint32"
+  },
+  "plug_in_info_dcp_charger_flag": {
+   "label": "optional",
+   "num": 435,
+   "type": "uint32"
+  },
+  "plug_in_info_dcp_detail": {
+   "label": "optional",
+   "num": 428,
+   "type": "uint32"
+  },
+  "plug_in_info_dcp_dsg_chg_type": {
+   "label": "optional",
+   "num": 431,
+   "type": "uint32"
+  },
+  "plug_in_info_dcp_err_code": {
+   "label": "optional",
+   "num": 438,
+   "type": "uint32"
+  },
+  "plug_in_info_dcp_firm_ver": {
+   "label": "optional",
+   "num": 434,
+   "type": "uint32"
+  },
+  "plug_in_info_dcp_in_flag": {
+   "label": "optional",
+   "num": 426,
+   "type": "uint32"
+  },
+  "plug_in_info_dcp_run_state": {
+   "label": "optional",
+   "num": 436,
+   "type": "uint32"
+  },
+  "plug_in_info_dcp_sn": {
+   "label": "optional",
+   "num": 433,
+   "type": "string"
+  },
+  "plug_in_info_dcp_type": {
+   "label": "optional",
+   "num": 427,
+   "type": "uint32"
+  },
+  "plug_in_info_pv_charger_flag": {
+   "label": "optional",
+   "num": 364,
+   "type": "uint32"
+  },
+  "plug_in_info_pv_chg_amp_max": {
+   "label": "optional",
+   "num": 365,
+   "type": "uint32"
+  },
+  "plug_in_info_pv_chg_vol_max": {
+   "label": "optional",
+   "num": 366,
+   "type": "uint32"
+  },
+  "plug_in_info_pv_dc_amp_max": {
+   "label": "optional",
+   "num": 356,
+   "type": "uint32"
+  },
+  "plug_in_info_pv_flag": {
+   "label": "optional",
+   "num": 362,
+   "type": "uint32"
+  },
+  "plug_in_info_pv_type": {
+   "label": "optional",
+   "num": 363,
+   "type": "uint32"
+  },
+  "pow_get_12v": {
+   "label": "optional",
+   "num": 37,
+   "type": "float"
+  },
+  "pow_get_ac": {
+   "label": "optional",
+   "num": 53,
+   "type": "float"
+  },
+  "pow_get_ac_in": {
+   "label": "optional",
+   "num": 54,
+   "type": "float"
+  },
+  "pow_get_ac_out": {
+   "label": "optional",
+   "num": 368,
+   "type": "float"
+  },
+  "pow_get_bms": {
+   "label": "optional",
+   "num": 158,
+   "type": "float"
+  },
+  "pow_get_dcp": {
+   "label": "optional",
+   "num": 425,
+   "type": "float"
+  },
+  "pow_get_dcp2": {
+   "label": "optional",
+   "num": 77,
+   "type": "float"
+  },
+  "pow_get_pv": {
+   "label": "optional",
+   "num": 361,
+   "type": "float"
+  },
+  "pow_get_qcusb1": {
+   "label": "optional",
+   "num": 9,
+   "type": "float"
+  },
+  "pow_get_qcusb2": {
+   "label": "optional",
+   "num": 10,
+   "type": "float"
+  },
+  "pow_get_typec1": {
+   "label": "optional",
+   "num": 11,
+   "type": "float"
+  },
+  "pow_get_typec2": {
+   "label": "optional",
+   "num": 12,
+   "type": "float"
+  },
+  "pow_in_sum_w": {
+   "label": "optional",
+   "num": 3,
+   "type": "float"
+  },
+  "pow_out_sum_w": {
+   "label": "optional",
+   "num": 4,
+   "type": "float"
+  },
+  "pv_chg_type": {
+   "label": "optional",
+   "num": 148,
+   "type": "uint32"
+  },
+  "screen_off_time": {
+   "label": "optional",
+   "num": 18,
+   "type": "uint32"
+  },
+  "silence_chg_watt": {
+   "label": "optional",
+   "num": 359,
+   "type": "uint32"
+  },
+  "time_task_change_cnt": {
+   "label": "optional",
+   "num": 286,
+   "type": "uint32"
+  },
+  "time_task_conflict_flag": {
+   "label": "optional",
+   "num": 285,
+   "type": "uint32"
+  },
+  "ups_alram": {
+   "label": "optional",
+   "num": 355,
+   "type": "uint32"
+  },
+  "xboost_en": {
+   "label": "optional",
+   "num": 25,
+   "type": "uint32"
+  }
+ },
+ "River3DisplayStatisticsRecordList": {
+  "list_info": {
+   "label": "repeated",
+   "msg": "River3StatisticsRecordItem",
+   "num": 1,
+   "packed": false,
+   "type": "message"
+  }
+ },
+ "River3Header": {
+  "ack_type": {
+   "label": "optional",
+   "num": 21,
+   "type": "int32"
+  },
+  "check_type": {
+   "label": "optional",
+   "num": 7,
+   "type": "int32"
+  },
+  "cmd_func": {
+   "label": "optional",
+   "num": 8,
+   "type": "int32"
+  },
+  "cmd_id": {
+   "label": "optional",
+   "num": 9,
+   "type": "int32"
+  },
+  "code": {
+   "label": "optional",
+   "num": 22,
+   "type": "string"
+  },
+  "d_dest": {
+   "label": "optional",
+   "num": 5,
+   "type": "int32"
+  },
+  "d_src": {
+   "label": "optional",
+   "num": 4,
+   "type": "int32"
+  },
+  "data_len": {
+   "label": "optional",
+   "num": 10,
+   "type": "int32"
+  },
+  "dest": {
+   "label": "optional",
+   "num": 3,
+   "type": "int32"
+  },
+  "device_sn": {
+   "label": "optional",
+   "num": 25,
+   "type": "string"
+  },
+  "enc_type": {
+   "label": "optional",
+   "num": 6,
+   "type": "int32"
+  },
+  "from": {
+   "label": "optional",
+   "num": 23,
+   "type": "string"
+  },
+  "is_ack": {
+   "label": "optional",
+   "num": 12,
+   "type": "int32"
+  },
+  "is_queue": {
+   "label": "optional",
+   "num": 20,
+   "type": "int32"
+  },
+  "is_rw_cmd": {
+   "label": "optional",
+   "num": 19,
+   "type": "int32"
+  },
+  "module_sn": {
+   "label": "optional",
+   "num": 24,
+   "type": "string"
+  },
+  "need_ack": {
+   "label": "optional",
+   "num": 11,
+   "type": "int32"
+  },
+  "payload_ver": {
+   "label": "optional",
+   "num": 17,
+   "type": "int32"
+  },
+  "pdata": {
+   "label": "optional",
+   "num": 1,
+   "type": "bytes"
+  },
+  "product_id": {
+   "label": "optional",
+   "num": 15,
+   "type": "int32"
+  },
+  "seq": {
+   "label": "optional",
+   "num": 14,
+   "type": "int32"
+  },
+  "src": {
+   "label": "optional",
+   "num": 2,
+   "type": "int32"
+  },
+  "time_snap": {
+   "label": "optional",
+   "num": 18,
+   "type": "int32"
+  },
+  "version": {
+   "label": "optional",
+   "num": 16,
+   "type": "int32"
+  }
+ },
+ "River3HeaderMessage": {
+  "header": {
+   "label": "repeated",
+   "msg": "River3Header",
+   "num": 1,
+   "packed": false,
+   "type": "message"
+  }
+ },
+ "River3RuntimePropertyUpload": {
+  "ac_phase_type": {
+   "label": "optional",
+   "num": 21,
+   "type": "uint32"
+  },
+  "bms_alm_state": {
+   "label": "optional",
+   "num": 250,
+   "type": "uint32"
+  },
+  "bms_alm_state_2": {
+   "label": "optional",
+   "num": 291,
+   "type": "uint32"
+  },
+  "bms_bal_state": {
+   "label": "optional",
+   "num": 246,
+   "type": "uint32"
+  },
+  "bms_batt_amp": {
+   "label": "optional",
+   "num": 245,
+   "type": "float"
+  },
+  "bms_batt_vol": {
+   "label": "optional",
+   "num": 244,
+   "type": "float"
+  },
+  "bms_err_code": {
+   "label": "optional",
+   "num": 253,
+   "type": "uint32"
+  },
+  "bms_firm_ver": {
+   "label": "optional",
+   "num": 241,
+   "type": "uint32"
+  },
+  "bms_flt_state": {
+   "label": "optional",
+   "num": 252,
+   "type": "uint32"
+  },
+  "bms_full_cap": {
+   "label": "optional",
+   "num": 247,
+   "type": "uint32"
+  },
+  "bms_high_temp_icon": {
+   "label": "optional",
+   "num": 278,
+   "type": "uint32"
+  },
+  "bms_limit_icon": {
+   "label": "optional",
+   "num": 280,
+   "type": "uint32"
+  },
+  "bms_low_temp_icon": {
+   "label": "optional",
+   "num": 279,
+   "type": "uint32"
+  },
+  "bms_max_cell_vol": {
+   "label": "optional",
+   "num": 257,
+   "type": "uint32"
+  },
+  "bms_min_cell_vol": {
+   "label": "optional",
+   "num": 256,
+   "type": "uint32"
+  },
+  "bms_overload_icon": {
+   "label": "optional",
+   "num": 276,
+   "type": "uint32"
+  },
+  "bms_pro_state": {
+   "label": "optional",
+   "num": 251,
+   "type": "uint32"
+  },
+  "bms_pro_state_2": {
+   "label": "optional",
+   "num": 292,
+   "type": "uint32"
+  },
+  "bms_remain_cap": {
+   "label": "optional",
+   "num": 249,
+   "type": "uint32"
+  },
+  "bms_warn_icon": {
+   "label": "optional",
+   "num": 277,
+   "type": "uint32"
+  },
+  "cms_batt_amp": {
+   "label": "optional",
+   "num": 265,
+   "type": "float"
+  },
+  "cms_batt_vol": {
+   "label": "optional",
+   "num": 264,
+   "type": "float"
+  },
+  "cms_chg_req_amp": {
+   "label": "optional",
+   "num": 267,
+   "type": "float"
+  },
+  "cms_chg_req_vol": {
+   "label": "optional",
+   "num": 266,
+   "type": "float"
+  },
+  "dcdc_chg_req_cur": {
+   "label": "optional",
+   "num": 376,
+   "type": "float"
+  },
+  "display_property_full_upload_period": {
+   "label": "optional",
+   "num": 293,
+   "type": "int32"
+  },
+  "display_property_incremental_upload_period": {
+   "label": "optional",
+   "num": 294,
+   "type": "int32"
+  },
+  "inv_main_fsmstate": {
+   "label": "optional",
+   "num": 349,
+   "type": "uint32"
+  },
+  "iot_firm_ver": {
+   "label": "optional",
+   "num": 177,
+   "type": "uint32"
+  },
+  "l1_main_fsmstate": {
+   "label": "optional",
+   "num": 350,
+   "type": "uint32"
+  },
+  "llc_bat_cur": {
+   "label": "optional",
+   "num": 385,
+   "type": "float"
+  },
+  "llc_bat_vol": {
+   "label": "optional",
+   "num": 384,
+   "type": "float"
+  },
+  "llc_bus_vol": {
+   "label": "optional",
+   "num": 386,
+   "type": "float"
+  },
+  "llc_inv_firm_ver": {
+   "label": "optional",
+   "num": 231,
+   "type": "uint32"
+  },
+  "llc_recv_cms_chg_req_vol": {
+   "label": "optional",
+   "num": 377,
+   "type": "float"
+  },
+  "mppt_firm_ver": {
+   "label": "optional",
+   "num": 178,
+   "type": "uint32"
+  },
+  "pcs_work_mode": {
+   "label": "optional",
+   "num": 24,
+   "type": "uint32"
+  },
+  "pd_bms_comm_err": {
+   "label": "optional",
+   "num": 174,
+   "type": "uint32"
+  },
+  "pd_firm_ver": {
+   "label": "optional",
+   "num": 176,
+   "type": "uint32"
+  },
+  "pd_iot_comm_err": {
+   "label": "optional",
+   "num": 175,
+   "type": "uint32"
+  },
+  "pd_llc_comm_err": {
+   "label": "optional",
+   "num": 173,
+   "type": "uint32"
+  },
+  "pd_mppt_comm_err": {
+   "label": "optional",
+   "num": 172,
+   "type": "uint32"
+  },
+  "plug_in_info_12v_amp": {
+   "label": "optional",
+   "num": 383,
+   "type": "float"
+  },
+  "plug_in_info_12v_vol": {
+   "label": "optional",
+   "num": 382,
+   "type": "float"
+  },
+  "plug_in_info_ac_in_amp": {
+   "label": "optional",
+   "num": 223,
+   "type": "float"
+  },
+  "plug_in_info_ac_in_vol": {
+   "label": "optional",
+   "num": 68,
+   "type": "float"
+  },
+  "plug_in_info_ac_out_amp": {
+   "label": "optional",
+   "num": 224,
+   "type": "float"
+  },
+  "plug_in_info_ac_out_freq": {
+   "label": "optional",
+   "num": 60,
+   "type": "uint32"
+  },
+  "plug_in_info_ac_out_type": {
+   "label": "optional",
+   "num": 59,
+   "type": "uint32"
+  },
+  "plug_in_info_ac_out_vol": {
+   "label": "optional",
+   "num": 67,
+   "type": "float"
+  },
+  "plug_in_info_bms_vol": {
+   "label": "optional",
+   "num": 169,
+   "type": "float"
+  },
+  "plug_in_info_dcp_amp": {
+   "label": "optional",
+   "num": 448,
+   "type": "float"
+  },
+  "plug_in_info_dcp_vol": {
+   "label": "optional",
+   "num": 443,
+   "type": "float"
+  },
+  "plug_in_info_pv_amp": {
+   "label": "optional",
+   "num": 381,
+   "type": "float"
+  },
+  "plug_in_info_pv_vol": {
+   "label": "optional",
+   "num": 380,
+   "type": "float"
+  },
+  "pv_vin_ref": {
+   "label": "optional",
+   "num": 338,
+   "type": "float"
+  },
+  "runtime_property_full_upload_period": {
+   "label": "optional",
+   "num": 295,
+   "type": "int32"
+  },
+  "runtime_property_incremental_upload_period": {
+   "label": "optional",
+   "num": 296,
+   "type": "int32"
+  },
+  "temp_pcs_ac": {
+   "label": "optional",
+   "num": 27,
+   "type": "float"
+  },
+  "temp_pcs_dc": {
+   "label": "optional",
+   "num": 26,
+   "type": "float"
+  },
+  "temp_pv": {
+   "label": "optional",
+   "num": 379,
+   "type": "float"
+  }
+ },
+ "River3SendHeaderMsg": {
+  "msg": {
+   "label": "repeated",
+   "msg": "River3Header",
+   "num": 1,
+   "packed": false,
+   "type": "message"
+  }
+ },
+ "River3SetCommand": {
+  "ac_standby_time": {
+   "label": "optional",
+   "num": 10,
+   "type": "int32"
+  },
+  "cfg_ac_out_open": {
+   "label": "optional",
+   "num": 76,
+   "type": "uint32"
+  },
+  "cfg_dc12v_out_open": {
+   "label": "optional",
+   "num": 18,
+   "type": "int32"
+  },
+  "cfg_energy_backup": {
+   "label": "optional",
+   "msg": "River3CfgEnergyBackup",
+   "num": 43,
+   "type": "message"
+  },
+  "cfg_led_mode": {
+   "label": "optional",
+   "num": 89,
+   "type": "uint32"
+  },
+  "cfg_power_off": {
+   "label": "optional",
+   "num": 3,
+   "type": "int32"
+  },
+  "cfg_utc_time": {
+   "label": "optional",
+   "num": 6,
+   "type": "uint32"
+  },
+  "cfg_utc_timezone": {
+   "label": "optional",
+   "num": 7,
+   "type": "int32"
+  },
+  "cms_max_chg_soc": {
+   "label": "optional",
+   "num": 33,
+   "type": "int32"
+  },
+  "cms_min_dsg_soc": {
+   "label": "optional",
+   "num": 34,
+   "type": "int32"
+  },
+  "dc_standby_time": {
+   "label": "optional",
+   "num": 11,
+   "type": "int32"
+  },
+  "dev_standby_time": {
+   "label": "optional",
+   "num": 13,
+   "type": "int32"
+  },
+  "en_beep": {
+   "label": "optional",
+   "num": 9,
+   "type": "int32"
+  },
+  "lcd_light": {
+   "label": "optional",
+   "num": 14,
+   "type": "int32"
+  },
+  "output_power_off_memory": {
+   "label": "optional",
+   "num": 141,
+   "type": "int32"
+  },
+  "plug_in_info_ac_in_chg_pow_max": {
+   "label": "optional",
+   "num": 54,
+   "type": "int32"
+  },
+  "plug_in_info_pv_dc_amp_max": {
+   "label": "optional",
+   "num": 87,
+   "type": "uint32"
+  },
+  "pv_chg_type": {
+   "label": "optional",
+   "num": 90,
+   "type": "uint32"
+  },
+  "screen_off_time": {
+   "label": "optional",
+   "num": 12,
+   "type": "int32"
+  },
+  "xboost_en": {
+   "label": "optional",
+   "num": 25,
+   "type": "int32"
+  }
+ },
+ "River3SetReply": {
+  "ac_standby_time": {
+   "label": "optional",
+   "num": 10,
+   "type": "int32"
+  },
+  "action_id": {
+   "label": "optional",
+   "num": 1,
+   "type": "int32"
+  },
+  "cfg_ac_out_open": {
+   "label": "optional",
+   "num": 76,
+   "type": "uint32"
+  },
+  "cfg_dc12v_out_open": {
+   "label": "optional",
+   "num": 18,
+   "type": "int32"
+  },
+  "cfg_energy_backup": {
+   "label": "optional",
+   "msg": "River3CfgEnergyBackup",
+   "num": 43,
+   "type": "message"
+  },
+  "cfg_led_mode": {
+   "label": "optional",
+   "num": 89,
+   "type": "uint32"
+  },
+  "cfg_utc_time": {
+   "label": "optional",
+   "num": 6,
+   "type": "uint32"
+  },
+  "cfg_utc_timezone": {
+   "label": "optional",
+   "num": 7,
+   "type": "int32"
+  },
+  "cms_max_chg_soc": {
+   "label": "optional",
+   "num": 33,
+   "type": "int32"
+  },
+  "cms_min_dsg_soc": {
+   "label": "optional",
+   "num": 34,
+   "type": "int32"
+  },
+  "config_ok": {
+   "label": "optional",
+   "num": 2,
+   "type": "bool"
+  },
+  "dc_out_open": {
+   "label": "optional",
+   "num": 74,
+   "type": "uint32"
+  },
+  "dc_standby_time": {
+   "label": "optional",
+   "num": 11,
+   "type": "int32"
+  },
+  "dev_standby_time": {
+   "label": "optional",
+   "num": 13,
+   "type": "int32"
+  },
+  "en_beep": {
+   "label": "optional",
+   "num": 9,
+   "type": "int32"
+  },
+  "lcd_light": {
+   "label": "optional",
+   "num": 14,
+   "type": "int32"
+  },
+  "output_power_off_memory": {
+   "label": "optional",
+   "num": 141,
+   "type": "int32"
+  },
+  "plug_in_info_ac_in_chg_pow_max": {
+   "label": "optional",
+   "num": 54,
+   "type": "int32"
+  },
+  "plug_in_info_pv_dc_amp_max": {
+   "label": "optional",
+   "num": 87,
+   "type": "uint32"
+  },
+  "pv_chg_type": {
+   "label": "optional",
+   "num": 90,
+   "type": "uint32"
+  },
+  "screen_off_time": {
+   "label": "optional",
+   "num": 12,
+   "type": "int32"
+  },
+  "xboost_en": {
+   "label": "optional",
+   "num": 25,
+   "type": "int32"
+  }
+ },
+ "River3StatisticsRecordItem": {
+  "statistics_content": {
+   "label": "optional",
+   "num": 2,
+   "type": "uint32"
+  },
+  "statistics_object": {
+   "label": "optional",
+   "msg": "River3StatisticsObject",
+   "num": 1,
+   "type": "enum"
+  }
+ }
+}

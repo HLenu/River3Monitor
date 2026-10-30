@@ -1,0 +1,327 @@
+"""主窗口：左侧导航、页面路由、状态总线与桌面迷你悬浮条。"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QAction, QIcon
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+from qfluentwidgets import (
+    FluentWindow,
+    InfoBar,
+    InfoBarPosition,
+    NavigationItemPosition,
+    setThemeColor,
+)
+
+from app import APP_NAME
+from app.resources import asset
+from app.core.config_store import ConfigStore
+from app.core.context import AppContext
+from app.core.status import history_series, history_snapshot, history_summary
+from app.design import ICONS, apply_appearance, set_effects_level
+from app.pages.dashboard import DashboardPage
+from app.pages.history import HistoryPage
+from app.pages.notify import NotifyPage
+from app.pages.power import PowerPage
+from app.pages.settings import SettingsPage
+from app.widgets.minibar import MiniBar
+
+
+class _HistoryLoader(QThread):
+    ready = Signal(list, dict)
+
+    def run(self) -> None:
+        try:
+            points = history_series(24)
+            stats = history_summary(24)
+        except Exception:
+            points, stats = [], {}
+        self.ready.emit(points, stats)
+
+
+class MainWindow(FluentWindow):
+    def __init__(self):
+        super().__init__()
+        self.ctx = AppContext(self)
+        theme = str(self.ctx.cfg.get("ui", {}).get("theme", "auto"))
+        accent = str(self.ctx.cfg.get("ui", {}).get("accent", "#0067c0"))
+        setThemeColor(accent)
+        apply_appearance(theme)
+
+        effects = str(self.ctx.cfg.get("ui", {}).get("effects", "smooth"))
+        set_effects_level(effects)
+        try:
+            self.setMicaEffectEnabled(effects == "fancy")
+        except Exception:
+            pass
+
+        try:
+            self.stackedWidget.setAnimationEnabled(False)
+        except Exception:
+            pass
+
+        self._history_loader: _HistoryLoader | None = None
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(300)
+        self._refresh_timer.timeout.connect(self._sync_status)
+
+        self.setWindowTitle(APP_NAME)
+        self.setMinimumSize(980, 660)
+        self._sized = False
+
+        self.navigationInterface.setExpandWidth(220)
+        self.navigationInterface.setCollapsible(True)
+        self.navigationInterface.expand(useAni=False)
+        try:
+            self.navigationInterface.setIndicatorAnimationEnabled(False)
+            self.navigationInterface.setAcrylicEnabled(False)
+        except Exception:
+            pass
+
+        self.dashboard = DashboardPage(self.ctx, self)
+        self.history = HistoryPage(self.ctx, self)
+        self.notify = NotifyPage(self.ctx, self)
+        self.power = PowerPage(self.ctx, self)
+        self.settings = SettingsPage(self.ctx, self)
+
+        self.addSubInterface(self.dashboard, ICONS["dashboard"], "实时状态")
+        self.addSubInterface(self.history, ICONS["history"], "历史分析")
+        self.addSubInterface(self.notify, ICONS["notify"], "通知告警")
+        self.addSubInterface(self.power, ICONS["power"], "电源保护")
+        self.addSubInterface(self.settings, ICONS["settings"], "设置与工具", NavigationItemPosition.BOTTOM)
+
+        self.ctx.toast.connect(self._show_toast)
+        self.ctx.statusChanged.connect(lambda: self._refresh_timer.start())
+        self.mini_bar: MiniBar | None = None
+        self._force_exit = False
+        self._tray_tip_shown = False
+        self._setup_tray()
+
+        self._sync_status()
+        self._refresh_chart()
+        QTimer.singleShot(0, self._restore_mini_bar)
+
+    def _show_toast(self, level: str, message: str) -> None:
+        factory = {
+            "info": InfoBar.info,
+            "success": InfoBar.success,
+            "warning": InfoBar.warning,
+            "error": InfoBar.error,
+        }.get(level, InfoBar.info)
+        factory(
+            title="",
+            content=message,
+            orient=Qt.Orientation.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.BOTTOM_RIGHT,
+            duration=3500,
+            parent=self,
+        )
+
+    def _sync_status(self) -> None:
+        status = self.ctx.status
+        running = self.ctx.monitor_running()
+        if not running and status.soc is None:
+            snap = history_snapshot()
+            if snap is not None:
+                status.apply_snapshot(snap)
+
+        grid = status.grid or "未知"
+        if running:
+            state_text = "监控运行中"
+        elif "后台监控" in status.source:
+            state_text = "计划任务监控中"
+        else:
+            state_text = "未运行"
+
+        parts = [state_text]
+        if status.soc is not None:
+            parts.append(f"电量 {status.soc:.0f}%")
+        if status.out_w is not None:
+            parts.append(f"负载 {status.out_w:.0f} W")
+        parts.append(f"供电: {grid}")
+
+        title = f"{APP_NAME} · " + "  ".join(parts)
+        if title != self.windowTitle():
+            self.setWindowTitle(title)
+        self.dashboard.refresh()
+        if self.mini_bar is not None:
+            self.mini_bar.refresh()
+
+        if hasattr(self, "act_tray_status"):
+            summary = f"供电: {grid}"
+            if status.soc is not None:
+                summary += f" · 电量 {status.soc:.0f}%"
+            if status.out_w is not None:
+                summary += f" · 负载 {status.out_w:.0f}W"
+            self.act_tray_status.setText(summary)
+            self.tray_icon.setToolTip(f"{APP_NAME}\n{summary}\n状态: {state_text}")
+            self.act_tray_monitor.setText("停止独立监控" if running else "启动独立监控")
+
+    def _setup_tray(self) -> None:
+        icon_path = asset("app.ico")
+        if not icon_path.exists():
+            icon_path = asset("app.png")
+        icon = QIcon(str(icon_path)) if icon_path.exists() else self.windowIcon()
+        self.setWindowIcon(icon)
+
+        self.tray_icon = QSystemTrayIcon(icon, self)
+        self.tray_icon.setToolTip(APP_NAME)
+
+        menu = QMenu()
+        self.act_tray_show = QAction("显示主界面", self)
+        self.act_tray_show.triggered.connect(self._show_window)
+        menu.addAction(self.act_tray_show)
+
+        menu.addSeparator()
+        self.act_tray_status = QAction("供电: 正在检测...", self)
+        self.act_tray_status.setEnabled(False)
+        menu.addAction(self.act_tray_status)
+
+        menu.addSeparator()
+        self.act_tray_monitor = QAction("启动独立监控", self)
+        self.act_tray_monitor.triggered.connect(self._toggle_monitor)
+        menu.addAction(self.act_tray_monitor)
+
+        self.act_tray_doctor = QAction("一键体检", self)
+        self.act_tray_doctor.triggered.connect(self._run_doctor)
+        menu.addAction(self.act_tray_doctor)
+
+        menu.addSeparator()
+        act_exit = QAction("退出程序", self)
+        act_exit.triggered.connect(self._exit_app)
+        menu.addAction(act_exit)
+
+        self.tray_icon.setContextMenu(menu)
+        self.tray_icon.activated.connect(self._on_tray_activated)
+        self.tray_icon.show()
+
+    def _show_window(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self._show_window()
+
+    def _toggle_monitor(self) -> None:
+        if self.ctx.monitor_running():
+            self.ctx.stop_monitor()
+        else:
+            self.ctx.start_monitor()
+        self._sync_status()
+
+    def _run_doctor(self) -> None:
+        self._show_window()
+        self.switchTo(self.settings)
+        if hasattr(self.settings, "stacked") and hasattr(self.settings, "tab_diag"):
+            self.settings.stacked.setCurrentWidget(self.settings.tab_diag)
+            if hasattr(self.settings, "pivot"):
+                self.settings.pivot.setCurrentItem("diag")
+        self.ctx.run_task(["doctor"], announce="正在执行系统体检与诊断")
+
+    def _exit_app(self) -> None:
+        self._force_exit = True
+        self.close()
+
+    def _restore_mini_bar(self) -> None:
+        if bool(ConfigStore.get(self.ctx.cfg, "ui.mini_bar", False)):
+            self.set_mini_bar_visible(True)
+
+    def set_mini_bar_visible(self, visible: bool, *, persist: bool = False) -> None:
+        if visible and self.mini_bar is None:
+            self.mini_bar = MiniBar(
+                self.ctx,
+                on_show_main=self._show_from_mini,
+                on_close=lambda: self.set_mini_bar_visible(False, persist=True),
+            )
+            self.mini_bar.start()
+        elif not visible and self.mini_bar is not None:
+            bar, self.mini_bar = self.mini_bar, None
+            bar.stop()
+            bar.deleteLater()
+        self.power.sync_mini_bar(visible)
+        if persist:
+            ConfigStore.set(self.ctx.cfg, "ui.mini_bar", bool(visible))
+            try:
+                self.ctx.store.save(self.ctx.cfg, backup=False)
+            except Exception:
+                pass
+
+    def _show_from_mini(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        close_to_tray = bool(ConfigStore.get(self.ctx.cfg, "ui.close_to_tray", True))
+        if not self._force_exit and close_to_tray:
+            event.ignore()
+            self.hide()
+            if not self._tray_tip_shown:
+                self._tray_tip_shown = True
+                if hasattr(self, "tray_icon") and self.tray_icon.isVisible():
+                    self.tray_icon.showMessage(
+                        APP_NAME,
+                        "程序已最小化到系统托盘，后台持续守护中。",
+                        QSystemTrayIcon.MessageIcon.Information,
+                        2000,
+                    )
+            return
+
+        bar, self.mini_bar = self.mini_bar, None
+        if bar is not None:
+            bar.stop()
+            bar.close()
+            bar.deleteLater()
+        if self.ctx.monitor_running():
+            self.ctx.stop_monitor()
+        if hasattr(self, "tray_icon"):
+            self.tray_icon.hide()
+        super().closeEvent(event)
+
+    def _refresh_chart(self) -> None:
+        QTimer.singleShot(1500, self._refresh_history_async)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._refresh_history_async)
+        self._timer.start(60_000)
+
+        self._idle_timer = QTimer(self)
+        self._idle_timer.timeout.connect(self._tick_status)
+        self._idle_timer.start(10_000)
+
+    def _tick_status(self) -> None:
+        if not self.ctx.monitor_running():
+            self._sync_status()
+
+    def _refresh_history_async(self) -> None:
+        if self._history_loader is not None and self._history_loader.isRunning():
+            return
+        loader = _HistoryLoader(self)
+        loader.ready.connect(self._apply_history)
+        loader.finished.connect(lambda: setattr(self, "_history_loader", None))
+        self._history_loader = loader
+        loader.start()
+
+    def _apply_history(self, points: list, stats: dict) -> None:
+        self.dashboard.refresh_chart(points, stats)
+        self.history.apply(points, stats)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._sized:
+            self._sized = True
+            screen = QApplication.primaryScreen().availableGeometry()
+            width = min(1180, max(980, screen.width() - 120))
+            height = min(800, max(660, screen.height() - 120))
+            self.resize(width, height)
+            self.move(
+                screen.x() + (screen.width() - width) // 2,
+                screen.y() + max(0, (screen.height() - height) // 2),
+            )
+            if width >= 1008:
+                self.navigationInterface.setExpandWidth(220)
+                self.navigationInterface.expand()
+        QApplication.processEvents()
