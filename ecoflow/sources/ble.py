@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from ecoflow.sources.base import BaseSource
+from ecoflow.sources.base import BaseSource, TelemetrySample
 from ecoflow.sources.proto import ProtoDecoder, decode_river3_payload
 
 logger = logging.getLogger("ecoflow.sources.ble")
@@ -505,7 +505,7 @@ class River3Ble:
                 if self.last_data_ts and time.time() - self.last_data_ts > 35:
                     raise RuntimeError("蓝牙 35 秒没有数据，触发重连")
                 if on_update and self.telemetry and self._telemetry_version != delivered_version:
-                    on_update(dict(self.telemetry))
+                    on_update(TelemetrySample(dict(self.telemetry), dict(self._field_received_at)))
                     delivered_version = self._telemetry_version
                 await asyncio.sleep(0.2)
         finally:
@@ -564,11 +564,10 @@ class BleSource(BaseSource):
                 device = River3Ble(self.address, self.serial, uid or self.user_id, decoder=self.decoder, log_fn=self.log)
                 self.state = "已连接"
 
-                def on_update(data: dict[str, Any]) -> None:
+                def on_update(sample: TelemetrySample) -> None:
                     with self.lock:
-                        self.telemetry = dict(data)
-                        now = time.monotonic()
-                        self._field_received_at = dict.fromkeys(data, now)
+                        self.telemetry = sample.data
+                        self._field_received_at = sample.received_at
                         self._sample_sequence += 1
 
                 asyncio.run(device.run_forever(self.stop_event, on_update))
@@ -577,7 +576,10 @@ class BleSource(BaseSource):
             except Exception as exc:
                 if self.stop_event.is_set():
                     break
-                self.reconnects += 1
+                with self.lock:
+                    self.telemetry.clear()
+                    self._field_received_at.clear()
+                    self.reconnects += 1
                 self.state = f"重连中（{exc}）"
                 if "not found" in str(exc).lower():
                     try:
@@ -592,12 +594,15 @@ class BleSource(BaseSource):
                 backoff = min(backoff * 2, 120)
         self.state = "已停止"
 
-    def read(self, wait: float = 5.0) -> dict[str, Any] | None:
-        stale = 30.0
+    def read_sample(self) -> TelemetrySample | None:
         with self.lock:
-            now = time.monotonic()
-            snapshot = {k: v for k, v in self.telemetry.items() if now - self._field_received_at.get(k, 0) <= stale}
-        return snapshot or None
+            if not self.telemetry:
+                return None
+            return TelemetrySample(dict(self.telemetry), dict(self._field_received_at), self.reconnects)
+
+    def read(self, wait: float = 5.0) -> dict[str, Any] | None:
+        sample = self.read_sample()
+        return (sample.current(time.monotonic()) or None) if sample else None
 
     def stop(self) -> None:
         self.stop_event.set()

@@ -3,12 +3,17 @@ from __future__ import annotations
 import logging
 import subprocess
 import sys
+import threading
+import time
+from contextlib import contextmanager
 from typing import Any, Callable
 
-from ecoflow.models import GridState, Metrics, Notice
+from ecoflow.models import GridState, Metrics, Notice, grid_wire_value
+from ecoflow.rules import valid_soc
 
 logger = logging.getLogger("ecoflow.service.safety")
 
+_shutdown_lock = threading.RLock()
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 
@@ -28,6 +33,40 @@ def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
     return default
 
 
+@contextmanager
+def _command_lock(cfg: Any):
+    """同一配置的监控进程与 cancel-shutdown CLI 共用 Windows 文件锁。"""
+    with _shutdown_lock:
+        if sys.platform != "win32" or not hasattr(cfg, "path"):
+            yield
+            return
+        import msvcrt
+
+        path = cfg.path(str(cfg.get("monitor.state_file", "state/monitor_state.json")))
+        path = path.with_suffix(path.suffix + ".shutdown.lock")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a+b") as handle:
+            handle.seek(0)
+            deadline = time.monotonic() + 25
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _cancel_command(cfg: Any) -> str:
+    custom = str(_cfg_get(cfg, "safety.cancel_command", "") or "").strip()
+    return custom or "shutdown /a"
+
+
 class SafetyGuard:
     """低电量自动安全关机守卫。
 
@@ -43,12 +82,19 @@ class SafetyGuard:
     ):
         self.cfg = cfg
         self._log = log_fn
-        self.dry_run = dry_run
-        self.enabled = bool(_cfg_get(cfg, "safety.auto_shutdown", False))
+        self.dry_run = dry_run or bool(_cfg_get(cfg, "safety.dry_run", False))
+        self.enabled = _cfg_get(cfg, "safety.auto_shutdown", False) is True
         self.threshold = float(_cfg_get(cfg, "safety.shutdown_at_soc", 10))
-        self.only_on_outage = bool(_cfg_get(cfg, "safety.only_on_outage", True))
+        self.only_on_outage = _cfg_get(cfg, "safety.only_on_outage", True) is not False
         self.grace = max(10, int(_cfg_get(cfg, "safety.grace_seconds", 60)))
+        self.confirm_samples = max(1, int(_cfg_get(cfg, "monitor.confirm_samples", 2)))
+        self.command = str(_cfg_get(cfg, "safety.command", "") or "").strip()
+        self.cancel_on_recovery = bool(_cfg_get(cfg, "safety.cancel_on_power_restored", True))
+        custom_cancel = str(_cfg_get(cfg, "safety.cancel_command", "") or "").strip()
+        self.cancel_command = custom_cancel or ("shutdown /a" if not self.command else "")
         self.triggered = False
+        self._low_streak = 0
+        self._shutdown_deadline: float | None = None
 
     def log(self, msg: str, level: str = "INFO") -> None:
         if self._log is not None:
@@ -57,38 +103,84 @@ class SafetyGuard:
             lvl = getattr(logging, level.upper(), logging.INFO)
             logger.log(lvl, msg)
 
-    def check(self, metrics: Metrics, grid_on: bool | GridState, *, fresh: bool = True) -> Notice | None:
-        if not fresh or not self.enabled or self.triggered or metrics.soc is None:
-            return None
-        if grid_on is GridState.UNKNOWN:
-            return None
-
-        # 检查当次新鲜采样的直接判定（不能仅依靠历史平滑的已确认状态）
-        observed = metrics.grid_on(
-            str(_cfg_get(self.cfg, "monitor.grid_rule", "auto")).lower(),
-            float(_cfg_get(self.cfg, "monitor.ac_vol_threshold", 100)),
-            float(_cfg_get(self.cfg, "monitor.ac_power_threshold", 5)),
-        )
-        if observed is not False:
-            return None
-        if self.only_on_outage and grid_on is not False:
-            return None
-        if float(metrics.soc) > self.threshold:
+    def check(
+        self, metrics: Metrics | None, grid_on: bool | GridState, *, fresh: bool = True,
+        grid_fresh: bool | None = None, soc_fresh: bool | None = None,
+        outage_confirmed: bool | None = None,
+        may_schedule: Callable[[], bool] | None = None,
+    ) -> Notice | None:
+        if not self.enabled:
             return None
 
+        grid_fresh = fresh if grid_fresh is None else grid_fresh
+        soc_fresh = fresh if soc_fresh is None else soc_fresh
+        grid_on = grid_wire_value(grid_on)
+        with _shutdown_lock:
+            observed = metrics.grid_on(
+                str(_cfg_get(self.cfg, "monitor.grid_rule", "auto")).lower(),
+                float(_cfg_get(self.cfg, "monitor.ac_vol_threshold", 100)),
+                float(_cfg_get(self.cfg, "monitor.ac_power_threshold", 5)),
+            ) if metrics is not None else GridState.UNKNOWN
+
+            if observed is not False:
+                self._low_streak = 0
+                if observed is True and grid_fresh and grid_on is True:
+                    return self._on_recovery()
+                return None
+            if not valid_soc(metrics.soc) or not metrics.soc <= self.threshold <= 100:
+                self._low_streak = 0
+                return None
+            if soc_fresh:
+                self._low_streak = min(self._low_streak + 1, self.confirm_samples)
+            if not fresh or self.triggered or self._low_streak < self.confirm_samples or grid_on is None:
+                return None
+            if self.only_on_outage and (grid_on is not False or outage_confirmed is False):
+                return None
+
+            return self._schedule(metrics, may_schedule)
+
+    def _on_recovery(self) -> Notice | None:
+        if not self.triggered:
+            return None
+        deadline = self._shutdown_deadline
+        if deadline is not None and time.monotonic() < deadline:
+            if not self.cancel_on_recovery or not self.cancel_command:
+                return None
+            try:
+                with _command_lock(self.cfg):
+                    if time.monotonic() < deadline:
+                        ok, info = self._run(self.cancel_command, cancel=True)
+                        if not ok:
+                            self.log(f"市电已恢复，取消关机失败：{info}", "ERROR")
+                            return Notice("shutdown", "⏻ 市电已恢复，取消关机失败", info, urgent=True)
+                        self.triggered = False
+                        self._shutdown_deadline = None
+                        self.log("市电已恢复，已清除关机倒计时", "WARN")
+                        return Notice("shutdown", "⏻ 市电已恢复，已清除关机倒计时")
+            except OSError as exc:
+                return Notice("shutdown", "⏻ 市电已恢复，取消关机失败", str(exc), urgent=True)
+        self.triggered = False
+        self._shutdown_deadline = None
+        return None
+
+    def _schedule(self, metrics: Metrics, may_schedule: Callable[[], bool] | None) -> Notice | None:
         command = ""
         try:
-            template = str(self.cfg.get("safety.command", "") or "")
-            command = template.format(seconds=self.grace) if template else (
+            command = self.command.format(seconds=self.grace) if self.command else (
                 f'shutdown /s /t {self.grace} /c "RIVER 3 battery low ({metrics.soc:.0f}%)"'
             )
-            self.triggered = True
-            ok, info = self._run(command)
+            with _command_lock(self.cfg):
+                if may_schedule is not None and not may_schedule():
+                    return None
+                started = time.monotonic()
+                ok, info = self._run(command)
+                if ok and not self.dry_run:
+                    self._shutdown_deadline = started + self.grace
         except Exception as exc:
             ok, info = False, f"{type(exc).__name__}: {exc}"
 
         self.triggered = bool(ok)
-        state = "已执行" if ok else f"执行失败（{info}）"
+        state = ("已模拟" if self.dry_run else "已执行") if ok else f"执行失败（{info}）"
         self.log(f"低电量安全关机：{state} → {command}", "WARN" if ok else "ERROR")
 
         if not ok:
@@ -100,6 +192,9 @@ class SafetyGuard:
                 urgent=True,
             )
 
+        if self.dry_run:
+            return Notice("shutdown", "⏻ 低电量关机演练", f"模拟命令：{command}", urgent=True)
+
         body = (
             f"剩余电量：{metrics.soc:.0f}%（阈值 {self.threshold:g}%）\n"
             f"已发出关机命令：{command}\n"
@@ -109,7 +204,7 @@ class SafetyGuard:
         )
         return Notice("shutdown", f"⏻ 电量低，{self.grace} 秒后自动关机", body, urgent=True)
 
-    def _run(self, command: str) -> tuple[bool, str]:
+    def _run(self, command: str, *, cancel: bool = False) -> tuple[bool, str]:
         if self.dry_run:
             self.log(f"[DRY-RUN] 模拟执行关机命令: {command}", "INFO")
             return True, "dry-run ok"
@@ -122,14 +217,14 @@ class SafetyGuard:
                 timeout=20,
                 creationflags=CREATE_NO_WINDOW,
             )
-            if proc.returncode == 0:
+            if proc.returncode == 0 or (cancel and not self.command and proc.returncode == 1116):
                 return True, "ok"
             return False, (proc.stderr or proc.stdout or "").strip()[:120]
         except Exception as exc:
             return False, str(exc)
 
 
-def cancel_shutdown(log_fn: Callable[[str, str], None] | None = None) -> int:
+def cancel_shutdown(log_fn: Callable[[str, str], None] | None = None, *, cfg: Any = None) -> int:
     """取消 Windows 系统的关机倒计时（执行 shutdown /a）。"""
     def log(msg: str, lvl: str = "INFO"):
         if log_fn:
@@ -138,14 +233,15 @@ def cancel_shutdown(log_fn: Callable[[str, str], None] | None = None) -> int:
             print(msg)
 
     try:
-        proc = subprocess.run(
-            "shutdown /a",
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            creationflags=CREATE_NO_WINDOW,
-        )
+        with _command_lock(cfg):
+            proc = subprocess.run(
+                _cancel_command(cfg),
+                shell=True,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                creationflags=CREATE_NO_WINDOW,
+            )
         out = (proc.stdout or proc.stderr or "").strip()
         if proc.returncode == 0:
             log(f"已取消系统关机倒计时（{out or 'OK'}）")

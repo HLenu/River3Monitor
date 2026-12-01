@@ -35,6 +35,7 @@ class TestSafetyShutdown(unittest.TestCase):
 
         # 2. 停电状态且电量跌破阈值 (10% <= 15%) -> 触发关机演练
         m_outage_low = Metrics(soc=10, ac_in_w=0.0, in_sum_w=0.0, out_w=50.0, chg_state=1)
+        self.assertIsNone(guard.check(m_outage_low, grid_on=False, fresh=True))
         notice = guard.check(m_outage_low, grid_on=False, fresh=True)
         self.assertIsNotNone(notice)
         self.assertTrue(guard.triggered)

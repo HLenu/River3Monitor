@@ -1,7 +1,27 @@
 from __future__ import annotations
 
+import time
+from dataclasses import dataclass
 from abc import ABC, abstractmethod
 from typing import Any
+
+
+TELEMETRY_MAX_AGE = 30.0
+
+
+@dataclass(frozen=True)
+class TelemetrySample:
+    data: dict[str, Any]
+    received_at: dict[str, float]
+    generation: int = 0
+
+    @classmethod
+    def polled(cls, data: dict[str, Any] | None) -> TelemetrySample | None:
+        return cls(data, dict.fromkeys(data, time.monotonic())) if data else None
+
+    def current(self, now: float) -> dict[str, Any]:
+        return {key: value for key, value in self.data.items()
+                if 0 <= now - self.received_at[key] <= TELEMETRY_MAX_AGE}
 
 
 class BaseSource(ABC):

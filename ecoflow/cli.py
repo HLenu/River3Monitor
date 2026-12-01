@@ -409,7 +409,7 @@ def main(argv: list[str] | None = None, stdout_fn: Any = None) -> int:
     log = Logger(cfg, sink=stdout_fn)
 
     if args.command == "cancel-shutdown":
-        return cancel_shutdown(log)
+        return cancel_shutdown(log, cfg=cfg)
 
     handlers = {
         "run": cmd_run,

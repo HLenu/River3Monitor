@@ -45,16 +45,20 @@ class MonitorThread(QThread):
                 log_fn=lambda msg, *a: self.logLine.emit(msg),
             )
             self._service.add_observer(lambda snap: self.snapshotReady.emit(snap))
-            self._service.run_forever()
+            if not self.isInterruptionRequested():
+                self._service.run_forever()
         except Exception as exc:
             self.logLine.emit(f"[MonitorThread] 异常退出: {exc}")
         finally:
+            self._service = None
             self._is_running = False
             self.stoppedMonitoring.emit()
 
     def stop(self) -> None:
-        if self._service is not None:
-            self._service.stop()
+        self.requestInterruption()
+        service = self._service
+        if service is not None:
+            service.stop()
         self.wait(3000)
 
 

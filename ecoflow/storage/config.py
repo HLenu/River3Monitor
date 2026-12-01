@@ -53,7 +53,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "shutdown_at_soc": 10,
         "only_on_outage": True,
         "grace_seconds": 60,
+        "dry_run": False,
+        "cancel_on_power_restored": True,
         "command": "",
+        "cancel_command": "",
     },
     "web": {
         "enabled": False,

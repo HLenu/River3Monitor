@@ -57,11 +57,15 @@ class HeartbeatListener:
             except OSError:
                 break
 
+    def observation(self) -> tuple[bool | None, float | None]:
+        seen = self.last_seen
+        if seen is None:
+            return None, None
+        return time.monotonic() - seen <= self.timeout, seen
+
     def status(self) -> bool | None:
         """返回市电状态：True 在线 / False 停电（静默）/ None 未收到过任何包。"""
-        if self.last_seen is None:
-            return None
-        return (time.monotonic() - self.last_seen) <= self.timeout
+        return self.observation()[0]
 
     def read(self) -> dict[str, Any] | None:
         st = self.status()

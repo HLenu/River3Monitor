@@ -76,13 +76,12 @@ class PowerPage(BasePage):
 
         self.shutdown_dry = CheckBox(self)
         self.shutdown_dry.setText("Dry-Run 演练模式（仅记录日志与发送通知，不真关机）")
-        self.shutdown_dry.setChecked(bool(ConfigStore.get(self.cfg, "safety.dry_run", True)))
+        self.shutdown_dry.setChecked(bool(ConfigStore.get(self.cfg, "safety.dry_run", False)))
         self.add(SettingRow("演练模式", self.shutdown_dry, "首次部署建议开启演练，确认逻辑触发无误后再关闭"))
 
         shutdown_actions = QWidget(self)
         s_row = QHBoxLayout(shutdown_actions)
         s_row.setContentsMargins(0, 0, 0, 0)
-        s_row.addWidget(make_button(PushButton, "演练触发关机", shutdown_actions, self._dry_run_shutdown))
         s_row.addWidget(make_button(PushButton, "紧急取消关机（cancel-shutdown）", shutdown_actions, self._cancel_shutdown))
         s_row.addStretch(1)
         self.add(shutdown_actions)
@@ -173,9 +172,6 @@ class PowerPage(BasePage):
         ConfigStore.set(self.cfg, "ui.close_to_tray", self.close_to_tray_chk.isChecked())
 
         self.ctx.save()
-
-    def _dry_run_shutdown(self) -> None:
-        self.ctx.toast.emit("info", "关机演练：条件触发验证通过，未执行真实关机。")
 
     def _cancel_shutdown(self) -> None:
         self.ctx.run_task(["cancel-shutdown"], announce="正在执行取消关机指令")

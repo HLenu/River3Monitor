@@ -129,40 +129,31 @@ pytest tests -v
 系统优先读取同目录下的 `config.toml`。未配置的字段将自动采用内建安全默认值。
 
 ```toml
-[general]
-poll_seconds = 10        # 数据轮询周期 (秒)
-offline_threshold = 3    # 连续读取失败判定设备离线次数
-log_level = "INFO"
-
 [ecoflow]
-source = "app"           # "app" (推荐), "ble", "local", "public"
-device_sn = "R301..."    # 睿 3 设备序列号
-account = "user@example.com"
-password = "encrypted:AQAAANCMnd8..." # 支持使用 ecoflow_secrets 加密保存
+source = "app"           # "app", "ble", "local", "public", "heartbeat", "auto"
+device_sn = "R301..."
+app_email = "user@example.com"
+app_password = ""
 
-[grid]
-rule = "auto"            # "auto" (自动判定), "voltage", "power", "charge"
-confirm_samples = 2      # 状态切换防抖确认次数
+[monitor]
+poll_seconds = 10
+grid_rule = "auto"       # "auto", "ac_vol", "ac_power", "chg_state"
+confirm_samples = 2      # 市电切换和低电量关机分别防抖
+low_battery_thresholds = [50, 30, 20, 10]
+repeat_low_battery_minutes = 15
 
-[battery]
-warning_levels = [50, 30, 20, 10, 5] # 低电量逐级提醒阈值 (%)
-low_battery_reminder_min = 15        # 低电量持续未恢复时重复提醒间隔 (分钟)
+[safety]
+auto_shutdown = false
+shutdown_at_soc = 10
+grace_seconds = 60
+dry_run = false
+cancel_on_power_restored = true
 
-[shutdown]
-enabled = false          # 是否开启安全自动关机 (默认关闭防误触)
-trigger_level = 10       # 触发关机电量百分比 (%)
-delay_seconds = 60       # 触发后倒计时缓冲时间 (秒)
-cancel_on_power_restored = true # 若在倒计时期间来电，自动撤销关机
-
-[notify]
-channels = ["wecom", "bark"] # 启用的通知渠道
-
-[notify.wecom]
-webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
-
-[notify.bark]
-device_key = "https://api.day.app/your_key/"
+[push]
+channels = ["console"]
 ```
+
+关机需要明确的停电证据，以及连续达到电量阈值的新样本。BLE 和 App MQTT 按字段记录本机收包时间，30 秒后弃用。启用自动关机时，App 通道使用实时属性推送。开放平台配额接口缺少可验证的设备采样时间，仅用于监控。UDP 心跳在线可以阻止关机，心跳静默仍需设备遥测证实停电。默认的 Windows 关机倒计时会在确认来电后自动取消。同一监控进程中，手动取消后会保持本次停电的触发状态，待确认来电后重新启用。轮询与防抖确认需要时间，倒计时应留出足够的恢复检测窗口。使用自定义关机命令时，可通过 `safety.cancel_command` 设置对应的取消命令。
 
 ### 敏感凭据 DPAPI 加密保护
 避免在文本中明文保存密码或 API 密钥，可使用系统内建 DPAPI 工具（仅限当前 Windows 用户解密）：
