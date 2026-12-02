@@ -31,8 +31,8 @@ FORBIDDEN_GLOBS = ["*.bak", "*.bak.*", "*.log", "*.csv", "quota_*.json", "_ble_s
 SENSITIVE_KEYS = {
     "device_sn", "app_email", "app_password", "app_area_code", "username", "password",
     "access_key", "secret_key", "address", "name", "user_id", "sn",
-    "webhook", "url", "keyword", "sendkey", "token", "key", "bot_token", "chat_id", "to", "from",
-    "topic", "token",
+    "webhook", "url", "urls", "keyword", "sendkey", "token", "key", "bot_token", "chat_id", "to", "from",
+    "topic",
 }
 
 
@@ -43,8 +43,17 @@ def _walk(node, path: str = "") -> list[str]:
             found += _walk(value, path)
     elif isinstance(node, dict):
         for key, value in node.items():
-            if isinstance(value, (dict, list)):
+            if isinstance(value, dict):
                 found += _walk(value, f"{path}{key}.")
+            elif isinstance(value, list):
+                if key in SENSITIVE_KEYS:
+                    for item in value:
+                        if isinstance(item, str) and len(item) >= 5:
+                            found.append(item)
+                        elif isinstance(item, (dict, list)):
+                            found += _walk(item, f"{path}{key}.")
+                else:
+                    found += _walk(value, f"{path}{key}.")
             elif isinstance(value, str) and key in SENSITIVE_KEYS and len(value) >= 5:
                 found.append(value)
     return found

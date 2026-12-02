@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
+from collections import deque
+from copy import deepcopy
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QHBoxLayout, QStackedWidget, QTableWidgetItem, QVBoxLayout, QWidget
@@ -128,8 +132,8 @@ class SettingsPage(BasePage):
 
         layout.addWidget(SectionLabel("轮询频率与蓝牙"))
         self.poll_box = SpinBox(widget)
-        self.poll_box.setRange(2, 300)
-        self.poll_box.setValue(int(ConfigStore.get(self.cfg, "monitor.poll_seconds", ConfigStore.get(self.cfg, "monitor.poll_interval", 10))))
+        self.poll_box.setRange(3, 300)
+        self.poll_box.setValue(int(ConfigStore.get(self.cfg, "monitor.poll_seconds", 10)))
         layout.addWidget(SettingRow("采样间隔（秒）", self.poll_box, "推荐 5~15 秒；越短实时性越高"))
 
         self.ble_addr_edit = make_input(LineEdit, widget, width=320, placeholder="例如 XX:XX:XX:XX:XX:XX")
@@ -152,25 +156,25 @@ class SettingsPage(BasePage):
                 combo.setCurrentIndex(idx)
                 return
 
-    def _save_source(self) -> None:
-        ConfigStore.set(self.cfg, "ecoflow.source", self.source_box.currentData())
-        ConfigStore.set(self.cfg, "ecoflow.device_sn", self.sn_edit.text().strip())
-        ConfigStore.set(self.cfg, "ecoflow.app_email", self.email_edit.text().strip())
-        ConfigStore.set(self.cfg, "ecoflow.app_password", self.password_edit.text())
-        ConfigStore.set(self.cfg, "ecoflow.app_area_code", self.area_edit.text().strip())
-        ConfigStore.set(self.cfg, "ecoflow.app_host", self.host_box.currentData())
+    def _save_source(self) -> bool:
+        data = deepcopy(self.cfg)
+        ConfigStore.set(data, "ecoflow.source", self.source_box.currentData())
+        ConfigStore.set(data, "ecoflow.device_sn", self.sn_edit.text().strip())
+        ConfigStore.set(data, "ecoflow.app_email", self.email_edit.text().strip())
+        ConfigStore.set(data, "ecoflow.app_password", self.password_edit.text())
+        ConfigStore.set(data, "ecoflow.app_area_code", self.area_edit.text().strip())
+        ConfigStore.set(data, "ecoflow.app_host", self.host_box.currentData())
         poll_sec = int(self.poll_box.value())
-        ConfigStore.set(self.cfg, "monitor.poll_seconds", poll_sec)
-        ConfigStore.set(self.cfg, "monitor.poll_interval", poll_sec)
+        ConfigStore.set(data, "monitor.poll_seconds", poll_sec)
         ble_addr = self.ble_addr_edit.text().strip()
-        ConfigStore.set(self.cfg, "ble.address", ble_addr)
+        ConfigStore.set(data, "ble.address", ble_addr)
         if ble_addr:
-            ConfigStore.set(self.cfg, "ble.enabled", True)
-        self.ctx.save()
+            ConfigStore.set(data, "ble.enabled", True)
+        return self.ctx.save(data)
 
     def _probe(self) -> None:
-        self._save_source()
-        self.ctx.run_task(["probe"], announce="正在执行设备连接探测")
+        if self._save_source():
+            self.ctx.run_task(["probe"], announce="正在执行设备连接探测")
 
     # ---- 2. 蓝牙工具 ------------------------------------------------------
     def _build_ble_tab(self) -> QWidget:
@@ -197,7 +201,7 @@ class SettingsPage(BasePage):
         toolbar = QWidget(widget)
         row = QHBoxLayout(toolbar)
         row.setContentsMargins(0, 0, 0, 0)
-        row.addWidget(make_button(PrimaryPushButton, "扫描周边设备", toolbar, lambda: self.ctx.run_task(["probe", "--ble"], announce="正在扫描蓝牙设备")))
+        row.addWidget(make_button(PrimaryPushButton, "扫描周边设备", toolbar, self._scan_ble))
         row.addWidget(make_button(PushButton, "单次读取遥测（12秒）", toolbar, lambda: self.ctx.run_task(["ble-read"], announce="正在执行单次蓝牙读取测试")))
         row.addWidget(make_button(PushButton, "绑定选中设备到配置", toolbar, self._bind_selected_ble))
         row.addStretch(1)
@@ -213,6 +217,34 @@ class SettingsPage(BasePage):
             self.ble_table.setItem(0, 3, QTableWidgetItem("已在 config.toml 中配置"))
         return widget
 
+    def _scan_ble(self) -> None:
+        self.ctx.run_task(["probe", "--ble"], announce="正在扫描蓝牙设备", on_done=self._load_ble_scan)
+
+    def _load_ble_scan(self, code: int) -> None:
+        if code != 0:
+            self.ctx.toast.emit("error", "蓝牙扫描失败，请查看运行日志")
+            return
+        scan_file = self.ctx.store.base_dir / "state" / "ble_scan.json"
+        try:
+            devices = json.loads(scan_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            self.ctx.toast.emit("error", f"无法读取蓝牙扫描结果: {exc}")
+            return
+
+        def is_ecoflow(device: dict) -> bool:
+            name = device["name"].upper()
+            return "ECOFLOW" in name or name.startswith(("EF-", "RIVER", "DELTA"))
+
+        devices.sort(key=lambda d: (is_ecoflow(d), d["rssi"] if d["rssi"] is not None else -float("inf")), reverse=True)
+        bound_address = str(ConfigStore.get(self.cfg, "ble.address", "") or "").casefold()
+        self.ble_table.setRowCount(len(devices))
+        for row, device in enumerate(devices):
+            address = device["address"]
+            rssi = device["rssi"]
+            state = "已绑定" if address.casefold() == bound_address else ("EcoFlow" if is_ecoflow(device) else "已发现")
+            for col, value in enumerate((device["name"], address, f"{rssi} dBm" if rssi is not None else "--", state)):
+                self.ble_table.setItem(row, col, QTableWidgetItem(value))
+
     def _bind_selected_ble(self) -> None:
         row = self.ble_table.currentRow()
         if row < 0:
@@ -222,11 +254,12 @@ class SettingsPage(BasePage):
         if not addr_item or not addr_item.text():
             return
         addr = addr_item.text().strip()
-        ConfigStore.set(self.cfg, "ble.address", addr)
-        ConfigStore.set(self.cfg, "ble.enabled", True)
-        self.ble_addr_edit.setText(addr)
-        self.ctx.save()
-        self.ctx.toast.emit("success", f"已将蓝牙地址 {addr} 保存至配置")
+        data = deepcopy(self.cfg)
+        ConfigStore.set(data, "ble.address", addr)
+        ConfigStore.set(data, "ble.enabled", True)
+        if self.ctx.save(data):
+            self.ble_addr_edit.setText(addr)
+            self.ctx.toast.emit("success", f"已将蓝牙地址 {addr} 保存至配置")
 
     # ---- 3. 诊断与维护 ----------------------------------------------------
     def _build_diag_tab(self) -> QWidget:
@@ -301,7 +334,7 @@ class SettingsPage(BasePage):
         self.close_to_tray_chk = CheckBox(widget)
         self.close_to_tray_chk.setText("关闭窗口后最小化到托盘")
         self.close_to_tray_chk.setChecked(bool(ConfigStore.get(self.cfg, "ui.close_to_tray", True)))
-        self.close_to_tray_chk.stateChanged.connect(lambda s: self._save_ui_flag("ui.close_to_tray", bool(s)))
+        self.close_to_tray_chk.toggled.connect(self._toggle_close_to_tray)
         layout.addWidget(SettingRow("系统托盘驻留", self.close_to_tray_chk, "点击右上角关闭按钮时不退出程序，最小化到系统托盘持续守护"))
 
         self.mini_bar_chk = CheckBox(widget)
@@ -315,14 +348,17 @@ class SettingsPage(BasePage):
 
     def _apply_theme(self) -> None:
         val = self.theme_box.currentData()
-        ConfigStore.set(self.cfg, "ui.theme", val)
-        self.ctx.save()
-        apply_appearance(val)
+        data = deepcopy(self.cfg)
+        ConfigStore.set(data, "ui.theme", val)
+        if self.ctx.save(data):
+            apply_appearance(val)
 
     def _apply_effects(self) -> None:
         val = self.effects_box.currentData()
-        ConfigStore.set(self.cfg, "ui.effects", val)
-        self.ctx.save()
+        data = deepcopy(self.cfg)
+        ConfigStore.set(data, "ui.effects", val)
+        if not self.ctx.save(data):
+            return
         set_effects_level(val)
         main_win = self.window()
         if hasattr(main_win, "setMicaEffectEnabled"):
@@ -331,14 +367,15 @@ class SettingsPage(BasePage):
             except Exception:
                 pass
 
-    def _save_ui_flag(self, key: str, val: bool) -> None:
-        ConfigStore.set(self.cfg, key, val)
-        self.ctx.save()
+    def _toggle_close_to_tray(self, checked: bool) -> None:
+        win = self.window()
+        if hasattr(win, "set_close_to_tray"):
+            win.set_close_to_tray(checked)
 
     def _toggle_mini_bar(self, state: int) -> None:
-        main_win = self.window()
-        if hasattr(main_win, "set_mini_bar_visible"):
-            main_win.set_mini_bar_visible(bool(state), persist=True)
+        win = self.window()
+        if hasattr(win, "set_mini_bar_visible"):
+            win.set_mini_bar_visible(bool(state), persist=True)
 
     # ---- 5. 运行日志 ------------------------------------------------------
     def _build_logs_tab(self) -> QWidget:
@@ -371,27 +408,54 @@ class SettingsPage(BasePage):
         row.addWidget(self.keyword_edit)
 
         row.addStretch(1)
-        row.addWidget(make_button(PushButton, "清空显示", bar, lambda: self.log_view.clear()))
+        row.addWidget(make_button(PushButton, "清空显示", bar, self._clear_log))
         row.addWidget(make_button(PushButton, "打开日志文件", bar, self._open_log_file))
         layout.addWidget(bar)
 
+        self._log_lines: deque[str] = deque(maxlen=self.MAX_LOG_LINES)
         self.log_filter_level = ""
         self.log_filter_text = ""
         self.ctx.logLine.connect(self._append_log)
         return widget
 
     def _append_log(self, line: str) -> None:
-        if self.log_filter_level and self.log_filter_level not in line.upper():
-            return
-        if self.log_filter_text and self.log_filter_text.lower() not in line.lower():
-            return
-        self.log_view.appendPlainText(line)
+        full = len(self._log_lines) == self.MAX_LOG_LINES
+        evicted = full and self._matches_log(self._log_lines[0])
+        self._log_lines.append(line)
+        if evicted and (self.log_filter_level or self.log_filter_text):
+            self._refresh_log()
+        elif self._matches_log(line):
+            self.log_view.appendPlainText(line)
+
+    def _matches_log(self, line: str) -> bool:
+        upper = line.upper()
+        prefix, sep, rest = upper.partition("]")
+        token = rest.lstrip().split(None, 1)[0] if sep else ""
+        if self.log_filter_level == "ERROR":
+            if prefix not in ("[ERROR", "[CRITICAL") and token not in ("ERROR", "CRITICAL"):
+                return False
+        elif self.log_filter_level == "WARN":
+            if prefix not in ("[WARN", "[WARNING", "[ERROR", "[CRITICAL") and token not in (
+                "WARN", "WARNING", "ERROR", "CRITICAL"
+            ):
+                return False
+        return self.log_filter_text in line.casefold()
+
+    def _refresh_log(self) -> None:
+        self.log_view.setPlainText("\n".join(line for line in self._log_lines if self._matches_log(line)))
+        self.log_view.verticalScrollBar().setValue(self.log_view.verticalScrollBar().maximum())
+
+    def _clear_log(self) -> None:
+        self._log_lines.clear()
+        self.log_view.clear()
 
     def _on_log_level(self) -> None:
         self.log_filter_level = self.level_box.currentData() or ""
+        self._refresh_log()
 
     def _on_log_keyword(self, text: str) -> None:
-        self.log_filter_text = text.strip()
+        self.log_filter_text = text.strip().casefold()
+        self._refresh_log()
 
     def _open_log_file(self) -> None:
         log_file = resources.logs_dir() / "monitor.log"

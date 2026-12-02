@@ -15,7 +15,7 @@
    - **监控协调层（Service）**：`MonitorService` 统一协调采集、防抖推进、历史记录与通知分发；提供类型安全的一对多观察者订阅模式（`add_observer`）。
    - **通知分发层（Notify）**：12 大通知渠道（企业微信、钉钉、飞书、Bark、Server酱、PushPlus、Telegram、ntfy、邮件 SMTP、自定义 Webhook 等），支持有界优先级队列、取消、指数退避重试与严格结果校验。
    - **安全关机防护（Safety）**：`SafetyGuard` 独立管理安全关机阈值、持续命中计数、防误触发，提供 Windows `shutdown.exe /a` 紧急撤回。
-   - **现代化 GUI（PySide6）**：完全基于直接状态订阅与 Qt 信号槽，8 个专属功能页，彻底移除正则爬取日志的落后模式。
+   - **现代化 GUI（PySide6）**：完全基于直接状态订阅与 Qt 信号槽，5 个专属功能页，彻底移除正则爬取日志的落后模式。
 2. **零破坏向后兼容**：
    - 完美兼容已有 `config.toml` 配置与 DPAPI 加密密钥。
    - 兼容已有 `logs/history.csv` 格式与分析工具。
@@ -61,19 +61,16 @@ ecoflow-ups-monitor-v2/
 │   ├── design.py              # 8px 间距规范与设计系统
 │   ├── core/                  # GUI 核心适配 (Runner, Status, Config, Autostart)
 │   ├── widgets/               # 公共组件 (Metric卡片, 历史曲线图表, 桌面悬浮条 MiniBar)
-│   └── pages/                 # 8 大功能页面
+│   └── pages/                 # 5 个功能页面
 │       ├── dashboard.py       # 实时仪表盘 (状态指示、电量、功率、最近事件)
-│       ├── source.py          # 监控与数据源设置 (App / BLE / 本地 / 开放平台)
 │       ├── notify.py          # 推送通知渠道与模板配置
 │       ├── power.py           # 电源保护与自动安全关机配置
 │       ├── history.py         # 历史趋势图表与事件统计
-│       ├── bluetooth.py       # 蓝牙离线直连与密钥导入
-│       ├── logs.py            # 运行日志实时查看
-│       └── about.py           # 版本信息与自检诊断
-├── tests/                     # 自动化测试矩阵 (29 项测试全通过)
+│       └── settings.py        # 数据源、蓝牙、诊断、外观与实时日志
+├── tests/                     # 自动化测试与关机安全矩阵
 ├── config.example.toml        # 配置模板
 ├── river3_fieldmap.json       # 睿 3 Protobuf 字段映射字典
-├── river3_ble_keydata.b64     # 睿 3 蓝牙默认握手公钥
+├── river3_ble_keydata.b64     # 睿 3 Type-7 BLE 会话密钥派生表
 ├── ecoflow_monitor.py         # 兼容 CLI 顶层入口
 ├── ecoflow_ble.py             # 兼容 BLE 顶层入口
 ├── ecoflow_doctor.py          # 兼容自检顶层入口
@@ -91,7 +88,7 @@ ecoflow-ups-monitor-v2/
 - Python 3.11 或更高版本（支持 Windows 10 / 11）。
 - 依赖项：
   ```powershell
-  pip install pyside6 qfluentwidgets bleak cryptography pytest
+  python -m pip install -e ".[test,apprise]"
   ```
 
 ### 2. 启动方式
@@ -100,14 +97,14 @@ ecoflow-ups-monitor-v2/
 ```powershell
 python -m app.main
 # 或直接执行：
-python river3-gui
+river3-gui
 ```
 
 #### 方式 B：启动无头后台监控 (CLI / 服务端)
 ```powershell
 python ecoflow_monitor.py run
 # 或启动指定配置文件与日志级别：
-python ecoflow_monitor.py run -c config.toml --debug
+python ecoflow_monitor.py run -c config.toml --verbose  # 或使用 -v
 ```
 
 #### 方式 C：系统体检与环境自检 (Doctor)
@@ -119,7 +116,8 @@ python ecoflow_doctor.py --fix
 
 #### 方式 D：单元测试套件验证
 ```powershell
-pytest tests -v
+$env:QT_QPA_PLATFORM = "offscreen"
+python -B -m pytest -q -rs
 ```
 
 ---
@@ -155,10 +153,14 @@ channels = ["console"]
 
 关机需要明确的停电证据，以及连续达到电量阈值的新样本。BLE 和 App MQTT 按字段记录本机收包时间，30 秒后弃用。启用自动关机时，App 通道使用实时属性推送。开放平台配额接口缺少可验证的设备采样时间，仅用于监控。UDP 心跳在线可以阻止关机，心跳静默仍需设备遥测证实停电。默认的 Windows 关机倒计时会在确认来电后自动取消。同一监控进程中，手动取消后会保持本次停电的触发状态，待确认来电后重新启用。轮询与防抖确认需要时间，倒计时应留出足够的恢复检测窗口。使用自定义关机命令时，可通过 `safety.cancel_command` 设置对应的取消命令。
 
+Web 状态页默认绑定 `127.0.0.1`。如需允许局域网访问，先设置 `[web].token`，再将 `bind` 改为 `"0.0.0.0"`，访问时携带 `?t=口令`。
+
 ### 敏感凭据 DPAPI 加密保护
 避免在文本中明文保存密码或 API 密钥，可使用系统内建 DPAPI 工具（仅限当前 Windows 用户解密）：
 ```powershell
 # 对 config.toml 中的敏感明文字段自动加密重写：
+python ecoflow_monitor.py encrypt-config
+# 等效入口
 python ecoflow_secrets.py encrypt-config
 ```
 
@@ -176,7 +178,8 @@ python ecoflow_secrets.py encrypt-config
 | `cancel-shutdown` | 紧急取消正在倒计时的 Windows 安全关机 | `python ecoflow_monitor.py cancel-shutdown` |
 | `history` | 打印历史采样统计与停电记录 | `python ecoflow_history.py` |
 | `encrypt-config` | 加密现有 `config.toml` 中的明文凭据 | `python ecoflow_secrets.py encrypt-config` |
-| `ble-read` | 蓝牙快速扫描并直连设备 | `python ecoflow_ble.py scan` |
+| `ble-read` | 单次读取蓝牙遥测 | `python ecoflow_monitor.py ble-read` |
+| `scan` | 扫描附近的蓝牙设备 | `python ble_tool.py scan` |
 
 ---
 

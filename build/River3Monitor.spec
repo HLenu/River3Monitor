@@ -43,6 +43,7 @@ except Exception:
 try:
     hidden += collect_submodules("win32com")
     hidden += collect_submodules("win32com.client")
+    hidden += ["pythoncom", "pywintypes"]
 except Exception:
     pass
 hidden += [

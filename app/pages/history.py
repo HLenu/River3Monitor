@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import time
-from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import CaptionLabel, PrimaryPushButton, PushButton, SegmentedWidget, SimpleCardWidget, StrongBodyLabel
 
-from app import resources
 from app.core import status as status_module
 from app.design import SPACE_1, SPACE_2, SPACE_3
 from app.pages.base import BasePage
@@ -93,8 +91,9 @@ class HistoryPage(BasePage):
 
     def refresh(self) -> None:
         try:
-            points = status_module.history_series(self.current_hours)
-            stats = status_module.history_summary(self.current_hours)
+            path = status_module.resolve_history_path(self.ctx.cfg, self.ctx.store.base_dir)
+            points = status_module.history_series(self.current_hours, path)
+            stats = status_module.history_summary(self.current_hours, path)
             self.apply(points, stats)
         except Exception:
             pass
@@ -126,12 +125,12 @@ class HistoryPage(BasePage):
             self.summary_badge.setText(f"有效采样: {samples} 条")
 
     def export(self) -> None:
-        src = resources.logs_dir() / "history.csv"
+        src = status_module.resolve_history_path(self.ctx.cfg, self.ctx.store.base_dir)
         if not src.exists():
             self.ctx.toast.emit("warning", "暂无历史 CSV 数据文件")
             return
         stamp = time.strftime("%Y%m%d_%H%M%S")
-        dst = resources.app_dir() / f"history_export_{stamp}.csv"
+        dst = self.ctx.store.base_dir / f"history_export_{stamp}.csv"
         try:
             import shutil
 

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QObject, QTimer, Signal
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
 
 from app.core.config_store import ConfigStore
 from app.core.runner import CliWorker, MonitorThread
@@ -11,83 +15,165 @@ from ecoflow.models import LiveSnapshot
 
 
 class AppContext(QObject):
+    configChanged = Signal()
     logLine = Signal(str)
     statusChanged = Signal()
     snapshotUpdated = Signal(object)  # LiveSnapshot
     toast = Signal(str, str)          # level: info/success/warning/error
     notificationHistoryUpdated = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, config_path: Path | None = None):
         super().__init__(parent)
-        self.store = ConfigStore()
+        self.store = ConfigStore(config_path)
         self.cfg: dict = self.store.load()
         self.status = LiveStatus()
         self.notification_history: list[dict] = []
         self.monitor_thread = MonitorThread(self.store.path, self)
         self.monitor_thread.snapshotReady.connect(self._on_snapshot)
-        self.monitor_thread.logLine.connect(self.logLine.emit)
-        self.monitor_thread.startedMonitoring.connect(lambda: self.statusChanged.emit())
-        self.monitor_thread.stoppedMonitoring.connect(lambda: self.statusChanged.emit())
+        self.monitor_thread.logLine.connect(self._on_monitor_log)
+        self.monitor_thread.startedMonitoring.connect(self._on_monitor_started)
+        self.monitor_thread.stoppedMonitoring.connect(self._on_monitor_stopped)
         self._workers: list[CliWorker] = []
+        self._last_grid: bool | None = None
 
         # 启动后台状态轮询定时器（当本界面未单开监控线程时，从后台采样流回读最新数据）
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(2000)
         self._poll_timer.timeout.connect(self._poll_status)
         self._poll_timer.start()
-        QTimer.singleShot(100, self._poll_status)
+        self._poll_status()
 
     def _poll_status(self) -> None:
-        if not self.monitor_running():
-            snap = history_snapshot()
-            if snap is not None:
-                self._on_snapshot(snap)
+        if self.monitor_running():
+            return
+        snap = history_snapshot(cfg=self.cfg, base_dir=self.store.base_dir)
+        if snap is not None:
+            self.status.background_active = snap.fresh
+            self._on_snapshot(snap)
+        elif self.status.background_active:
+            self.status.background_active = False
+            self.statusChanged.emit()
 
     # -- 配置 --------------------------------------------------------------
     def reload(self) -> None:
-        self.cfg = self.store.load()
+        data = self.store.load()
+        self.cfg.clear()
+        self.cfg.update(data)
+        self.configChanged.emit()
 
-    def save(self) -> None:
-        self.store.save(self.cfg)
+    def save(self, data: dict | None = None, *, backup: bool = True) -> bool:
+        try:
+            self.store.save(self.cfg if data is None else data, backup=backup)
+        except Exception as exc:
+            self.toast.emit("error", f"配置保存失败: {exc}")
+            return False
+        if data is not None and data is not self.cfg:
+            self.cfg.clear()
+            self.cfg.update(data)
+        self.configChanged.emit()
         self.toast.emit("success", "配置已保存")
+        return True
 
     # -- 监控 --------------------------------------------------------------
     def monitor_running(self) -> bool:
-        return self.monitor_thread.is_running()
+        return self.monitor_thread.isRunning()
 
     def start_monitor(self) -> None:
-        if self.monitor_running():
+        if self.monitor_running() or not self.save():
             return
-        self.save()
         self.monitor_thread.start()
         self.toast.emit("info", "监控已启动（后台运行）")
 
-    def stop_monitor(self) -> None:
+    def stop_monitor(self) -> bool:
         if not self.monitor_running():
-            return
-        self.monitor_thread.stop()
+            return True
+        if not self.monitor_thread.stop():
+            self.toast.emit("error", "监控停止超时，请等待原监控退出")
+            return False
         self.toast.emit("warning", "监控已停止")
+        return True
+
+    def restart_monitor(self) -> bool:
+        if not self.stop_monitor():
+            return False
+        self.monitor_thread.start()
+        self.toast.emit("info", "监控已按新配置重启")
+        return True
 
     # -- 状态与快照处理 ----------------------------------------------------
-    def _on_snapshot(self, snap: LiveSnapshot) -> None:
-        self.status.apply_snapshot(snap)
-        self.snapshotUpdated.emit(snap)
+    def _record_event(self, message: str) -> None:
+        self.status.events.insert(0, f"[{time.strftime('%H:%M:%S')}] {message}")
+        del self.status.events[50:]
         self.statusChanged.emit()
 
+    @Slot()
+    def _on_monitor_started(self) -> None:
+        self.status.background_active = False
+        self._record_event("独立监控已启动")
+
+    @Slot()
+    def _on_monitor_stopped(self) -> None:
+        self._record_event("独立监控已停止")
+
+    @Slot(str)
+    def _on_monitor_log(self, line: str) -> None:
+        self.logLine.emit(line)
+        if line.startswith(("[WARN]", "[WARNING]", "[ERROR]", "[CRITICAL]")):
+            self._record_event(line)
+
+    @Slot(object)
+    def _on_snapshot(self, snap: LiveSnapshot) -> None:
+        self.status.apply_snapshot(snap)
+        grid = self.status.grid_ok
+        if snap.fresh and grid is not None:
+            if self._last_grid is not None and grid != self._last_grid:
+                self._record_event("市电已恢复" if grid else "市电已中断")
+            self._last_grid = grid
+        self.snapshotUpdated.emit(snap)
+        self.statusChanged.emit()
+        self.notificationHistoryUpdated.emit()
+
+    def get_notification_history(self) -> list[dict]:
+        records = self.monitor_thread.get_notification_history() + self.notification_history
+        return sorted(records, key=lambda record: record["time"], reverse=True)[:50]
+
+    def record_notification(self, record: dict) -> None:
+        self.notification_history.insert(0, record)
+        del self.notification_history[50:]
+        self.notificationHistoryUpdated.emit()
+
     # -- 一次性任务 --------------------------------------------------------
-    def run_task(self, argv: list[str], *, announce: str = "") -> CliWorker:
+    def run_task(
+        self, argv: list[str], *, announce: str = "", on_done: Callable[[int], None] | None = None,
+    ) -> CliWorker:
         """在后台线程执行 CLI 命令，输出重定向到日志流。"""
         if announce:
             self.logLine.emit(f"—— {announce} ——")
         worker = CliWorker(argv, str(self.store.path), self)
         worker.line.connect(self.logLine.emit)
         worker.done.connect(lambda code: self.logLine.emit(f"—— 任务结束（退出码 {code}）——"))
+        if on_done is not None:
+            worker.done.connect(on_done, Qt.ConnectionType.QueuedConnection)
         self._workers.append(worker)
-        worker.finished.connect(
-            lambda: self._workers.remove(worker) if worker in self._workers else None
-        )
+        worker.finished.connect(self._on_worker_finished)
         worker.start()
         return worker
 
     def tasks_running(self) -> bool:
         return any(w.isRunning() for w in self._workers)
+
+    @Slot()
+    def _on_worker_finished(self) -> None:
+        worker = self.sender()
+        if worker in self._workers:
+            self._workers.remove(worker)
+            worker.deleteLater()
+
+    def shutdown(self) -> None:
+        self._poll_timer.stop()
+        if self.monitor_running() and not self.monitor_thread.stop():
+            self.monitor_thread.wait()
+        for worker in self._workers:
+            worker.wait()
+            worker.deleteLater()
+        self._workers.clear()

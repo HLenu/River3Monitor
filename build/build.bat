@@ -39,7 +39,8 @@ if errorlevel 1 (
 rem ---------- 2. 自检 ----------
 echo.
 echo [3/6] 运行自检...
-"%PY%" -B -m unittest discover -s tests -q
+set "QT_QPA_PLATFORM=offscreen"
+"%PY%" -B -m pytest -q -rs
 if errorlevel 1 (
   echo [错误] 单元测试失败，已中止打包。
   exit /b 1
@@ -104,35 +105,6 @@ for %%p in (
   "%ProgramFiles%\Inno Setup 7\ISCC.exe"
   "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe"
 ) do if not defined ISCC if exist %%p set "ISCC=%%~p"
-
-if not defined ISCC (
-  echo      未检测到 Inno Setup，尝试自动安装...
-  where winget >nul 2>nul
-  if not errorlevel 1 (
-    echo      winget 安装 Inno Setup（微软 CDN，国内一般可直连）...
-    winget install --id JRSoftware.InnoSetup -e --accept-package-agreements --accept-source-agreements --silent
-  ) else (
-    echo      未找到 winget，尝试从镜像下载官方安装包...
-    set "URL1=https://mirrors.tuna.tsinghua.edu.cn/github-release/jrsoftware/issrc/LatestRelease/innosetup-6.4.3.exe"
-    set "URL2=https://ghproxy.net/https://github.com/jrsoftware/issrc/releases/download/is-6_4_3/innosetup-6.4.3.exe"
-    set "URL3=https://files.jrsoftware.org/is/6/innosetup-6.4.3.exe"
-    echo        尝试: !URL1!
-    "%PY%" -c "import urllib.request,sys;urllib.request.urlretrieve('!URL1!','build\\innosetup.exe')" 2>nul
-    if not exist build\innosetup.exe "%PY%" -c "import urllib.request;urllib.request.urlretrieve('!URL2!','build\\innosetup.exe')" 2>nul
-    if not exist build\innosetup.exe "%PY%" -c "import urllib.request;urllib.request.urlretrieve('!URL3!','build\\innosetup.exe')" 2>nul
-    if exist build\innosetup.exe (
-      echo        静默安装 Inno Setup...
-      build\innosetup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-
-    )
-  )
-  for %%p in (
-    "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
-    "%ProgramFiles%\Inno Setup 6\ISCC.exe"
-    "%ProgramFiles(x86)%\Inno Setup 7\ISCC.exe"
-    "%ProgramFiles%\Inno Setup 7\ISCC.exe"
-    "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe"
-  ) do if not defined ISCC if exist %%p set "ISCC=%%~p"
-)
 
 if not defined ISCC (
   echo.

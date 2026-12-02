@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from app import resources
 from ecoflow.models import GridState, LiveSnapshot
-from ecoflow.storage.history import load_rows, series, summarize
+from ecoflow.storage import history
+from ecoflow.storage.config import Config
 
 
 @dataclass
@@ -23,6 +25,7 @@ class LiveStatus:
     device: str = ""
     temp: float | None = None
     updated: str = ""
+    background_active: bool = False
     events: list[str] = field(default_factory=list)
 
     def apply_snapshot(self, snap: LiveSnapshot) -> None:
@@ -80,14 +83,24 @@ class LiveStatus:
             self.updated = time.strftime("%H:%M:%S", time.localtime(snap.ts))
 
 
-def history_snapshot(path: Path | None = None, max_age: float = 45.0) -> LiveSnapshot | None:
-    csv_path = path or (resources.logs_dir() / "history.csv")
-    if not csv_path.exists():
+def history_snapshot(
+    path: Path | None = None, max_age: float = 45.0, cfg=None, base_dir: Path | None = None,
+) -> LiveSnapshot | None:
+    base_dir = base_dir or getattr(cfg, "base_dir", None) or resources.app_dir()
+    cfg = Config(cfg, base_dir) if isinstance(cfg, dict) else cfg or Config({}, base_dir)
+    csv_path = path or history.history_path(base_dir, cfg)
+    if not csv_path.is_file():
         return None
-    rows = load_rows(csv_path, limit=1)
-    if not rows:
+    read_last_row = getattr(history, "read_last_row", None)
+    if read_last_row is None:
+        rows = history.load_rows(csv_path, limit=1)
+        row = rows[-1] if rows else None
+    elif path is None:
+        row = read_last_row(base_dir, cfg)
+    else:
+        row = read_last_row(base_dir, Config({"monitor": {"history_file": str(path.absolute())}}, base_dir))
+    if row is None:
         return None
-    row = rows[-1]
     now = time.time()
     try:
         row_ts = float(row.get("ts", 0))
@@ -98,17 +111,12 @@ def history_snapshot(path: Path | None = None, max_age: float = 45.0) -> LiveSna
     updated_str = time_str.split()[-1] if time_str else ""
     is_stale = (now - row_ts > max_age) if row_ts > 0 else True
 
-    # 检查 state/monitor_state.json 是否记录了离线状态
-    state_file = resources.app_dir() / "state" / "monitor_state.json"
-    if state_file.exists():
-        try:
-            import json
-
-            s_data = json.loads(state_file.read_text(encoding="utf-8"))
-            if s_data.get("offline") is True:
-                is_stale = True
-        except Exception:
-            pass
+    state_file = base_dir / str(cfg.get("monitor.state_file", "state/monitor_state.json"))
+    try:
+        state_data = json.loads(state_file.read_text(encoding="utf-8"))
+        is_stale = is_stale or (isinstance(state_data, dict) and state_data.get("offline") is True)
+    except (OSError, ValueError):
+        pass
 
     if is_stale:
         return LiveSnapshot(
@@ -153,19 +161,17 @@ def history_snapshot(path: Path | None = None, max_age: float = 45.0) -> LiveSna
     )
 
 
-def history_series(hours: int = 24, path: Path | None = None) -> list[dict]:
-    csv_path = path or (resources.logs_dir() / "history.csv")
-    res = series(csv_path, hours=hours)
+def resolve_history_path(cfg=None, base_dir: Path | None = None) -> Path:
+    base_dir = base_dir or getattr(cfg, "base_dir", None) or resources.app_dir()
+    return history.history_path(base_dir, Config(cfg, base_dir) if isinstance(cfg, dict) else cfg)
+
+
+def history_series(hours: int = 24, path: Path | None = None, cfg=None, base_dir: Path | None = None) -> list[dict]:
+    res = history.series(path or resolve_history_path(cfg, base_dir), hours=hours)
     if isinstance(res, dict):
         return res.get("points") or []
     return res or []
 
 
-def history_summary(hours: int = 24, path: Path | None = None) -> dict:
-    csv_path = path or (resources.logs_dir() / "history.csv")
-    return summarize(csv_path, hours=hours)
-
-
-def history_summary(hours: int = 24, path: Path | None = None) -> dict:
-    csv_path = path or (resources.logs_dir() / "history.csv")
-    return summarize(csv_path, hours=hours)
+def history_summary(hours: int = 24, path: Path | None = None, cfg=None, base_dir: Path | None = None) -> dict:
+    return history.summarize(path or resolve_history_path(cfg, base_dir), hours=hours)

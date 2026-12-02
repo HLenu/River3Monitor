@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from copy import deepcopy
+from pathlib import Path
+
+from PySide6.QtCore import QSignalBlocker, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from qfluentwidgets import (
@@ -17,7 +20,7 @@ from app import APP_NAME
 from app.resources import asset
 from app.core.config_store import ConfigStore
 from app.core.context import AppContext
-from app.core.status import history_series, history_snapshot, history_summary
+from app.core.status import history_series, history_summary
 from app.design import ICONS, apply_appearance, set_effects_level
 from app.pages.dashboard import DashboardPage
 from app.pages.history import HistoryPage
@@ -30,19 +33,25 @@ from app.widgets.minibar import MiniBar
 class _HistoryLoader(QThread):
     ready = Signal(list, dict)
 
+    def __init__(self, cfg: dict, base_dir: Path, parent=None):
+        super().__init__(parent)
+        self.cfg = deepcopy(cfg)
+        self.base_dir = base_dir
+
     def run(self) -> None:
         try:
-            points = history_series(24)
-            stats = history_summary(24)
+            points = history_series(24, cfg=self.cfg, base_dir=self.base_dir)
+            stats = history_summary(24, cfg=self.cfg, base_dir=self.base_dir)
         except Exception:
             points, stats = [], {}
         self.ready.emit(points, stats)
 
 
 class MainWindow(FluentWindow):
-    def __init__(self):
+    def __init__(self, *, config_path: Path | None = None):
         super().__init__()
-        self.ctx = AppContext(self)
+        self.ctx = AppContext(self, config_path=config_path)
+        self._closing = False
         theme = str(self.ctx.cfg.get("ui", {}).get("theme", "auto"))
         accent = str(self.ctx.cfg.get("ui", {}).get("accent", "#0067c0"))
         setThemeColor(accent)
@@ -92,7 +101,8 @@ class MainWindow(FluentWindow):
         self.addSubInterface(self.settings, ICONS["settings"], "设置与工具", NavigationItemPosition.BOTTOM)
 
         self.ctx.toast.connect(self._show_toast)
-        self.ctx.statusChanged.connect(lambda: self._refresh_timer.start())
+        self.ctx.statusChanged.connect(self._schedule_status_refresh)
+        self.ctx.configChanged.connect(self.sync_ui_flags)
         self.mini_bar: MiniBar | None = None
         self._force_exit = False
         self._tray_tip_shown = False
@@ -100,7 +110,7 @@ class MainWindow(FluentWindow):
 
         self._sync_status()
         self._refresh_chart()
-        QTimer.singleShot(0, self._restore_mini_bar)
+        self.sync_ui_flags()
 
     def _show_toast(self, level: str, message: str) -> None:
         factory = {
@@ -119,18 +129,17 @@ class MainWindow(FluentWindow):
             parent=self,
         )
 
+    def _schedule_status_refresh(self) -> None:
+        if not self._closing:
+            self._refresh_timer.start()
+
     def _sync_status(self) -> None:
         status = self.ctx.status
         running = self.ctx.monitor_running()
-        if not running and status.soc is None:
-            snap = history_snapshot()
-            if snap is not None:
-                status.apply_snapshot(snap)
-
         grid = status.grid or "未知"
         if running:
             state_text = "监控运行中"
-        elif "后台监控" in status.source:
+        elif status.background_active:
             state_text = "计划任务监控中"
         else:
             state_text = "未运行"
@@ -226,11 +235,29 @@ class MainWindow(FluentWindow):
         self._force_exit = True
         self.close()
 
-    def _restore_mini_bar(self) -> None:
-        if bool(ConfigStore.get(self.ctx.cfg, "ui.mini_bar", False)):
-            self.set_mini_bar_visible(True)
+    def sync_ui_flags(self) -> None:
+        mini_bar = bool(ConfigStore.get(self.ctx.cfg, "ui.mini_bar", False))
+        close_to_tray = bool(ConfigStore.get(self.ctx.cfg, "ui.close_to_tray", True))
+        for page in (self.power, self.settings):
+            with QSignalBlocker(page.mini_bar_chk), QSignalBlocker(page.close_to_tray_chk):
+                page.mini_bar_chk.setChecked(mini_bar)
+                page.close_to_tray_chk.setChecked(close_to_tray)
+        if not self._closing:
+            self.set_mini_bar_visible(mini_bar)
+
+    def _save_ui_flag(self, key: str, value: bool) -> None:
+        data = deepcopy(self.ctx.cfg)
+        ConfigStore.set(data, key, value)
+        if not self.ctx.save(data, backup=False):
+            self.sync_ui_flags()
+
+    def set_close_to_tray(self, checked: bool) -> None:
+        self._save_ui_flag("ui.close_to_tray", checked)
 
     def set_mini_bar_visible(self, visible: bool, *, persist: bool = False) -> None:
+        if persist:
+            self._save_ui_flag("ui.mini_bar", visible)
+            return
         if visible and self.mini_bar is None:
             self.mini_bar = MiniBar(
                 self.ctx,
@@ -242,13 +269,6 @@ class MainWindow(FluentWindow):
             bar, self.mini_bar = self.mini_bar, None
             bar.stop()
             bar.deleteLater()
-        self.power.sync_mini_bar(visible)
-        if persist:
-            ConfigStore.set(self.ctx.cfg, "ui.mini_bar", bool(visible))
-            try:
-                self.ctx.store.save(self.ctx.cfg, backup=False)
-            except Exception:
-                pass
 
     def _show_from_mini(self) -> None:
         self.showNormal()
@@ -271,19 +291,23 @@ class MainWindow(FluentWindow):
                     )
             return
 
+        self._closing = True
+        for timer in (self._refresh_timer, self._timer, self._idle_timer, self.ctx._poll_timer):
+            timer.stop()
+        if self._history_loader is not None:
+            self._history_loader.wait()
+            self._release_history_loader()
         bar, self.mini_bar = self.mini_bar, None
         if bar is not None:
             bar.stop()
             bar.close()
             bar.deleteLater()
-        if self.ctx.monitor_running():
-            self.ctx.stop_monitor()
+        self.ctx.shutdown()
         if hasattr(self, "tray_icon"):
             self.tray_icon.hide()
         super().closeEvent(event)
 
     def _refresh_chart(self) -> None:
-        QTimer.singleShot(1500, self._refresh_history_async)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._refresh_history_async)
         self._timer.start(60_000)
@@ -291,23 +315,32 @@ class MainWindow(FluentWindow):
         self._idle_timer = QTimer(self)
         self._idle_timer.timeout.connect(self._tick_status)
         self._idle_timer.start(10_000)
+        self._refresh_history_async()
 
     def _tick_status(self) -> None:
         if not self.ctx.monitor_running():
             self._sync_status()
 
     def _refresh_history_async(self) -> None:
-        if self._history_loader is not None and self._history_loader.isRunning():
+        if self._closing or self._history_loader is not None:
             return
-        loader = _HistoryLoader(self)
+        loader = _HistoryLoader(self.ctx.cfg, self.ctx.store.base_dir, self)
         loader.ready.connect(self._apply_history)
-        loader.finished.connect(lambda: setattr(self, "_history_loader", None))
+        loader.finished.connect(self._release_history_loader)
         self._history_loader = loader
         loader.start()
 
+    def _release_history_loader(self) -> None:
+        loader, self._history_loader = self._history_loader, None
+        if loader is not None:
+            loader.deleteLater()
+
     def _apply_history(self, points: list, stats: dict) -> None:
+        if self._closing:
+            return
         self.dashboard.refresh_chart(points, stats)
-        self.history.apply(points, stats)
+        if self.history.current_hours == 24:
+            self.history.apply(points, stats)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)

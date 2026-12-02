@@ -111,7 +111,7 @@ class DashboardPage(BasePage):
             "background: rgba(16, 124, 65, 0.15); color: #107c41; "
             "padding: 4px 12px; border-radius: 12px; font-weight: bold;"
         )
-        self.mode_pill = CaptionLabel("后台持续守护中", header_card)
+        self.mode_pill = CaptionLabel("监控未运行", header_card)
         self.mode_pill.setStyleSheet(
             "background: rgba(0, 103, 192, 0.12); color: #0067c0; "
             "padding: 4px 12px; border-radius: 12px;"
@@ -297,12 +297,12 @@ class DashboardPage(BasePage):
         if running:
             self.mode_pill.setText("GUI 独立监控运行中")
             self.mode_pill.setStyleSheet("background: rgba(0, 103, 192, 0.15); color: #0067c0; padding: 4px 12px; border-radius: 12px;")
-        elif "后台监控" in status.source or "计划任务" in status.source:
+        elif status.background_active:
             self.mode_pill.setText("Windows 计划任务持续守护中")
             self.mode_pill.setStyleSheet("background: rgba(16, 124, 65, 0.15); color: #107c41; padding: 4px 12px; border-radius: 12px;")
         else:
-            self.mode_pill.setText("后台计划任务运行中")
-            self.mode_pill.setStyleSheet("background: rgba(16, 124, 65, 0.15); color: #107c41; padding: 4px 12px; border-radius: 12px;")
+            self.mode_pill.setText("监控未运行")
+            self.mode_pill.setStyleSheet("background: rgba(127, 127, 127, 0.15); color: #666666; padding: 4px 12px; border-radius: 12px;")
 
         # 5. 刷新事件列表 (Uptime Kuma 风格)
         events = tuple(status.events[:12])
