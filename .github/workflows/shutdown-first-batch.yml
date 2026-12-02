@@ -1,0 +1,21 @@
+name: Shutdown first-batch regression
+on:
+  push:
+    branches: [fix/v2.2.0-shutdown-safety]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install existing project test dependencies
+        run: python -m pip install ".[test]"
+      - name: Run mocked shutdown regressions
+        run: python -m pytest -q tests/test_v2_shutdown_first_batch.py tests/test_v2_safety.py tests/test_v2_shutdown_matrix.py
