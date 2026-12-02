@@ -102,17 +102,17 @@ def render_page(data: dict[str, Any], series_data: dict[str, Any] | None = None)
  canvas{{width:100%;height:170px;background:#fff;border:1px solid #dfe4ec;border-radius:12px}}
 </style></head><body><div class="wrap">
  <h1>睿3 供电监控 V2</h1>
- <div class="sub">EcoFlow RIVER 3 · 只读状态页 · 通道 {source}</div>
- <div class="pill">{state}</div>
+ <div class="sub">EcoFlow RIVER 3 · 只读状态页 · 通道 <span id="source">{source}</span></div>
+ <div class="pill" id="grid">{state}</div>
  <div class="cards">
-   <div class="card"><div class="k">电池电量</div><div class="v">{soc_text}</div></div>
-   <div class="card"><div class="k">输出功率</div><div class="v">{'—' if out_w is None else f'{float(out_w):.0f} W'}</div></div>
-   <div class="card"><div class="k">市电输入</div><div class="v">{'—' if in_w is None else f'{float(in_w):.0f} W'}</div></div>
-   <div class="card"><div class="k">预计可用</div><div class="v">{'—' if remain is None else f'{float(remain):.0f} 分'}</div></div>
+   <div class="card"><div class="k">电池电量</div><div class="v" id="soc">{soc_text}</div></div>
+   <div class="card"><div class="k">输出功率</div><div class="v" id="out_w">{'—' if out_w is None else f'{float(out_w):.0f} W'}</div></div>
+   <div class="card"><div class="k">市电输入</div><div class="v" id="in_w">{'—' if in_w is None else f'{float(in_w):.0f} W'}</div></div>
+   <div class="card"><div class="k">预计可用</div><div class="v" id="remain_min">{'—' if remain is None else f'{float(remain):.0f} 分'}</div></div>
  </div>
  <canvas id="c" width="680" height="170"></canvas>
- <div class="foot">设备：{device}　温度：{'—' if temp is None else f'{float(temp):.0f}℃'}　
-   更新：{updated}<br>只读状态页 · 每 5 秒自动刷新（<span id="ago">0 秒前刷新</span>）</div>
+ <div class="foot">设备：<span id="device">{device}</span>　温度：<span id="temp">{'—' if temp is None else f'{float(temp):.0f}℃'}</span>　
+   最后更新：<span id="updated">{updated}</span><br>只读状态页 · 每 5 秒自动刷新（<span id="ago">—</span>）</div>
 </div>
 <script>
 const pts = {chart_json};
@@ -141,14 +141,45 @@ function draw(rows) {{
   ctx.fillText('电量 0~100%（蓝线）　输出功率（黄柱，峰值 ' + maxOut.toFixed(0) + ' W）', pad, 14);
 }}
 draw(pts);
-let ago = 0;
-setInterval(() => {{
-  ago += 5;
-  document.getElementById('ago').textContent = ago + ' 秒前刷新';
-  fetch('api/status' + location.search).then(r => r.json()).then(d => {{
-    ago = 0;
+let sampledAt = {json.dumps(data.get("ts") or 0)};
+function setText(id, value) {{
+  document.getElementById(id).textContent = value;
+}}
+function metric(value, unit) {{
+  return value == null ? '—' : Number(value).toFixed(0) + unit;
+}}
+function refreshAge() {{
+  setText('ago', sampledAt > 0
+    ? Math.max(0, Math.floor(Date.now() / 1000 - sampledAt)) + ' 秒前采样'
+    : '暂无采样');
+}}
+function updateStatus(d) {{
+  const state = d.grid_text || '未知';
+  setText('grid', state);
+  document.getElementById('grid').style.background = state === '市电正常'
+    ? '#2f855a' : (state.includes('停电') ? '#c53030' : '#4a5568');
+  setText('soc', metric(d.soc, '%'));
+  setText('out_w', metric(d.out_w, ' W'));
+  setText('in_w', metric(d.in_w, ' W'));
+  setText('remain_min', metric(d.remain_min, ' 分'));
+  setText('temp', metric(d.temp, '℃'));
+  setText('source', d.source || '—');
+  setText('device', d.device || '—');
+  setText('updated', d.updated || '—');
+  sampledAt = d.ts;
+  refreshAge();
+}}
+refreshAge();
+setInterval(async () => {{
+  refreshAge();
+  try {{
+    const response = await fetch('api/status' + location.search);
+    if (!response.ok) return;
+    const d = await response.json();
+    if (!Number.isFinite(d.ts) || d.ts <= 0 || d.ts < sampledAt) return;
+    updateStatus(d);
     if (d.series && d.series.points) draw(d.series.points);
-  }}).catch(() => {{}});
+  }} catch (_) {{}}
 }}, 5000);
 </script></body></html>"""
 
