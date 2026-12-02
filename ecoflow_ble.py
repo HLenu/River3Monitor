@@ -1,4 +1,6 @@
 """蓝牙直读外观（重定向到 ecoflow.sources.ble）"""
+import sys
+
 from ecoflow.sources.ble import (
     FRAME_TYPE_COMMAND,
     FRAME_TYPE_PROTOCOL,
@@ -54,4 +56,18 @@ __all__ = [
     "UUID_SERVICE",
     "UUID_WRITE",
     "UUID_NOTIFY",
+    "main",
 ]
+
+
+def main(argv: list[str] | None = None) -> int:
+    from ecoflow.cli import main as cli_main
+
+    args = sys.argv[1:] if argv is None else argv
+    if args[:1] == ["ble-read"]:
+        args = args[1:]
+    return cli_main(["ble-read", *args])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

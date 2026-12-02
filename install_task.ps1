@@ -3,7 +3,7 @@
 
 用法（在 PowerShell 里，建议普通窗口即可，注册任务时会用到当前用户身份）：
     powershell -ExecutionPolicy Bypass -File .\install_task.ps1              # 登录后自动启动
-    powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -AtStartup   # 开机（不登录）就启动
+    powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -AtStartup -AllowSystemFromSource   # 开机（不登录）就启动
     powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Status      # 查看运行状态 + 最近日志
     powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Restart     # 重启监控进程
     powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Remove      # 卸载
@@ -18,6 +18,7 @@ param(
     [switch]$Status,
     [switch]$Restart,
     [switch]$AtStartup,
+    [switch]$AllowSystemFromSource,
     [string]$TaskName = "EcoFlow-River3-Monitor"
 )
 
@@ -89,6 +90,14 @@ if ($Remove) {
         Write-Host "任务 $TaskName 本来就不存在。" -ForegroundColor Yellow
     }
     exit 0
+}
+
+if ($AtStartup) {
+    $systemRisk = "SYSTEM 从普通用户可写的源码目录运行存在提权风险。请确认源码目录与 Python 安装路径仅管理员可写。"
+    if (-not $AllowSystemFromSource) {
+        throw "$systemRisk 如确认安全，请显式添加 -AllowSystemFromSource。"
+    }
+    Write-Warning $systemRisk
 }
 
 if (-not (Test-Path -LiteralPath $scriptPath)) {

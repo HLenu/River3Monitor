@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import csv
+import math
 import time
 from datetime import datetime
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -79,6 +81,38 @@ def load_rows(base_dir: Path, cfg: Any = None, hours: float = 24.0, limit: int |
     return rows
 
 
+def read_last_row(base_dir: Path, cfg: Any = None) -> dict[str, Any] | None:
+    """从文件尾部读取最近一条 CSV 记录。"""
+    try:
+        with history_path(base_dir, cfg).open("rb") as fh:
+            header = fh.readline()
+            data_start = fh.tell()
+            end = fh.seek(0, 2)
+            window = 8192
+            while end > data_start:
+                start = max(data_start, end - window)
+                fh.seek(start)
+                lines = fh.read(end - start).split(b"\n")
+                first_line = 0 if start == data_start else 1
+                row_end = len(lines)
+                while row_end > first_line and not lines[row_end - 1].strip():
+                    row_end -= 1
+                in_quotes = False
+                for index in range(row_end - 1, first_line - 1, -1):
+                    # Escaped quotes occur in pairs, including in multiline fields.
+                    in_quotes ^= bool(lines[index].count(b'"') % 2)
+                    if not in_quotes:
+                        record = b"\n".join(lines[index:row_end])
+                        reader = csv.DictReader(StringIO((header + record).decode("utf-8-sig"), newline=""), strict=True)
+                        return next(reader, None)
+                if start == data_start:
+                    break
+                window *= 2
+    except (OSError, UnicodeError, csv.Error):
+        return None
+    return None
+
+
 def _num(row: dict[str, Any], key: str) -> float | None:
     try:
         val = row.get(key)
@@ -128,9 +162,19 @@ def summarize(base_dir: Path, cfg: Any = None, hours: float = 24.0) -> dict[str,
     if outage_start is not None and rows:
         outage_seconds += (_num(rows[-1], "ts") or 0.0) - outage_start
 
-    span = (_num(rows[-1], "ts") or 0.0) - (_num(rows[0], "ts") or 0.0)
-    gap = span / max(1, len(rows) - 1) if len(rows) > 1 else 0.0
-    est_wh = (sum(outs) / len(outs) * gap / 3600.0) if outs and gap else None
+    est_wh = None
+    previous = None
+    for row in rows:
+        ts, watts = _num(row, "ts"), _num(row, "out_w")
+        if ts is None or watts is None or not (math.isfinite(ts) and math.isfinite(watts)):
+            continue
+        if previous is not None:
+            prev_ts, prev_watts = previous
+            est_wh = 0.0 if est_wh is None else est_wh
+            dt = ts - prev_ts
+            if 0 < dt <= 3600:
+                est_wh += prev_watts * dt / 3600.0
+        previous = ts, watts
 
     return {
         "rows": len(rows),

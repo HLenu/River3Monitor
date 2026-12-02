@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
+
+from ecoflow.storage.config import atomic_write_text
+
+logger = logging.getLogger(__name__)
 
 
 def load_state(cfg: Any) -> dict[str, Any]:
@@ -31,6 +36,6 @@ def save_state(cfg: Any, data: dict[str, Any]) -> None:
         return
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+        atomic_write_text(p, json.dumps(data, ensure_ascii=False, indent=2))
+    except Exception as exc:
+        logger.warning("保存监控状态失败 [%s]: %s", p, exc)

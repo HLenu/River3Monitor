@@ -30,7 +30,7 @@ from ecoflow.sources.openapi import EcoFlowClient
 from ecoflow.sources.proto import ProtoDecoder, RIVER3_SAMPLE_B64, RIVER3_SAMPLE_EXPECTED, decode_river3_payload, load_fieldmap
 from ecoflow.state_machine import MonitorMachine
 from ecoflow.storage import history, secrets
-from ecoflow.storage.config import Config, DEFAULT_CONFIG, deep_merge, dump_toml
+from ecoflow.storage.config import Config, DEFAULT_CONFIG, atomic_write_text, deep_merge, dump_toml
 
 
 def setup_console() -> None:
@@ -200,7 +200,16 @@ def cmd_probe(cfg: Config, log: Logger, args: Any) -> int:
         raw = local_source_read() or {}
     elif source == "heartbeat":
         port = int(cfg.get("heartbeat.port", 9999))
-        listener = HeartbeatListener(port, 3.0, log)
+        timeout_sec = float(cfg.get("heartbeat.timeout_seconds", 3.0))
+        allowed_senders = cfg.get("heartbeat.allowed_senders", []) or []
+        hb_token = str(cfg.get("heartbeat.token", "") or "")
+        listener = HeartbeatListener(
+            port,
+            timeout_sec,
+            log,
+            allowed_senders=allowed_senders,
+            token=hb_token,
+        )
         listener.start()
         log(f"正在监听 UDP {port} 端口 10 秒...")
         time.sleep(10)
@@ -213,7 +222,8 @@ def cmd_probe(cfg: Config, log: Logger, args: Any) -> int:
         if not sn:
             log("蓝牙直读需要 device_sn", "ERROR")
             return 2
-        ble_src = BleSource(addr, sn, user_id, log)
+        user_id = resolve_user_id(user_id, cfg_data=cfg.data, cache_path=cfg.path("state/ble_user_id.txt"), log_fn=log)
+        ble_src = BleSource(addr, sn, user_id, decoder=ProtoDecoder(load_fieldmap(cfg.base_dir)), log_fn=log)
         ble_src.start()
         log("等待蓝牙直读连接与采样（最多 30 秒）...")
         deadline = time.monotonic() + 30
@@ -284,14 +294,10 @@ def cmd_test_notify(cfg: Config, log: Logger, args: Any) -> int:
     notice = Notice("startup", "🔔 EcoFlow 监控 V2 推送渠道测试", f"如果你收到本通知，说明渠道配置正确。\n时间：{now_str()}")
     target_channel = getattr(args, "channel", "")
     if target_channel:
-        fn = getattr(pusher, f"_send_{target_channel}", None)
-        if not fn:
-            log(f"未知渠道: {target_channel}", "ERROR")
-            return 1
-        cfg_node = cfg.get(f"notify.{target_channel}", {})
-        res = fn(cfg_node, notice)
+        ok, info = pusher._send_one(target_channel, notice)
+        res = pusher._report_result(target_channel, notice, ok, info)
         log(f"渠道 {target_channel} 推送结果: {res}")
-        return 0 if res == "ok" else 1
+        return 0 if ok else 1
     results = pusher.send(notice)
     failed = [k for k, v in results.items() if v != "ok"]
     log(f"推送完成：成功 {len(results) - len(failed)} 个，失败 {len(failed)} 个")
@@ -324,18 +330,23 @@ def cmd_encrypt_config(cfg: Config, log: Logger, args: Any) -> int:
     if not secrets.available():
         log("非 Windows 平台不支持 DPAPI 加密", "WARN")
         return 1
-    text = path.read_text(encoding="utf-8")
-    backup = path.with_suffix(".toml.bak")
-    backup.write_text(text, encoding="utf-8")
-
     import tomllib
+
+    text = path.read_text(encoding="utf-8")
     data = tomllib.loads(text)
+    backup = path.with_suffix(".toml.bak")
     if decrypt_mode:
         secrets.decrypt_config_dict(data)
+        try:
+            atomic_write_text(backup, text)
+        except OSError as exc:
+            log(f"无法备份配置文件 {backup}: {exc}", "WARN")
     else:
-        secrets.encrypt_config_dict(data)
-    path.write_text(dump_toml(data), encoding="utf-8")
-    log(f"配置敏感信息已{'解密' if decrypt_mode else '加密'}，原配置备份为 {backup.name}")
+        secrets.encrypt_config_dict(data, strict=True)
+    if backup.exists():
+        log(f"备份 {backup} 可能含明文凭据，请在不再需要时删除", "WARN")
+    atomic_write_text(path, dump_toml(data))
+    log(f"配置敏感信息已{'解密' if decrypt_mode else '加密'}")
     return 0
 
 
@@ -391,6 +402,7 @@ def main(argv: list[str] | None = None, stdout_fn: Any = None) -> int:
     p_hb.add_argument("--port", type=int, default=9999)
     p_hb.add_argument("--seconds", type=float, default=60)
     p_hb.add_argument("--interval", type=float, default=1.0)
+    p_hb.add_argument("--token", default="", help="可选心跳口令")
 
     p_br = sub.add_parser("ble-read", help="读取一次蓝牙数据")
     p_br.add_argument("--sn", help="设备序列号")
@@ -401,7 +413,7 @@ def main(argv: list[str] | None = None, stdout_fn: Any = None) -> int:
     args = parser.parse_args(clean_argv)
 
     if args.command == "heartbeat-send":
-        heartbeat_send(args.host, args.port, args.seconds, args.interval)
+        heartbeat_send(args.host, args.port, args.seconds, args.interval, token=args.token)
         return 0
 
     cfg_path = Path(args.config)
@@ -435,7 +447,7 @@ def main(argv: list[str] | None = None, stdout_fn: Any = None) -> int:
             log("未找到匹配的蓝牙设备", "ERROR")
             return 3
         user_id = resolve_user_id("auto", cfg_data=cfg.data, cache_path=cfg.path("state/ble_user_id.txt"), log_fn=log)
-        src = BleSource(addr, sn, user_id, log)
+        src = BleSource(addr, sn, user_id, decoder=ProtoDecoder(load_fieldmap(cfg.base_dir)), log_fn=log)
         src.start()
         log("等待数据读取...")
         time.sleep(args.seconds)

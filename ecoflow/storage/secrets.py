@@ -4,6 +4,7 @@ import base64
 import ctypes
 import ctypes.wintypes as wt
 import sys
+from functools import partial
 from typing import Any
 
 PREFIX = "dpapi:"
@@ -23,6 +24,9 @@ SECRET_PATHS = (
     "push.ntfy.token",
     "push.telegram.bot_token",
     "push.webhook.url",
+    "web.token",
+    "heartbeat.token",
+    "push.apprise.urls",
 )
 
 
@@ -39,8 +43,8 @@ def available() -> bool:
     return sys.platform == "win32"
 
 
-def protect(text: str) -> str:
-    """明文 → dpapi:xxx（非 Windows 或失败时原样返回）。"""
+def protect(text: str, *, strict: bool = False) -> str:
+    """明文 → dpapi:xxx；Windows 上严格模式遇到加密失败时抛出异常。"""
     if not text or not available() or text.startswith(PREFIX):
         return text
     try:
@@ -49,13 +53,15 @@ def protect(text: str) -> str:
         if not ctypes.windll.crypt32.CryptProtectData(
             ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)
         ):
-            return text
+            raise ctypes.WinError()
         try:
             raw = ctypes.string_at(blob_out.pbData, blob_out.cbData)
         finally:
             ctypes.windll.kernel32.LocalFree(blob_out.pbData)
         return PREFIX + base64.b64encode(raw).decode("ascii")
-    except Exception:
+    except Exception as exc:
+        if strict:
+            raise RuntimeError("DPAPI 加密失败") from exc
         return text
 
 
@@ -90,14 +96,18 @@ def _walk(container: dict[str, Any], path: str, fn) -> None:
             return
         node = node[part]
     key = parts[-1]
-    if isinstance(node, dict) and isinstance(node.get(key), str):
-        node[key] = fn(node[key])
+    value = node.get(key)
+    if isinstance(value, str):
+        node[key] = fn(value)
+    elif isinstance(value, list):
+        node[key] = [fn(item) if isinstance(item, str) and item else item for item in value]
 
 
-def encrypt_config_dict(data: dict[str, Any]) -> dict[str, Any]:
+def encrypt_config_dict(data: dict[str, Any], *, strict: bool = False) -> dict[str, Any]:
     """就地加密所有敏感字段。"""
+    encrypt = partial(protect, strict=strict)
     for path in SECRET_PATHS:
-        _walk(data, path, protect)
+        _walk(data, path, encrypt)
     return data
 
 

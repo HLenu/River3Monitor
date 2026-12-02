@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 from typing import Any
 
@@ -62,12 +64,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enabled": False,
         "port": 8765,
         "token": "",
-        "bind": "0.0.0.0",
+        "bind": "127.0.0.1",
     },
     "heartbeat": {
         "enabled": False,
         "port": 9999,
         "timeout_seconds": 3,
+        "allowed_senders": [],
+        "token": "",
         "note": "",
     },
     "push": {
@@ -161,6 +165,17 @@ def dump_toml(data: dict[str, Any]) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    file = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    temp_path = Path(file.name)
+    try:
+        with file:
+            file.write(text)
+        os.replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
 class Config:
     def __init__(self, data: dict[str, Any], base_dir: Path):
         self.data = data
@@ -171,7 +186,7 @@ class Config:
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
             default_text = dump_toml(json.loads(json.dumps(DEFAULT_CONFIG)))
-            path.write_text(default_text, encoding="utf-8")
+            atomic_write_text(path, default_text)
 
         with path.open("rb") as fh:
             user_cfg = tomllib.load(fh)
@@ -190,11 +205,8 @@ class Config:
         target.parent.mkdir(parents=True, exist_ok=True)
         # 深拷贝以防修改运行期字典
         to_save = json.loads(json.dumps(self.data))
-        try:
-            secrets.encrypt_config_dict(to_save)
-        except Exception:
-            pass
-        target.write_text(dump_toml(to_save), encoding="utf-8")
+        secrets.encrypt_config_dict(to_save, strict=True)
+        atomic_write_text(target, dump_toml(to_save))
 
     def get(self, dotted_path: str, default: Any = None) -> Any:
         cur: Any = self.data

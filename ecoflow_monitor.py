@@ -62,7 +62,7 @@ from ecoflow.state_machine import MonitorMachine as Machine, script_name
 from ecoflow.storage.config import Config, DEFAULT_CONFIG, deep_merge as _deep_merge, dump_toml as _dump_toml
 from ecoflow.storage.state import load_state, save_state
 
-VERSION = "2.0.0"
+VERSION = "2.2.0"
 APP_NAME = "睿3 监控 V2"
 
 

@@ -40,7 +40,7 @@ class NotificationDispatcher:
         self.max_attempts = max(1, max_attempts)
         self.retry_delay = max(0.0, retry_delay)
         self._condition = threading.Condition()
-        self._queue: list[tuple[float, int, dict[str, Any]]] = []
+        self._queue: list[tuple[float, int, int, dict[str, Any]]] = []
         self._active: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._serial = 0
         self._closing = False
@@ -48,7 +48,7 @@ class NotificationDispatcher:
         self._thread: threading.Thread | None = None
         self._history: list[dict[str, Any]] = []
         self._history_lock = threading.Lock()
-        self._last_event_ts: dict[str, float] = {}
+        self._last_event_ts: dict[tuple[str, str], float] = {}
         try:
             if self.pusher is not None:
                 self.pusher._delivery_stop = self._abort
@@ -63,8 +63,19 @@ class NotificationDispatcher:
 
     def _enqueue(self, job: dict[str, Any], delay: float = 0.0) -> None:
         self._serial += 1
-        heapq.heappush(self._queue, (time.monotonic() + delay, self._serial, job))
+        priority = 0 if job["notice"].urgent else 1
+        heapq.heappush(self._queue, (time.monotonic() + delay, priority, self._serial, job))
         self._condition.notify_all()
+
+    def _pop_queued(self, index: int) -> dict[str, Any]:
+        if index == 0:
+            return heapq.heappop(self._queue)[3]
+        job = self._queue[index][3]
+        last = self._queue.pop()
+        if index < len(self._queue):
+            self._queue[index] = last
+            heapq.heapify(self._queue)
+        return job
 
     def _cancel_obsolete(self, notice: Notice, scope: str) -> None:
         obsolete = {"outage", "low_battery"} if notice.kind == "recovery" else (
@@ -75,7 +86,7 @@ class NotificationDispatcher:
                 job["cancel_retry"] = True
         kept = []
         for item in self._queue:
-            job = item[2]
+            job = item[3]
             if job["attempt"] > 1 and job["cancel_retry"]:
                 self._active.pop(job["key"], None)
                 self.log(f"取消已过时的通知重试：{job['notice'].title}")
@@ -86,14 +97,7 @@ class NotificationDispatcher:
 
     def submit(self, notice: Notice, *, scope: str = "") -> bool:
         snapshot = dataclasses.replace(notice)
-        now = time.monotonic()
-        dedup_type = (getattr(snapshot, "event_type", snapshot.kind), snapshot.title)
-        if not snapshot.urgent and dedup_type:
-            last_ts = self._last_event_ts.get(dedup_type, 0.0)
-            if (now - last_ts) < 3.0:
-                return True
-            self._last_event_ts[dedup_type] = now
-
+        dedup_type = (snapshot.event_type, snapshot.title)
         key = (scope, snapshot.kind, snapshot.title, snapshot.body, snapshot.urgent)
         with self._condition:
             if self._closing:
@@ -101,10 +105,23 @@ class NotificationDispatcher:
                 return False
             if key in self._active:
                 return True
+            now = time.monotonic()
+            if not snapshot.urgent and now - self._last_event_ts.get(dedup_type, float("-inf")) < 3.0:
+                return True
             self._cancel_obsolete(snapshot, scope)
             if len(self._active) >= self.capacity:
-                self.log(f"通知未入队（队列已满）：{snapshot.title}", "WARN")
-                return False
+                if snapshot.urgent:
+                    for index, (_, priority, _, _) in enumerate(self._queue):
+                        if priority == 1:
+                            evicted = self._pop_queued(index)
+                            self._active.pop(evicted["key"])
+                            evicted_notice = evicted["notice"]
+                            self._last_event_ts.pop((evicted_notice.event_type, evicted_notice.title), None)
+                            self.log(f"紧急通知替换排队通知：{evicted_notice.title}", "WARN")
+                            break
+                if not snapshot.urgent or len(self._active) >= self.capacity + 8:
+                    self.log(f"通知未入队（队列已满）：{snapshot.title}", "WARN")
+                    return False
             job = dict(key=key, scope=scope, notice=snapshot, attempt=1, channels=None, cancel_retry=False)
             self._active[key] = job
             self._enqueue(job)
@@ -118,6 +135,14 @@ class NotificationDispatcher:
                     self._active.pop(key, None)
                     self.log(f"通知未入队（线程启动失败 {type(exc).__name__}）：{snapshot.title}", "WARN")
                     return False
+            if not snapshot.urgent:
+                self._last_event_ts[dedup_type] = now
+                if len(self._last_event_ts) > 256:
+                    self._last_event_ts = {
+                        event: ts for event, ts in self._last_event_ts.items() if now - ts <= 60.0
+                    }
+                    if len(self._last_event_ts) > 256:
+                        del self._last_event_ts[next(iter(self._last_event_ts))]
         return True
 
     @staticmethod
@@ -177,11 +202,20 @@ class NotificationDispatcher:
                     if self._closing:
                         return
                     self._condition.wait()
-                delay = self._queue[0][0] - time.monotonic()
-                if delay > 0 and not self._closing:
-                    self._condition.wait(delay)
+                now = time.monotonic()
+                due, priority, _, _ = self._queue[0]
+                if due > now and not self._closing:
+                    self._condition.wait(due - now)
                     continue
-                _, _, job = heapq.heappop(self._queue)
+                index = 0
+                if priority == 1:
+                    # 优先发送已到期的紧急通知，保留重试退避时间。
+                    index = min(
+                        (i for i, item in enumerate(self._queue) if item[1] == 0 and item[0] <= now),
+                        key=self._queue.__getitem__,
+                        default=0,
+                    )
+                job = self._pop_queued(index)
             try:
                 pending = self._deliver(job)
             except Exception as exc:
@@ -204,11 +238,11 @@ class NotificationDispatcher:
     def close(self, timeout: float = 5.0) -> None:
         with self._condition:
             self._closing = True
-            for _, _, job in self._queue:
+            for _, _, _, job in self._queue:
                 if job["attempt"] > 1:
                     self._active.pop(job["key"], None)
                     self.log(f"停止期间取消通知重试：{job['notice'].title}", "WARN")
-            self._queue = [item for item in self._queue if item[2]["attempt"] == 1]
+            self._queue = [item for item in self._queue if item[3]["attempt"] == 1]
             heapq.heapify(self._queue)
             self._condition.notify_all()
         if self._thread is not None:
@@ -217,7 +251,7 @@ class NotificationDispatcher:
                 with self._condition:
                     self._abort.set()
                     dropped = len(self._queue)
-                    for _, _, job in self._queue:
+                    for _, _, _, job in self._queue:
                         self._active.pop(job["key"], None)
                     self._queue.clear()
                     self._condition.notify_all()

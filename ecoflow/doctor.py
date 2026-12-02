@@ -10,15 +10,18 @@ from typing import Any, Callable
 from ecoflow.models import Notice
 from ecoflow.notify.channels import Pusher
 from ecoflow.rules import now_str
-from ecoflow.service import task_scheduler
 from ecoflow.sources.ble import find_address
 
 
 def _task_state() -> str:
+    from ecoflow.service import task_scheduler
+
     return task_scheduler.get_status()
 
 
 def _task_running() -> bool:
+    from ecoflow.service import task_scheduler
+
     return task_scheduler.is_running()
 
 
@@ -98,7 +101,7 @@ def run_doctor(cfg: Any, log: Callable[[str, str], None] | Any, args: Any) -> in
         else:
             report("warn", "部分推送通道失败", f"失败: {failed}")
 
-    # 7) Windows 计划任务
+    # 7) Windows 计划任务必须在 BLE 扫描之后查询，避免 STA 影响 WinRT 回调。
     if sys.platform == "win32":
         task_st = _task_state()
         if task_st == "Running":
