@@ -53,16 +53,17 @@ class MonitorMachine:
             ac_vol_threshold = cfg.get("monitor.ac_vol_threshold", ac_vol_threshold)
             ac_power_threshold = cfg.get("monitor.ac_power_threshold", ac_power_threshold)
             low_battery_thresholds = cfg.get("monitor.low_battery_thresholds", low_battery_thresholds)
-            capacity_wh = cfg.get("monitor.battery_wh", capacity_wh)
+            capacity_wh = cfg.get("monitor.capacity_wh", cfg.get("monitor.battery_wh", capacity_wh))
             low_battery_only_on_outage = cfg.get("monitor.low_battery_only_on_outage", low_battery_only_on_outage)
+            low_battery_hysteresis = cfg.get("monitor.low_battery_hysteresis", low_battery_hysteresis)
             auto_safe_threshold = cfg.get("monitor.auto_safe_threshold", auto_safe_threshold)
             repeat_low_battery_minutes = cfg.get("monitor.repeat_low_battery_minutes", repeat_low_battery_minutes)
             repeat_outage_minutes = cfg.get("monitor.repeat_outage_minutes", repeat_outage_minutes)
             notify_recovery = cfg.get("monitor.notify_recovery", notify_recovery)
             notify_device_offline_after = cfg.get("monitor.notify_device_offline_after", notify_device_offline_after)
-            quiet_hours = cfg.get("quiet_hours.time_range", quiet_hours)
-            quiet_hours_min_soc = cfg.get("quiet_hours.min_soc", quiet_hours_min_soc)
-            device_name = cfg.get("ecoflow.device_name", device_name)
+            quiet_hours = cfg.get("monitor.quiet_hours", cfg.get("quiet_hours.time_range", quiet_hours))
+            quiet_hours_min_soc = cfg.get("monitor.quiet_hours_min_soc", cfg.get("quiet_hours.min_soc", quiet_hours_min_soc))
+            device_name = cfg.get("ecoflow.device_name", cfg.get("ecoflow.device_name_match", device_name))
         if log is not None and log_fn is None:
             log_fn = log
         self.confirm_samples = max(1, int(confirm_samples))
@@ -92,6 +93,12 @@ class MonitorMachine:
         self.outage_start_soc: float | None = None
         self.outage_samples: list[tuple[float, float | None]] = []
         self.last_outage_reminder: float | None = None
+        self._outage_started_mono: float | None = None
+        self._last_outage_reminder_mono: float | None = None
+        self._last_low_reminder_mono: float = 0.0
+        self._outage_energy_wh_acc: float = 0.0
+        self._last_outage_sample_mono: float | None = None
+        self._last_outage_sample_w: float | None = None
 
         self.notified_thresholds: set[float] = set()
         self.last_low_reminder: float = 0.0
@@ -155,8 +162,10 @@ class MonitorMachine:
     def feed(
         self, metrics: Metrics | None, ts: float | None = None, *,
         fresh: bool = True, grid_fresh: bool | None = None, soc_fresh: bool | None = None,
+        mono: float | None = None,
     ) -> list[Notice]:
         ts = time.time() if ts is None else ts
+        elapsed_ts = ts if mono is None else mono
         if metrics is None:
             return self.feed_failure(ts)
 
@@ -188,7 +197,7 @@ class MonitorMachine:
                 if self.pending >= self.confirm_samples:
                     self.grid_on = observed
                     self._reset_pending()
-                    notices.extend(self._on_transition(observed, metrics, ts))
+                    notices.extend(self._on_transition(observed, metrics, ts, elapsed_ts))
             else:
                 self._reset_pending()
 
@@ -198,12 +207,18 @@ class MonitorMachine:
         if fresh:
             self._check_floor_advice(metrics)
         if soc_fresh or (grid_fresh and notices):
-            notices.extend(self._check_low_battery(metrics, ts))
+            notices.extend(self._check_low_battery(metrics, ts, elapsed_ts))
         if grid_fresh:
-            notices.extend(self._check_outage_reminder(metrics, ts))
+            notices.extend(self._check_outage_reminder(metrics, ts, elapsed_ts))
             if self.grid_on is False:
                 load = metrics.out_w or metrics.ac_in_w
-                self.outage_samples.append((ts, load))
+                if self._last_outage_sample_mono is not None and self._last_outage_sample_w is not None:
+                    self._outage_energy_wh_acc += (
+                        float(self._last_outage_sample_w) * max(0.0, elapsed_ts - self._last_outage_sample_mono) / 3600.0
+                    )
+                self._last_outage_sample_mono = elapsed_ts
+                self._last_outage_sample_w = load
+                self.outage_samples.append((elapsed_ts, load))
                 if len(self.outage_samples) > 2000:
                     del self.outage_samples[:1000]
 
@@ -230,12 +245,18 @@ class MonitorMachine:
             )
         self._floor_warned = True
 
-    def _on_transition(self, grid_on: bool, metrics: Metrics, ts: float) -> list[Notice]:
+    def _on_transition(self, grid_on: bool, metrics: Metrics, ts: float, elapsed_ts: float | None = None) -> list[Notice]:
+        elapsed = ts if elapsed_ts is None else elapsed_ts
         if not grid_on:
             self.outage_started_at = ts
+            self._outage_started_mono = elapsed
             self.outage_start_soc = metrics.soc
             self.outage_samples = []
+            self._outage_energy_wh_acc = 0.0
+            self._last_outage_sample_mono = None
+            self._last_outage_sample_w = None
             self.last_outage_reminder = ts
+            self._last_outage_reminder_mono = elapsed
             self.log(f"检测到停电：市电中断，已切换电池供电（电量 {self._soc_text(metrics)}）", "WARN")
             body = (
                 f"{script_name()}\n"
@@ -250,7 +271,8 @@ class MonitorMachine:
         duration = ""
         summary_lines = []
         if self.outage_started_at is not None:
-            seconds = max(0, int(ts - self.outage_started_at))
+            base_elapsed = self._outage_started_mono if self._outage_started_mono is not None else self.outage_started_at
+            seconds = max(0, int(elapsed - base_elapsed))
             duration = f"停电时长：{format_duration(seconds)}　"
             used_wh = self._outage_energy_wh()
             if used_wh is not None:
@@ -260,13 +282,18 @@ class MonitorMachine:
                 if drop > 0:
                     summary_lines.append(f"电量变化：{self.outage_start_soc:.0f}% → {metrics.soc:.0f}%（-{drop:.0f}%）")
             self.outage_started_at = None
+            self._outage_started_mono = None
             self.outage_start_soc = None
 
         self.log("市电已恢复", "WARN")
         self.notified_thresholds.clear()
         self.low_reminder_level = None
         self.outage_samples.clear()
+        self._outage_energy_wh_acc = 0.0
+        self._last_outage_sample_mono = None
+        self._last_outage_sample_w = None
         self.last_outage_reminder = None
+        self._last_outage_reminder_mono = None
         if not self.notify_recovery:
             return []
 
@@ -278,6 +305,8 @@ class MonitorMachine:
         return [Notice("recovery", f"✅ 市电已恢复（{self.device_name} 回到充电状态）", body)]
 
     def _outage_energy_wh(self) -> float | None:
+        if self._outage_energy_wh_acc > 0:
+            return self._outage_energy_wh_acc
         if len(self.outage_samples) < 2:
             return None
         total = 0.0
@@ -303,7 +332,8 @@ class MonitorMachine:
             parts.append(f"健康度：{float(soh):.0f}%")
         return ("　".join(parts) + "\n") if parts else ""
 
-    def _check_low_battery(self, metrics: Metrics, ts: float) -> list[Notice]:
+    def _check_low_battery(self, metrics: Metrics, ts: float, elapsed_ts: float | None = None) -> list[Notice]:
+        elapsed = ts if elapsed_ts is None else elapsed_ts
         if not valid_soc(metrics.soc):
             return []
         soc = float(metrics.soc)
@@ -319,6 +349,7 @@ class MonitorMachine:
             self.notified_thresholds.add(threshold)
             self.low_reminder_level = threshold
             self.last_low_reminder = ts
+            self._last_low_reminder_mono = elapsed
             label = "🔴 电量严重不足" if threshold <= 10 else "🔋 电量不足"
             title = f"{label}：{self.device_name} 剩余 {soc:.0f}%（阈值 {threshold:g}%）"
             body = (
@@ -332,31 +363,39 @@ class MonitorMachine:
             return [Notice("low_battery", title, body, urgent=threshold <= 20)]
         return []
 
-    def _check_outage_reminder(self, metrics: Metrics, ts: float) -> list[Notice]:
+    def _check_outage_reminder(self, metrics: Metrics, ts: float, elapsed_ts: float | None = None) -> list[Notice]:
+        elapsed = ts if elapsed_ts is None else elapsed_ts
         if self.grid_on is not False:
             return []
         notices: list[Notice] = []
 
-        if self.repeat_outage_minutes > 0 and self.last_outage_reminder is not None:
-            if ts - self.last_outage_reminder >= self.repeat_outage_minutes * 60:
+        rem_base = self._last_outage_reminder_mono if self._last_outage_reminder_mono is not None else self.last_outage_reminder
+        if self.repeat_outage_minutes > 0 and rem_base is not None:
+            if elapsed - rem_base >= self.repeat_outage_minutes * 60:
                 self.last_outage_reminder = ts
+                self._last_outage_reminder_mono = elapsed
+                start_base = self._outage_started_mono if self._outage_started_mono is not None else (
+                    self.outage_started_at if self.outage_started_at is not None else elapsed
+                )
                 body = (
                     f"{script_name()}\n"
                     f"时间：{now_str(ts)}\n"
-                    f"停电已持续：{format_duration(ts - (self.outage_started_at if self.outage_started_at is not None else ts))}\n"
+                    f"停电已持续：{format_duration(elapsed - start_base)}\n"
                     f"剩余电量：{self._soc_text(metrics)}\n"
                     f"预计可支撑：{self._runtime_text(metrics)}"
                 )
                 notices.append(Notice("outage", "⏳ 停电仍在持续", body))
 
+        low_base = self._last_low_reminder_mono or self.last_low_reminder
         if (
             self.repeat_low_battery_minutes > 0
             and self.low_reminder_level is not None
             and valid_soc(metrics.soc)
             and float(metrics.soc) <= self.low_reminder_level
-            and ts - self.last_low_reminder >= self.repeat_low_battery_minutes * 60
+            and elapsed - low_base >= self.repeat_low_battery_minutes * 60
         ):
             self.last_low_reminder = ts
+            self._last_low_reminder_mono = elapsed
             body = (
                 f"{script_name()}\n"
                 f"时间：{now_str(ts)}\n"

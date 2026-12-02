@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
 import logging
+import os
 import subprocess
 import sys
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Callable
 
 from ecoflow.models import GridState, Metrics, Notice, grid_wire_value
@@ -62,9 +65,63 @@ def _command_lock(cfg: Any):
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def _cancel_command(cfg: Any) -> str:
+def _lease_path(cfg: Any) -> Path | None:
+    if not hasattr(cfg, "path"):
+        return None
+    path = cfg.path(str(cfg.get("monitor.state_file", "state/monitor_state.json")))
+    return path.with_suffix(path.suffix + ".shutdown.lease.json")
+
+
+def _save_lease(cfg: Any, deadline_epoch: float, command: str, cancel_command: str, grace: int) -> None:
+    path = _lease_path(cfg)
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+        tmp.write_text(
+            json.dumps(
+                {
+                    "deadline_epoch": deadline_epoch,
+                    "command": command,
+                    "cancel_command": cancel_command,
+                    "grace": grace,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+    except OSError as exc:
+        logger.warning("写入关机倒计时状态失败：%s", exc)
+
+
+def _load_lease(cfg: Any) -> dict[str, Any] | None:
+    path = _lease_path(cfg)
+    if path is None or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _clear_lease(cfg: Any) -> None:
+    path = _lease_path(cfg)
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _cancel_command(cfg: Any) -> tuple[str, bool]:
     custom = str(_cfg_get(cfg, "safety.cancel_command", "") or "").strip()
-    return custom or "shutdown /a"
+    if custom:
+        return custom, True
+    return "shutdown /a", False
 
 
 class SafetyGuard:
@@ -89,12 +146,31 @@ class SafetyGuard:
         self.grace = max(10, int(_cfg_get(cfg, "safety.grace_seconds", 60)))
         self.confirm_samples = max(1, int(_cfg_get(cfg, "monitor.confirm_samples", 2)))
         self.command = str(_cfg_get(cfg, "safety.command", "") or "").strip()
-        self.cancel_on_recovery = bool(_cfg_get(cfg, "safety.cancel_on_power_restored", True))
+        self.cancel_on_recovery = _cfg_get(cfg, "safety.cancel_on_power_restored", True) is not False
         custom_cancel = str(_cfg_get(cfg, "safety.cancel_command", "") or "").strip()
         self.cancel_command = custom_cancel or ("shutdown /a" if not self.command else "")
         self.triggered = False
         self._low_streak = 0
         self._shutdown_deadline: float | None = None
+        if self.enabled and not self.dry_run:
+            self._restore_lease()
+
+    def _restore_lease(self) -> None:
+        lease = _load_lease(self.cfg)
+        if not lease:
+            return
+        deadline_epoch = lease.get("deadline_epoch")
+        if type(deadline_epoch) not in (int, float):
+            _clear_lease(self.cfg)
+            return
+        remaining = float(deadline_epoch) - time.time()
+        max_window = max(self.grace, int(lease.get("grace") or self.grace), 3600) + 60
+        if 0 < remaining <= max_window:
+            self.triggered = True
+            self._shutdown_deadline = time.monotonic() + remaining
+            self.log(f"已接管重启前仍在进行的关机倒计时（剩余约 {int(remaining)} 秒）", "WARN")
+        else:
+            _clear_lease(self.cfg)
 
     def log(self, msg: str, level: str = "INFO") -> None:
         if self._log is not None:
@@ -132,7 +208,7 @@ class SafetyGuard:
                 return None
             if soc_fresh:
                 self._low_streak = min(self._low_streak + 1, self.confirm_samples)
-            if not fresh or self.triggered or self._low_streak < self.confirm_samples or grid_on is None:
+            if not fresh or self.triggered or self._low_streak < self.confirm_samples:
                 return None
             if self.only_on_outage and (grid_on is not False or outage_confirmed is False):
                 return None
@@ -155,27 +231,32 @@ class SafetyGuard:
                             return Notice("shutdown", "⏻ 市电已恢复，取消关机失败", info, urgent=True)
                         self.triggered = False
                         self._shutdown_deadline = None
+                        _clear_lease(self.cfg)
                         self.log("市电已恢复，已清除关机倒计时", "WARN")
                         return Notice("shutdown", "⏻ 市电已恢复，已清除关机倒计时")
             except OSError as exc:
                 return Notice("shutdown", "⏻ 市电已恢复，取消关机失败", str(exc), urgent=True)
         self.triggered = False
         self._shutdown_deadline = None
+        _clear_lease(self.cfg)
         return None
 
     def _schedule(self, metrics: Metrics, may_schedule: Callable[[], bool] | None) -> Notice | None:
         command = ""
         try:
-            command = self.command.format(seconds=self.grace) if self.command else (
+            command = self.command.replace("{seconds}", str(self.grace)) if self.command else (
                 f'shutdown /s /t {self.grace} /c "RIVER 3 battery low ({metrics.soc:.0f}%)"'
             )
             with _command_lock(self.cfg):
                 if may_schedule is not None and not may_schedule():
+                    self._low_streak = 0
                     return None
                 started = time.monotonic()
+                started_epoch = time.time()
                 ok, info = self._run(command)
                 if ok and not self.dry_run:
                     self._shutdown_deadline = started + self.grace
+                    _save_lease(self.cfg, started_epoch + self.grace, command, self.cancel_command, self.grace)
         except Exception as exc:
             ok, info = False, f"{type(exc).__name__}: {exc}"
 
@@ -208,12 +289,14 @@ class SafetyGuard:
         if self.dry_run:
             self.log(f"[DRY-RUN] 模拟执行关机命令: {command}", "INFO")
             return True, "dry-run ok"
+        use_shell = bool(self.command if not cancel else _cfg_get(self.cfg, "safety.cancel_command", ""))
         try:
             proc = subprocess.run(
                 command,
-                shell=True,
+                shell=use_shell,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=20,
                 creationflags=CREATE_NO_WINDOW,
             )
@@ -232,16 +315,20 @@ def cancel_shutdown(log_fn: Callable[[str, str], None] | None = None, *, cfg: An
         else:
             print(msg)
 
+    cmd, use_shell = _cancel_command(cfg)
     try:
         with _command_lock(cfg):
             proc = subprocess.run(
-                _cancel_command(cfg),
-                shell=True,
+                cmd,
+                shell=use_shell,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=15,
                 creationflags=CREATE_NO_WINDOW,
             )
+            if proc.returncode in (0, 1116):
+                _clear_lease(cfg)
         out = (proc.stdout or proc.stderr or "").strip()
         if proc.returncode == 0:
             log(f"已取消系统关机倒计时（{out or 'OK'}）")

@@ -14,6 +14,7 @@ class TelemetrySample:
     data: dict[str, Any]
     received_at: dict[str, float]
     generation: int = 0
+    intervening: tuple[dict[str, Any], ...] = ()
 
     @classmethod
     def polled(cls, data: dict[str, Any] | None) -> TelemetrySample | None:

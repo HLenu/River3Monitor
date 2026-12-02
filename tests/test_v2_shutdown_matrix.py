@@ -372,3 +372,198 @@ def test_custom_shutdown_and_cancellation_use_configured_commands(shutdown_comma
     assert guard.check(Metrics(ac_line=False, soc=10), False)
     assert guard.check(Metrics(ac_line=True), True)
     assert [call.args[0] for call in shutdown_commands.call_args_list] == ["custom-shutdown 60", "custom-cancel"]
+
+
+def test_p0_veto_resets_low_streak_so_single_low_cannot_shut_down(shutdown_commands):
+    guard = safety.SafetyGuard({"safety.auto_shutdown": True, "monitor.confirm_samples": 2})
+    low = Metrics(ac_line=False, soc=10)
+    assert guard.check(low, False, fresh=True, may_schedule=lambda: True) is None
+    assert guard.check(low, False, fresh=True, may_schedule=lambda: False) is None
+    assert guard.check(low, False, fresh=True, may_schedule=lambda: True) is None
+    assert guard.check(low, False, fresh=True, may_schedule=lambda: True) is not None
+    assert commands(shutdown_commands) == ["/s"]
+    assert shutdown_commands.call_args.kwargs.get("shell") is False
+
+
+def test_p0_mqtt_intervening_recovery_between_polls_breaks_confirmation(simulate, shutdown_commands):
+    source = AppMqttSource("", "", "", "SIM")
+    mqtt = source.mqtt = MqttClient("", on_message=source._on_message)
+    mqtt.connected = True
+    mqtt._dispatch(MQTT_PUBLISH, 0, _mqtt_str(source.topic_property) + b'{"quotaMap":{"local_ac_line":0,"soc":10}}')
+    s1 = source.read_sample(wait=0, live_only=True)
+    # 两次轮询间先后到达恢复帧和低电帧
+    mqtt._dispatch(MQTT_PUBLISH, 0, _mqtt_str(source.topic_property) + b'{"quotaMap":{"local_ac_line":1,"soc":10}}')
+    mqtt._dispatch(MQTT_PUBLISH, 0, _mqtt_str(source.topic_property) + b'{"quotaMap":{"local_ac_line":0,"soc":10}}')
+    s2 = source.read_sample(wait=0, live_only=True)
+    assert len(s2.intervening) == 1
+    simulate([ONLINE, s1, s2])
+    shutdown_commands.assert_not_called()
+
+
+def test_p0_stale_plug_flag_does_not_mask_fresh_zero_voltage_outage(simulate, shutdown_commands):
+    rows = [
+        {"plug_in_info_ac_in_vol": 220.0, "bms_batt_soc": 80.0},
+        ({"plug_in_info_ac_charger_flag": 0, "plug_in_info_ac_in_vol": 0.0, "bms_batt_soc": 9.0},
+         {"plug_in_info_ac_charger_flag": 0, "plug_in_info_ac_in_vol": 0, "bms_batt_soc": 0}),
+        ({"plug_in_info_ac_charger_flag": 0, "plug_in_info_ac_in_vol": 0.0, "bms_batt_soc": 8.0},
+         {"plug_in_info_ac_charger_flag": 10, "plug_in_info_ac_in_vol": 0, "bms_batt_soc": 0}),
+    ]
+    simulate(rows)
+    assert commands(shutdown_commands) == ["/s"]
+
+
+def test_p0_explicit_rules_ignore_stale_zero_plug_flag_while_charging(shutdown_commands):
+    from ecoflow.rules import extract_metrics, grid_observation
+
+    charging = extract_metrics({
+        "plug_in_info_ac_charger_flag": 0,
+        "pow_get_ac_in": 110.0,
+        "bms_chg_dsg_state": 2,
+        "bms_batt_soc": 9.0,
+    })
+    assert grid_observation(charging, "chg_state", 100, 5)[0] is True
+    assert grid_observation(charging, "ac_power", 100, 5)[0] is True
+    assert grid_observation(charging, "auto", 100, 5)[0] is GridState.UNKNOWN
+
+
+def test_p0_restart_restores_active_shutdown_lease_and_cancels_on_recovery(tmp_path, monkeypatch, shutdown_commands):
+    clock = Clock()
+    monkeypatch.setattr(safety, "time", clock)
+    cfg = Config({"safety": {"auto_shutdown": True, "grace_seconds": 60}, "monitor": {"confirm_samples": 1}}, tmp_path)
+    g1 = safety.SafetyGuard(cfg)
+    assert g1.check(Metrics(ac_line=False, soc=10), False) is not None
+    clock.now += 15
+    # 模拟进程重启，新建 SafetyGuard 实例
+    g2 = safety.SafetyGuard(cfg)
+    assert g2.triggered is True
+    notice = g2.check(Metrics(ac_line=True), True)
+    assert notice is not None and "已清除" in notice.title
+    assert commands(shutdown_commands) == ["/s", "/a"]
+
+
+def test_p0_local_ups_keeps_ac_online_when_battery_percent_temporarily_missing(monkeypatch):
+    from ecoflow.sources import local_ups
+
+    monkeypatch.setattr(
+        local_ups,
+        "local_power_status",
+        lambda: {"available": True, "ac_line": "接通", "no_battery": False, "battery_percent": None},
+    )
+    assert local_ups.local_source_read() == {"local_ac_line": 1, "local_ac_line_text": "接通"}
+    monkeypatch.setattr(
+        local_ups,
+        "local_power_status",
+        lambda: {"available": True, "ac_line": "接通", "no_battery": True, "battery_percent": None},
+    )
+    assert local_ups.local_source_read() is None
+
+
+def test_p0_heartbeat_rejects_unauthenticated_and_unauthorized_packets():
+    from ecoflow.sources.heartbeat import HeartbeatListener
+
+    hb = HeartbeatListener(port=0, timeout=3.0, allowed_senders=["192.168.1.50"], token="sec123")
+    assert hb._validate_packet(b"junk", "192.168.1.50") is False
+    assert hb._validate_packet(b"hb wrong 123", "192.168.1.50") is False
+    assert hb._validate_packet(b"hb sec123 123", "192.168.1.99") is False
+    assert hb._validate_packet(b"hb sec123 123", "192.168.1.50") is True
+
+
+def test_p0_broken_stdout_pipe_does_not_terminate_monitor(simulate, monkeypatch, shutdown_commands):
+    def broken_print(*_a, **_kw):
+        raise BrokenPipeError("stdout closed")
+
+    monkeypatch.setattr("builtins.print", broken_print)
+    service, snapshots, _ = simulate([ONLINE, LOW, LOW])
+    assert len(snapshots) == 3
+    assert commands(shutdown_commands) == ["/s"]
+
+
+def test_p1_app_mqtt_live_only_not_woken_by_get_reply_and_stop_wakes_immediately():
+    import threading
+    import time as real_time
+
+    src = AppMqttSource("", "", "", "SN1")
+    mqtt = src.mqtt = MqttClient("", on_message=src._on_message)
+    mqtt.connected = True
+    mqtt._dispatch(MQTT_PUBLISH, 0, _mqtt_str(src.topic_get_reply()) + b'{"quotaMap":{"soc":10}}')
+    assert src._new_live_data.is_set() is False
+
+    t0 = real_time.monotonic()
+    threading.Timer(0.05, src.stop).start()
+    src.read_sample(wait=2.0, live_only=True)
+    assert real_time.monotonic() - t0 < 1.0
+
+
+def test_p1_only_on_outage_false_allows_cold_start_and_custom_braces_safe(shutdown_commands):
+    guard = safety.SafetyGuard({
+        "safety.auto_shutdown": True,
+        "safety.only_on_outage": False,
+        "safety.command": "powershell -c { Write-Host {seconds} }",
+        "monitor.confirm_samples": 2,
+    })
+    low = Metrics(ac_line=False, soc=10)
+    assert guard.check(low, GridState.UNKNOWN, fresh=True) is None
+    assert guard.check(low, GridState.UNKNOWN, fresh=True) is not None
+    assert shutdown_commands.call_args.args[0] == "powershell -c { Write-Host 60 }"
+
+
+def test_p1_ble_crc_validation_and_mqtt_atomic_credential_refresh():
+    from ecoflow.sources.ble import build_packet, parse_packet
+
+    pkt = bytearray(build_packet(0x20, 0x01, 0x02, 0x03, b"abc"))
+    assert parse_packet(bytes(pkt)) is not None
+    pkt[-1] ^= 0xFF
+    assert parse_packet(bytes(pkt)) is None
+
+    src = AppMqttSource("api-cn.ecoflow.com", "u@test", "pw", "SN1")
+    src.client = SimpleNamespace(user_id="1")
+    src.mqtt = MqttClient("old-host", 8883, username="u1", password="p1")
+
+    class BadClient:
+        def __init__(self, *_a, **_kw):
+            pass
+        def login(self):
+            return {}
+        def certification(self):
+            return {"url": "new-host", "port": "bad-port", "certificateAccount": "u2", "certificatePassword": "p2"}
+
+    import ecoflow.sources.app_mqtt as am
+    orig = am.EcoFlowAppClient
+    am.EcoFlowAppClient = BadClient
+    try:
+        with pytest.raises(ValueError):
+            src._refresh_credentials()
+        assert src.mqtt.host == "old-host"
+        assert src.mqtt.port == 8883
+    finally:
+        am.EcoFlowAppClient = orig
+
+
+def test_p2_notice_levels_and_machine_monotonic_and_cfg_keys(tmp_path):
+    from ecoflow.models import Notice
+
+    assert Notice("outage", "t", "b").level == "error"
+    assert Notice("shutdown", "t", "b").level == "error"
+    assert Notice("low_battery", "t", "b").level == "warning"
+    assert Notice("recovery", "t", "b").level == "success"
+
+    cfg_file = tmp_path / "c.toml"
+    cfg_file.write_text(
+        '[monitor]\ncapacity_wh = 512\nquiet_hours = "23:00-07:00"\nquiet_hours_min_soc = 15\nlow_battery_hysteresis = 6\n',
+        encoding="utf-8",
+    )
+    cfg = Config.load(cfg_file)
+    m = MonitorMachine(cfg)
+    assert m.capacity_wh == 512.0
+    assert m.quiet_hours == "23:00-07:00"
+    assert m.quiet_hours_min_soc == 15.0
+    assert m.low_battery_hysteresis == 6.0
+
+    # 墙钟回拨时使用单调时钟仍正确计算停电时长与累计能耗
+    m2 = MonitorMachine(confirm_samples=1, notify_recovery=True)
+    m2.feed(Metrics(ac_line=True, soc=90), ts=2000.0, mono=100.0)
+    m2.feed(Metrics(ac_line=False, soc=80, out_w=100.0), ts=2010.0, mono=110.0)
+    m2.feed(Metrics(ac_line=False, soc=70, out_w=100.0), ts=1500.0, mono=3710.0)  # 墙钟回拨 500s，但 mono 经过 3600s
+    rec = m2.feed(Metrics(ac_line=True, soc=70), ts=1510.0, mono=3720.0)
+    assert rec and "1 小时" in rec[0].body
+    assert "100 Wh" in rec[0].body

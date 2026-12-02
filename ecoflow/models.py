@@ -76,7 +76,7 @@ class Notice:
     body: str = ""
     urgent: bool = False
     event_type: str = ""
-    level: str = "info"  # info | success | warning | error
+    level: str = ""  # info | success | warning | error
     ts: float = 0.0
 
     def __post_init__(self):

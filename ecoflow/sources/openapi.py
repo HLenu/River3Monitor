@@ -89,7 +89,10 @@ class EcoFlowClient:
                 body = resp.read().decode("utf-8", "replace")
                 status = resp.status
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", "replace") if exc.fp else ""
+            try:
+                body = exc.read(4096).decode("utf-8", "replace") if exc.fp else ""
+            finally:
+                exc.close()
             raise ApiError(f"HTTP {exc.code}: {body[:200]}", http_status=exc.code) from exc
         except Exception as exc:
             raise ApiError(f"网络请求失败：{exc}") from exc
@@ -118,13 +121,13 @@ class EcoFlowClient:
 def pick_device(client: EcoFlowClient, cfg: Any, log: Any = None) -> dict[str, Any]:
     devices = client.device_list()
     if not devices:
-        raise SystemExit("账号下未发现任何设备")
+        raise ApiError("账号下未发现任何设备")
     wanted_sn = getattr(cfg, "device_sn", None) or (cfg.get("ecoflow.device_sn") if hasattr(cfg, "get") else None)
     if wanted_sn:
         for d in devices:
             if d.get("sn") == wanted_sn:
                 return d
-        raise SystemExit(f"指定 SN={wanted_sn} 的设备不存在")
+        raise ApiError(f"指定 SN={wanted_sn} 的设备不存在")
     return devices[0]
 
 

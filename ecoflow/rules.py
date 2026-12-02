@@ -198,6 +198,7 @@ def grid_observation(
     rule: str = "auto",
     ac_vol_threshold: float = 100.0,
     ac_power_threshold: float = 5.0,
+    field_times: dict[str, float] | None = None,
 ) -> tuple[bool | GridState, tuple[str, ...]]:
     """返回电网判定和支持该判定的采样字段。"""
     if isinstance(metrics.ac_line, bool):
@@ -223,51 +224,95 @@ def grid_observation(
         power = max(0, power - metrics.pv_w)
         power_fields += ("pv_w",)
 
-    raw = metrics.raw
-    for key in ("plug_in_info_ac_charger_flag", "ac_charger_flag", "plug_in_info_ac_in_flag"):
-        if type(raw.get(key)) in (int, float, str) and raw[key] in (0, "0"):
-            if rule == "auto" and power is not None and power > ac_power_threshold and power_field == "ac_in_w":
-                return GridState.UNKNOWN, ()
-            return False, (key,)
-
     above_ceiling = (
         metrics.soc is not None
         and metrics.max_chg_soc is not None
         and metrics.soc > metrics.max_chg_soc + 1
     )
 
-    if rule == "ac_power" and power is not None:
+    # 显式规则严格只依据用户指定的维度，不被其他原始标志位劫持
+    if rule == "ac_power":
+        if power is None:
+            return GridState.UNKNOWN, ()
         if power > ac_power_threshold:
             return True, power_fields
         if charge is None:
             return False, power_fields
         return charge != 1 or above_ceiling, power_fields + ("chg_state",)
 
-    if rule == "chg_state" and charge is not None:
+    if rule == "chg_state":
+        if charge is None:
+            return GridState.UNKNOWN, ()
         return charge != 1, ("chg_state",)
 
     if rule == "auto":
+        raw = metrics.raw
+        plug_zero_key = next(
+            (
+                key
+                for key in ("plug_in_info_ac_charger_flag", "ac_charger_flag", "plug_in_info_ac_in_flag")
+                if type(raw.get(key)) in (int, float, str) and raw[key] in (0, "0")
+            ),
+            None,
+        )
+
+        def pick_freshest(candidates: list[tuple[str, ...]]) -> tuple[str, ...]:
+            if not field_times or len(candidates) <= 1:
+                return candidates[0]
+            return max(
+                candidates,
+                key=lambda group: max(
+                    (field_times.get(metrics.used_keys.get(field, field), -math.inf) for field in group),
+                    default=-math.inf,
+                ),
+            )
+
         if voltage is not None:
             if voltage < ac_vol_threshold:
-                if power_field == "ac_in_w" and power is not None and power > ac_power_threshold:
+                if (power_field == "ac_in_w" and power is not None and power > ac_power_threshold) or charge == 2:
                     return GridState.UNKNOWN, ()
-                return False, ("ac_in_vol",)
+                proofs: list[tuple[str, ...]] = [("ac_in_vol",)]
+                if plug_zero_key is not None:
+                    proofs.append((plug_zero_key,))
+                return False, pick_freshest(proofs)
             if power is not None and power <= ac_power_threshold and charge == 1 and not above_ceiling:
-                return False, power_fields + ("chg_state",)
+                proofs = [power_fields + ("chg_state",)]
+                if plug_zero_key is not None:
+                    proofs.append((plug_zero_key,))
+                return False, pick_freshest(proofs)
+            if plug_zero_key is not None:
+                return GridState.UNKNOWN, ()
             return True, ("ac_in_vol",)
+
+        if plug_zero_key is not None and (
+            (power_field == "ac_in_w" and power is not None and power > ac_power_threshold)
+            or charge == 2
+        ):
+            return GridState.UNKNOWN, ()
 
         if power is not None:
             if power > ac_power_threshold:
+                if plug_zero_key is not None:
+                    return GridState.UNKNOWN, ()
                 return True, power_fields
+            proofs = []
             if charge == 1 and not above_ceiling:
-                return False, power_fields + ("chg_state",)
-            if charge == 2 or above_ceiling:
-                return GridState.UNKNOWN, ()
-            if metrics.out_w is not None and metrics.out_w > ac_power_threshold:
-                return False, power_fields + ("out_w",)
+                proofs.append(power_fields + ("chg_state",))
+            elif charge == 2 or above_ceiling:
+                if plug_zero_key is None:
+                    return GridState.UNKNOWN, ()
+            if metrics.out_w is not None and metrics.out_w > ac_power_threshold and charge != 2 and not above_ceiling:
+                proofs.append(power_fields + ("out_w",))
+            if plug_zero_key is not None:
+                proofs.append((plug_zero_key,))
+            if proofs:
+                return False, pick_freshest(proofs)
             if metrics.soc is not None and metrics.soc >= 98:
                 return True, power_fields
             return GridState.UNKNOWN, ()
+
+        if plug_zero_key is not None:
+            return False, (plug_zero_key,)
 
         if charge is not None:
             return charge != 1, ("chg_state",)

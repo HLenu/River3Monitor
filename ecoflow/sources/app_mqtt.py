@@ -179,9 +179,9 @@ class MqttClient:
             self._sock = None
 
     def _send(self, data: bytes) -> None:
-        if self._sock is None:
-            raise MqttError("尚未连接")
         with self._lock:
+            if self._sock is None:
+                raise MqttError("尚未连接")
             self._sock.sendall(data)
             self._last_tx = time.monotonic()
 
@@ -352,12 +352,13 @@ class MqttClient:
 
     def stop(self) -> None:
         self._stop.set()
-        try:
-            if self._sock is not None:
-                self._sock.sendall(b"\xe0\x00")
-        except Exception:
-            pass
-        self._close_socket()
+        with self._lock:
+            try:
+                if self._sock is not None:
+                    self._sock.sendall(b"\xe0\x00")
+            except Exception:
+                pass
+            self._close_socket()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=3.0)
 
@@ -407,13 +408,15 @@ class EcoFlowAppClient:
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise RuntimeError(f"App 接口响应不是合法 JSON: {raw[:200]}") from exc
+            raise RuntimeError(f"App 接口响应不是合法 JSON（{path}）") from exc
 
         message = str(payload.get("message", ""))
         code = payload.get("code")
-        ok = message.lower() in ("success", "") or str(code) in ("0", "200")
+        ok = (code is None or str(code) in ("0", "200")) and message.lower() in ("success", "")
         if not ok or "data" not in payload:
-            raise RuntimeError(f"App 接口返回失败（{path}，code={code}）：{message}")
+            is_auth = path.startswith(("/auth/", "/iot-auth/"))
+            detail = "" if is_auth or not message else f"：{message}"
+            raise RuntimeError(f"App 接口返回失败（{path}，code={code}）{detail}")
         return payload
 
     def login(self) -> dict[str, Any]:
@@ -488,11 +491,13 @@ class AppMqttSource(BaseSource):
         self._field_received_at: dict[str, float] = {}
         self._live: dict[str, Any] = {}
         self._live_received_at: dict[str, float] = {}
+        self._live_frames: list[dict[str, Any]] = []
         self._read_sequence = 0
         self._decoded_count = 0
         self._connection_id = 0
         self._lock = threading.Lock()
         self._new_data = threading.Event()
+        self._new_live_data = threading.Event()
         self._last_get = 0.0
 
     @property
@@ -556,12 +561,18 @@ class AppMqttSource(BaseSource):
         refreshed = EcoFlowAppClient(self.host, self.account, self.password, self.timeout, self.area_code)
         refreshed.login()
         cert = refreshed.certification()
+        new_host = str(cert["url"]).strip()
+        new_port = int(cert["port"])
+        new_user = str(cert["certificateAccount"])
+        new_pass = str(cert["certificatePassword"])
+        if not new_host or not (1 <= new_port <= 65535) or not new_user or not new_pass:
+            raise RuntimeError("刷新后的 MQTT 凭据不完整")
         with self.mqtt._lock:
-            self.mqtt.host = str(cert["url"])
-            self.mqtt.port = int(cert["port"])
-            self.mqtt.username = str(cert["certificateAccount"])
-            self.mqtt.password = str(cert["certificatePassword"])
-            self.mqtt.use_tls = self.mqtt.port != 1883
+            self.mqtt.host = new_host
+            self.mqtt.port = new_port
+            self.mqtt.username = new_user
+            self.mqtt.password = new_pass
+            self.mqtt.use_tls = new_port != 1883
             self.client = refreshed
         self.log("MQTT 凭证已更新")
 
@@ -585,6 +596,7 @@ class AppMqttSource(BaseSource):
                 self._field_received_at.clear()
                 self._live.clear()
                 self._live_received_at.clear()
+                self._live_frames.clear()
                 self._connection_id = self.mqtt.connection_id
             self.latest.update(decoded)
             now = time.monotonic()
@@ -593,6 +605,10 @@ class AppMqttSource(BaseSource):
             if topic == self.topic_property:
                 self._live.update(decoded)
                 self._live_received_at.update(received_at)
+                self._live_frames.append(dict(decoded))
+                if len(self._live_frames) > 64:
+                    del self._live_frames[:-64]
+                self._new_live_data.set()
             self._decoded_count += 1
             self._new_data.set()
 
@@ -607,30 +623,42 @@ class AppMqttSource(BaseSource):
             self.log(f"发送刷新请求失败：{exc}", "WARN")
 
     def read_sample(self, wait: float = 5.0, *, live_only: bool = False) -> TelemetrySample | None:
-        if not self._new_data.is_set() and time.monotonic() - self._last_get > 30:
+        event = self._new_live_data if live_only else self._new_data
+        if not live_only and not event.is_set() and time.monotonic() - self._last_get > 30:
             self.request_refresh()
-        self._new_data.wait(wait)
+        event.wait(wait)
         with self._lock:
-            self._new_data.clear()
+            event.clear()
+            if not live_only:
+                self._new_live_data.clear()
             self._read_sequence = self._decoded_count
-            return self._snapshot(live_only)
+            return self._snapshot(live_only, consume_intervening=live_only)
 
     def peek_sample(self, *, live_only: bool = False) -> TelemetrySample | None:
         with self._lock:
-            return self._snapshot(live_only)
+            return self._snapshot(live_only, consume_intervening=False)
 
-    def _snapshot(self, live_only: bool) -> TelemetrySample | None:
+    def _snapshot(self, live_only: bool, *, consume_intervening: bool = False) -> TelemetrySample | None:
         if self.mqtt and (not self.mqtt.connected or self.mqtt.connection_id != self._connection_id):
+            if consume_intervening:
+                self._live_frames.clear()
             return None
         data = self._live if live_only else self.latest
         timestamps = self._live_received_at if live_only else self._field_received_at
-        return TelemetrySample(dict(data), dict(timestamps), self._connection_id) if data else None
+        intervening: tuple[dict[str, Any], ...] = ()
+        if consume_intervening:
+            if len(self._live_frames) > 1:
+                intervening = tuple(self._live_frames[:-1])
+            self._live_frames.clear()
+        return TelemetrySample(dict(data), dict(timestamps), self._connection_id, intervening) if data else None
 
     def read(self, wait: float = 5.0) -> dict[str, Any] | None:
         sample = self.read_sample(wait)
         return (sample.current(time.monotonic()) or None) if sample else None
 
     def stop(self) -> None:
+        self._new_data.set()
+        self._new_live_data.set()
         if self.mqtt:
             self.mqtt.stop()
 

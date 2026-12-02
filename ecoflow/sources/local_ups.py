@@ -15,10 +15,10 @@ def local_power_status() -> dict[str, Any]:
 
     class SYSTEM_POWER_STATUS(ctypes.Structure):
         _fields_ = [
-            ("ACLineStatus", ctypes.c_byte),
-            ("BatteryFlag", ctypes.c_byte),
-            ("BatteryLifePercent", ctypes.c_byte),
-            ("SystemStatusFlag", ctypes.c_byte),
+            ("ACLineStatus", ctypes.c_ubyte),
+            ("BatteryFlag", ctypes.c_ubyte),
+            ("BatteryLifePercent", ctypes.c_ubyte),
+            ("SystemStatusFlag", ctypes.c_ubyte),
             ("BatteryLifeTime", ctypes.c_ulong),
             ("BatteryFullLifeTime", ctypes.c_ulong),
         ]
@@ -27,12 +27,14 @@ def local_power_status() -> dict[str, Any]:
         status = SYSTEM_POWER_STATUS()
         if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(status)):
             ac_line = {0: "断开（电池供电）", 1: "接通"}.get(status.ACLineStatus, "未知")
+            no_battery = bool(status.BatteryFlag & 0x80)
             percent = status.BatteryLifePercent
-            if percent in (255, -1) or percent < 0 or percent > 100:
+            if percent == 255 or percent > 100 or no_battery:
                 percent = None
             info.update({
                 "available": True,
                 "ac_line": ac_line,
+                "no_battery": no_battery,
                 "battery_percent": percent,
                 "battery_minutes": None if status.BatteryLifeTime == 0xFFFFFFFF else status.BatteryLifeTime // 60,
             })
@@ -63,12 +65,12 @@ def local_source_read() -> dict[str, Any] | None:
     status = local_power_status()
     if not status.get("available"):
         return None
+    if status.get("no_battery") is True:
+        return None
     ac_line = status.get("ac_line")
     if ac_line not in ("接通", "断开（电池供电）"):
         return None
     percent = status.get("battery_percent")
-    if percent is None and ac_line == "接通":
-        return None
     out: dict[str, Any] = {
         "local_ac_line": 1 if ac_line == "接通" else 0,
         "local_ac_line_text": ac_line,
