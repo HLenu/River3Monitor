@@ -200,6 +200,18 @@ class Config:
         except Exception:
             pass
 
+        # 旧配置先迁移，再合并默认值；显式新字段优先（包括空字符串）。
+        monitor = user_cfg.setdefault("monitor", {})
+        if isinstance(monitor, dict):
+            if "battery_wh" in monitor:
+                monitor.setdefault("capacity_wh", monitor["battery_wh"])
+            quiet_hours = user_cfg.get("quiet_hours", {})
+            if isinstance(quiet_hours, dict):
+                if "time_range" in quiet_hours:
+                    monitor.setdefault("quiet_hours", quiet_hours["time_range"])
+                if "min_soc" in quiet_hours:
+                    monitor.setdefault("quiet_hours_min_soc", quiet_hours["min_soc"])
+
         merged = deep_merge(DEFAULT_CONFIG, user_cfg)
         cfg = cls(merged, path.parent)
         cfg.config_path = path.resolve()
