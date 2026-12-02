@@ -157,14 +157,15 @@ def test_restart_uses_recorded_cancel_command_and_preserves_new_command(tmp_path
     ]
 
 
-def test_failed_abort_keeps_lease_and_reports_error(tmp_path, shutdown_commands):
+@pytest.mark.parametrize("stderr,expected", [("denied", "denied"), ("", "退出码 1")])
+def test_failed_abort_keeps_lease_and_reports_error(tmp_path, shutdown_commands, stderr, expected):
     config = tmp_path / "config.toml"
     _write_config(config)
     assert safety.SafetyGuard(Config.load(config)).check(Metrics(ac_line=False, soc=5), False)
     _write_config(config, enabled=False)
-    shutdown_commands.return_value = Mock(returncode=1, stdout="", stderr="denied")
+    shutdown_commands.return_value = Mock(returncode=1, stdout="", stderr=stderr)
     guard = safety.SafetyGuard(Config.load(config))
-    assert guard.apply_error == "denied"
+    assert guard.apply_error == expected
     assert safety._load_lease(guard.cfg) is not None
     shutdown_commands.return_value = Mock(returncode=0, stdout="", stderr="")
     assert guard.reconcile_config() == ""

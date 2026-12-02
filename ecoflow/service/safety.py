@@ -189,7 +189,7 @@ class SafetyGuard:
         if (not self.enabled or self.dry_run) and self._shutdown_deadline is not None:
             notice = self._cancel_pending("安全关机配置已停用或切换为演练")
             if notice is not None and "失败" in notice.title:
-                self.apply_error = notice.body
+                self.apply_error = notice.body or notice.title
         return self.apply_error
 
     def log(self, msg: str, level: str = "INFO") -> None:
@@ -348,7 +348,7 @@ class SafetyGuard:
             )
             if proc.returncode == 0 or (cancel and command == "shutdown /a" and not use_shell and proc.returncode == 1116):
                 return True, "ok"
-            return False, (proc.stderr or proc.stdout or "").strip()[:120]
+            return False, (proc.stderr or proc.stdout or "").strip()[:120] or f"退出码 {proc.returncode}"
         except Exception as exc:
             return False, str(exc)
 
