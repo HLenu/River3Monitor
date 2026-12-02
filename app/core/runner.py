@@ -29,7 +29,6 @@ class MonitorThread(QThread):
         self._service: MonitorService | None = None
 
     def run(self) -> None:
-        self.startedMonitoring.emit()
         try:
             cfg = Config.load(self.config_path)
             self._service = MonitorService(
@@ -38,7 +37,7 @@ class MonitorThread(QThread):
             )
             self._service.add_observer(lambda snap: self.snapshotReady.emit(snap))
             if not self.isInterruptionRequested():
-                self._service.run_forever()
+                self._service.run_forever(on_started=self.startedMonitoring.emit)
         except Exception as exc:
             self.logLine.emit(f"[ERROR] 监控异常退出: {exc}")
         finally:

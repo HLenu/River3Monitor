@@ -12,6 +12,8 @@ from app.core.config_store import ConfigStore
 from app.core.runner import CliWorker, MonitorThread
 from app.core.status import LiveStatus, history_snapshot
 from ecoflow.models import LiveSnapshot
+from ecoflow.service.instance import applied_safety, config_revision, instance_active, monitor_instance
+from ecoflow.service.safety import SafetyGuard
 
 
 class AppContext(QObject):
@@ -46,12 +48,13 @@ class AppContext(QObject):
     def _poll_status(self) -> None:
         if self.monitor_running():
             return
+        active = instance_active(self.store.path)
+        changed = self.status.background_active != active
+        self.status.background_active = active
         snap = history_snapshot(cfg=self.cfg, base_dir=self.store.base_dir)
-        if snap is not None:
-            self.status.background_active = snap.fresh
+        if active and snap is not None:
             self._on_snapshot(snap)
-        elif self.status.background_active:
-            self.status.background_active = False
+        elif changed:
             self.statusChanged.emit()
 
     # -- 配置 --------------------------------------------------------------
@@ -79,10 +82,14 @@ class AppContext(QObject):
         return self.monitor_thread.isRunning()
 
     def start_monitor(self) -> None:
-        if self.monitor_running() or not self.save():
+        if self.monitor_running():
             return
-        self.monitor_thread.start()
-        self.toast.emit("info", "监控已启动（后台运行）")
+        if instance_active(self.store.path):
+            self._poll_status()
+            self.toast.emit("info", "已有后台监控，已显示后台状态")
+            return
+        if self.save():
+            self.monitor_thread.start()
 
     def stop_monitor(self) -> bool:
         if not self.monitor_running():
@@ -96,9 +103,48 @@ class AppContext(QObject):
     def restart_monitor(self) -> bool:
         if not self.stop_monitor():
             return False
+        if instance_active(self.store.path):
+            self._poll_status()
+            self.toast.emit("warning", "已有后台监控，未启动独立实例")
+            return False
         self.monitor_thread.start()
-        self.toast.emit("info", "监控已按新配置重启")
         return True
+
+    def apply_safety_config(self) -> None:
+        """Only acknowledge the revision actually read by the monitor owner."""
+        try:
+            revision = config_revision(self.store.path)
+            with monitor_instance(self.store.path) as acquired:
+                if acquired and not self.monitor_running():
+                    guard = SafetyGuard(self.store.load_object())
+                    if guard.apply_error:
+                        self.toast.emit("error", f"配置已保存，但取消倒计时失败：{guard.apply_error}")
+                    else:
+                        self.toast.emit("info", "配置已保存，下次监控启动时生效")
+                    return
+        except Exception as exc:
+            self.toast.emit("error", f"配置已保存，但应用失败：{exc}")
+            return
+
+        deadline = time.monotonic() + 30
+
+        def verify() -> None:
+            try:
+                if config_revision(self.store.path) != revision:
+                    return  # A newer save is responsible for its own acknowledgement.
+                result = applied_safety(self.store.path, revision)
+                if result is not None and instance_active(self.store.path):
+                    self.toast.emit("error" if result else "success",
+                                    f"安全关机配置应用失败：{result}" if result else "安全关机配置已生效")
+                    return
+                if time.monotonic() < deadline:
+                    QTimer.singleShot(250, verify)
+                else:
+                    self.toast.emit("error", "配置已保存，但未收到运行实例的生效确认")
+            except Exception as exc:
+                self.toast.emit("error", f"配置已保存，但应用失败：{exc}")
+
+        verify()
 
     # -- 状态与快照处理 ----------------------------------------------------
     def _record_event(self, message: str) -> None:
@@ -110,10 +156,12 @@ class AppContext(QObject):
     def _on_monitor_started(self) -> None:
         self.status.background_active = False
         self._record_event("独立监控已启动")
+        self.toast.emit("info", "独立监控已启动")
 
     @Slot()
     def _on_monitor_stopped(self) -> None:
         self._record_event("独立监控已停止")
+        QTimer.singleShot(0, self._poll_status)
 
     @Slot(str)
     def _on_monitor_log(self, line: str) -> None:

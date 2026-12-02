@@ -72,7 +72,7 @@ def _lease_path(cfg: Any) -> Path | None:
     return path.with_suffix(path.suffix + ".shutdown.lease.json")
 
 
-def _save_lease(cfg: Any, deadline_epoch: float, command: str, cancel_command: str, grace: int) -> None:
+def _save_lease(cfg: Any, deadline_epoch: float, command: str, cancel_command: str, grace: int, cancel_shell: bool = False) -> None:
     path = _lease_path(cfg)
     if path is None:
         return
@@ -86,6 +86,7 @@ def _save_lease(cfg: Any, deadline_epoch: float, command: str, cancel_command: s
                     "command": command,
                     "cancel_command": cancel_command,
                     "grace": grace,
+                    "cancel_shell": cancel_shell,
                 },
                 ensure_ascii=False,
             ),
@@ -152,8 +153,13 @@ class SafetyGuard:
         self.triggered = False
         self._low_streak = 0
         self._shutdown_deadline: float | None = None
-        if self.enabled and not self.dry_run:
-            self._restore_lease()
+        self._configured_cancel = self.cancel_command
+        self._configured_cancel_shell = bool(custom_cancel)
+        self._cancel_shell = self._configured_cancel_shell
+        self._owned_lease: dict[str, Any] | None = None
+        self.apply_error = ""
+        self._restore_lease()
+        self.reconcile_config()
 
     def _restore_lease(self) -> None:
         lease = _load_lease(self.cfg)
@@ -167,10 +173,24 @@ class SafetyGuard:
         max_window = max(self.grace, int(lease.get("grace") or self.grace), 3600) + 60
         if 0 < remaining <= max_window:
             self.triggered = True
+            self._owned_lease = lease
+            self.cancel_command = str(lease.get("cancel_command") or "")
+            self._cancel_shell = bool(lease.get("cancel_shell", self.cancel_command != "shutdown /a"))
             self._shutdown_deadline = time.monotonic() + remaining
             self.log(f"已接管重启前仍在进行的关机倒计时（剩余约 {int(remaining)} 秒）", "WARN")
         else:
             _clear_lease(self.cfg)
+
+    def reconcile_config(self) -> str:
+        """Disarming real shutdown must also disarm an existing owned countdown."""
+        if self.apply_error and (self._shutdown_deadline is None or time.monotonic() >= self._shutdown_deadline):
+            return self.apply_error
+        self.apply_error = ""
+        if (not self.enabled or self.dry_run) and self._shutdown_deadline is not None:
+            notice = self._cancel_pending("安全关机配置已停用或切换为演练")
+            if notice is not None and "失败" in notice.title:
+                self.apply_error = notice.body
+        return self.apply_error
 
     def log(self, msg: str, level: str = "INFO") -> None:
         if self._log is not None:
@@ -185,7 +205,7 @@ class SafetyGuard:
         outage_confirmed: bool | None = None,
         may_schedule: Callable[[], bool] | None = None,
     ) -> Notice | None:
-        if not self.enabled:
+        if not self.enabled or (self.dry_run and self._shutdown_deadline is not None):
             return None
 
         grid_fresh = fresh if grid_fresh is None else grid_fresh
@@ -218,31 +238,56 @@ class SafetyGuard:
     def _on_recovery(self) -> Notice | None:
         if not self.triggered:
             return None
-        deadline = self._shutdown_deadline
-        if deadline is not None and time.monotonic() < deadline:
-            if not self.cancel_on_recovery or not self.cancel_command:
+        if self._shutdown_deadline is not None and time.monotonic() < self._shutdown_deadline:
+            if not self.cancel_on_recovery:
                 return None
-            try:
-                with _command_lock(self.cfg):
-                    if time.monotonic() < deadline:
-                        ok, info = self._run(self.cancel_command, cancel=True)
-                        if not ok:
-                            self.log(f"市电已恢复，取消关机失败：{info}", "ERROR")
-                            return Notice("shutdown", "⏻ 市电已恢复，取消关机失败", info, urgent=True)
-                        self.triggered = False
-                        self._shutdown_deadline = None
-                        _clear_lease(self.cfg)
-                        self.log("市电已恢复，已清除关机倒计时", "WARN")
-                        return Notice("shutdown", "⏻ 市电已恢复，已清除关机倒计时")
-            except OSError as exc:
-                return Notice("shutdown", "⏻ 市电已恢复，取消关机失败", str(exc), urgent=True)
+            return self._cancel_pending("市电已恢复")
         self.triggered = False
         self._shutdown_deadline = None
+        self._owned_lease = None
         _clear_lease(self.cfg)
         return None
 
+    def _cancel_pending(self, reason: str) -> Notice | None:
+        deadline = self._shutdown_deadline
+        if deadline is None:
+            return None
+        try:
+            with _command_lock(self.cfg):
+                # Manual cancel may already have removed this lease. Never cancel
+                # an unrelated countdown on the basis of an obsolete in-memory latch.
+                if _lease_path(self.cfg) is not None and (
+                    self._owned_lease is None or _load_lease(self.cfg) != self._owned_lease
+                ):
+                    self.triggered = False
+                    self._shutdown_deadline = None
+                    self._owned_lease = None
+                    return None
+                if time.monotonic() < deadline:
+                    if not self.cancel_command:
+                        info = "原关机记录没有取消命令"
+                        ok = False
+                    else:
+                        ok, info = self._run(self.cancel_command, cancel=True, owned=True)
+                    if not ok:
+                        self.log(f"{reason}，取消关机失败：{info}", "ERROR")
+                        return Notice("shutdown", f"⏻ {reason}，取消关机失败", info, urgent=True)
+                    self.log(f"{reason}，已清除关机倒计时", "WARN")
+                    notice = Notice("shutdown", f"⏻ {reason}，已清除关机倒计时")
+                else:
+                    notice = None
+                self.triggered = False
+                self._shutdown_deadline = None
+                self._owned_lease = None
+                _clear_lease(self.cfg)
+                return notice
+        except OSError as exc:
+            return Notice("shutdown", f"⏻ {reason}，取消关机失败", str(exc), urgent=True)
+
     def _schedule(self, metrics: Metrics, may_schedule: Callable[[], bool] | None) -> Notice | None:
         command = ""
+        self.cancel_command = self._configured_cancel
+        self._cancel_shell = self._configured_cancel_shell
         try:
             command = self.command.replace("{seconds}", str(self.grace)) if self.command else (
                 f'shutdown /s /t {self.grace} /c "RIVER 3 battery low ({metrics.soc:.0f}%)"'
@@ -256,7 +301,8 @@ class SafetyGuard:
                 ok, info = self._run(command)
                 if ok and not self.dry_run:
                     self._shutdown_deadline = started + self.grace
-                    _save_lease(self.cfg, started_epoch + self.grace, command, self.cancel_command, self.grace)
+                    _save_lease(self.cfg, started_epoch + self.grace, command, self.cancel_command, self.grace, self._cancel_shell)
+                    self._owned_lease = _load_lease(self.cfg)
         except Exception as exc:
             ok, info = False, f"{type(exc).__name__}: {exc}"
 
@@ -285,11 +331,11 @@ class SafetyGuard:
         )
         return Notice("shutdown", f"⏻ 电量低，{self.grace} 秒后自动关机", body, urgent=True)
 
-    def _run(self, command: str, *, cancel: bool = False) -> tuple[bool, str]:
-        if self.dry_run:
+    def _run(self, command: str, *, cancel: bool = False, owned: bool = False) -> tuple[bool, str]:
+        if self.dry_run and not (cancel and owned):
             self.log(f"[DRY-RUN] 模拟执行关机命令: {command}", "INFO")
             return True, "dry-run ok"
-        use_shell = bool(self.command if not cancel else _cfg_get(self.cfg, "safety.cancel_command", ""))
+        use_shell = self._cancel_shell if cancel else bool(self.command)
         try:
             proc = subprocess.run(
                 command,
@@ -300,7 +346,7 @@ class SafetyGuard:
                 timeout=20,
                 creationflags=CREATE_NO_WINDOW,
             )
-            if proc.returncode == 0 or (cancel and not self.command and proc.returncode == 1116):
+            if proc.returncode == 0 or (cancel and command == "shutdown /a" and not use_shell and proc.returncode == 1116):
                 return True, "ok"
             return False, (proc.stderr or proc.stdout or "").strip()[:120]
         except Exception as exc:

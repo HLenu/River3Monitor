@@ -19,6 +19,8 @@ from ecoflow.rules import (
     status_line,
     telemetry_line,
 )
+from ecoflow.service.instance import clear_applied, config_revision, monitor_instance, publish_applied
+from ecoflow.storage.config import Config
 from ecoflow.service.multi_device import setup_extra_device
 from ecoflow.service.safety import SafetyGuard
 from ecoflow.sources.app_mqtt import AppMqttSource
@@ -135,23 +137,66 @@ class MonitorService:
             log_fn=self.log,
         )
 
-    def run_forever(self) -> int:
+    def run_forever(self, on_started: Callable[[], None] | None = None) -> int:
         if not self._run_lock.acquire(blocking=False):
             return 1
-        self.is_running = True
         try:
-            return 0 if self._stop_event.is_set() else self._run()
-        finally:
-            with self._interrupter_lock:
-                self._interrupters.clear()
-            for close in reversed(self._closers):
+            with monitor_instance(self.cfg.config_path) as acquired:
+                if not acquired:
+                    self.log("同一配置已有监控实例运行", "WARN")
+                    return 1
+                self.is_running = True
                 try:
-                    close()
-                except Exception as exc:
-                    self.log(f"释放监控资源失败：{exc}", "WARN")
-            self._closers.clear()
-            self.is_running = False
+                    if self._stop_event.is_set():
+                        return 0
+                    clear_applied(self.cfg.config_path)
+                    if self.cfg.revision is not None and config_revision(self.cfg.config_path) != self.cfg.revision:
+                        self.cfg = Config.load(self.cfg.config_path)
+                    self.guard = SafetyGuard(self.cfg, self.log, dry_run=self.dry_run_safety)
+                    publish_applied(self.cfg, self.guard.apply_error)
+                    if on_started is not None:
+                        on_started()
+                    return self._run()
+                finally:
+                    with self._interrupter_lock:
+                        self._interrupters.clear()
+                    for close in reversed(self._closers):
+                        try:
+                            close()
+                        except Exception as exc:
+                            self.log(f"释放监控资源失败：{exc}", "WARN")
+                    self._closers.clear()
+                    self.is_running = False
+                    clear_applied(self.cfg.config_path)
+        finally:
             self._run_lock.release()
+
+    def _refresh_safety(self) -> bool:
+        if self.cfg.revision is None:
+            return True
+        try:
+            if config_revision(self.cfg.config_path) != self.cfg.revision:
+                updated = Config.load(self.cfg.config_path)
+                if updated.data["safety"] != self.cfg.data["safety"]:
+                    previous = self.cfg.data["safety"]
+                    self.cfg.data["safety"] = updated.data["safety"]
+                    try:
+                        guard = SafetyGuard(self.cfg, self.log, dry_run=self.dry_run_safety)
+                    except Exception:
+                        self.cfg.data["safety"] = previous
+                        raise
+                    self.guard = guard
+                publish_applied(updated, self.guard.apply_error)
+                self.cfg.revision = updated.revision
+            elif self.guard.apply_error:
+                previous_error = self.guard.apply_error
+                self.guard.reconcile_config()
+                if self.guard.apply_error != previous_error:
+                    publish_applied(self.cfg, self.guard.apply_error)
+            return not self.guard.apply_error
+        except Exception as exc:
+            self.log(f"安全关机配置应用失败：{exc}", "ERROR")
+            return False
 
     def _register_interrupter(self, fn: Callable[[], None]) -> None:
         with self._interrupter_lock:
@@ -316,7 +361,6 @@ class MonitorService:
         self.pusher = Pusher(self.cfg, self.log)
         self.dispatcher = NotificationDispatcher(self.pusher)
         self._closers.append(self.dispatcher.close)
-        self.guard = SafetyGuard(self.cfg, self.log, dry_run=self.dry_run_safety)
         if self.guard.enabled and source_name == "public":
             self.log("开放平台配额没有可验证的设备采样时间，自动关机需要 BLE、App 实时推送或本机 UPS 遥测", "WARN")
         if self.guard.enabled and self.guard.grace <= interval * self.machine.confirm_samples:
@@ -370,6 +414,7 @@ class MonitorService:
 
         try:
             while not self._stop_event.is_set():
+                self._refresh_safety()
                 loop_started_mono = time.monotonic()
                 poll_period = (
                     (1.0 if source_name == "local" else min(interval, 5.0))
@@ -459,10 +504,12 @@ class MonitorService:
                 if grid_fresh and observed is self.machine.grid_on:
                     last_grid_observed_at = loop_started
 
+                safety_current = self._refresh_safety()
                 def may_schedule() -> bool:
                     # Recheck after acquiring the command lock. The GUI may have stopped
                     # monitoring or a new mains heartbeat may have arrived while waiting.
-                    if (self._stop_event.is_set() or current_source_channel == "public"
+                    if (not safety_current or (self.cfg.revision is not None and config_revision(self.cfg.config_path) != self.cfg.revision)
+                            or self._stop_event.is_set() or current_source_channel == "public"
                             or soc_at is None or not grid_times
                             or time.monotonic() - min(soc_at, *grid_times) > TELEMETRY_MAX_AGE
                             or (self.heartbeat is not None and self.heartbeat.status() is True)):
@@ -638,7 +685,11 @@ class MonitorService:
                     else tick
                 )
                 sleep_sec = max(0.0, next_tick - elapsed)
-                self._stop_event.wait(sleep_sec)
+                deadline = time.monotonic() + sleep_sec
+                while not self._stop_event.is_set() and time.monotonic() < deadline:
+                    self._stop_event.wait(min(1.0, max(0.0, deadline - time.monotonic())))
+                    if not self._stop_event.is_set():
+                        self._refresh_safety()
 
         except KeyboardInterrupt:
             self.log("收到中断信号，退出监控")

@@ -180,6 +180,8 @@ class Config:
     def __init__(self, data: dict[str, Any], base_dir: Path):
         self.data = data
         self.base_dir = base_dir
+        self.config_path = (base_dir / "config.toml").resolve()
+        self.revision: tuple[int, int] | None = None
 
     @classmethod
     def load(cls, path: Path) -> Config:
@@ -190,6 +192,7 @@ class Config:
 
         with path.open("rb") as fh:
             user_cfg = tomllib.load(fh)
+            stat = os.fstat(fh.fileno())
 
         # 解密敏感字段
         try:
@@ -198,7 +201,10 @@ class Config:
             pass
 
         merged = deep_merge(DEFAULT_CONFIG, user_cfg)
-        return cls(merged, path.parent)
+        cfg = cls(merged, path.parent)
+        cfg.config_path = path.resolve()
+        cfg.revision = (stat.st_mtime_ns, stat.st_size)
+        return cfg
 
     def save(self, path: Path | None = None) -> None:
         target = path or (self.base_dir / "config.toml")

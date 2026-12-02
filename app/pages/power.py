@@ -181,11 +181,12 @@ class PowerPage(BasePage):
         ConfigStore.set(data, "web.port", int(self.web_port.value()))
         ConfigStore.set(data, "web.token", self.web_token.text().strip())
 
-        changed = any(data.get(section) != self.cfg.get(section) for section in ("safety", "web"))
+        web_changed = data.get("web") != self.cfg.get("web")
         if not self.ctx.save(data):
             return
-        if changed and self.ctx.monitor_running():
+        if web_changed and self.ctx.monitor_running():
             self.ctx.restart_monitor()
+        self.ctx.apply_safety_config()
 
         poll = max(3.0, float(ConfigStore.get(data, "monitor.poll_seconds", 10)))
         samples = max(1, int(ConfigStore.get(data, "monitor.confirm_samples", 2)))
