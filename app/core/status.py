@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,7 +29,18 @@ class LiveStatus:
     background_active: bool = False
     events: list[str] = field(default_factory=list)
 
-    def apply_snapshot(self, snap: LiveSnapshot) -> None:
+    sample_ts: float | None = None
+    offline: bool = False
+
+    def apply_snapshot(self, snap: LiveSnapshot, *, from_history: bool = False) -> None:
+        if snap.device != self.device:
+            self.sample_ts = None
+        self.offline = snap.grid_text in ("通信中断", "通信超时 (设备离线)")
+        # A live tick can repeat cached telemetry. Only CSV rows or new samples
+        # identify a sample time, including the last CSV row of an offline device.
+        if from_history or snap.fresh:
+            self.sample_ts = snap.ts if math.isfinite(snap.ts) and snap.ts > 0 else None
+
         if snap.soc is not None:
             self.soc = int(snap.soc)
         elif getattr(snap, "battery", None) is not None:
@@ -75,10 +87,8 @@ class LiveStatus:
             self.grid_ok = None
             self.grid = snap.grid_text or "未知"
 
-        if snap.source:
-            self.source = snap.source
-        if snap.device:
-            self.device = snap.device
+        self.source = snap.source
+        self.device = snap.device
         if snap.ts:
             self.updated = time.strftime("%H:%M:%S", time.localtime(snap.ts))
 
@@ -120,9 +130,9 @@ def history_snapshot(
 
     if is_stale:
         return LiveSnapshot(
-            ts=row_ts or now,
+            ts=row_ts,
             device=str(row.get("device", "")),
-            source=f"后台监控 (通信超时/最后更新 {updated_str})" if updated_str else "后台监控 (通信超时)",
+            source=str(row.get("source") or ""),
             grid=GridState.UNKNOWN,
             grid_text="通信超时 (设备离线)",
             soc=None,
@@ -145,9 +155,9 @@ def history_snapshot(
     temp_val = float(row["temp"]) if row.get("temp") not in (None, "") else None
 
     return LiveSnapshot(
-        ts=row_ts or now,
+        ts=row_ts,
         device=str(row.get("device", "")),
-        source=f"后台监控 ({row.get('source', '')})",
+        source=str(row.get("source") or ""),
         grid=grid_bool,
         grid_text="市电正常" if grid_bool is True else ("停电中" if grid_bool is False else "未知"),
         soc=soc_val,

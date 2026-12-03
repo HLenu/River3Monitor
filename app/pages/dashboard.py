@@ -1,328 +1,358 @@
-"""现代监控仪表盘：Windows 11 Fluent 视觉 + Home Assistant 能源流转 + Uptime Kuma 状态时间线。"""
+"""Precision power overview, backed by the monitor's snapshots, history and lease."""
 
 from __future__ import annotations
 
+import math
 import time
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QHBoxLayout, QListWidgetItem, QVBoxLayout, QWidget
-from qfluentwidgets import (
-    CaptionLabel,
-    FluentIcon,
-    IconWidget,
-    InfoBar,
-    InfoBarPosition,
-    ListWidget,
-    PrimaryPushButton,
-    ProgressBar,
-    PushButton,
-    SimpleCardWidget,
-    StrongBodyLabel,
-    SubtitleLabel,
-    TitleLabel,
+
+from PySide6.QtCore import QRectF, Qt, QTimer, Slot
+from PySide6.QtGui import QColor, QFont, QPainter
+from PySide6.QtWidgets import (
+    QButtonGroup, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+    QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from app.design import SPACE_1, SPACE_2, SPACE_3
 from app.pages.base import BasePage
-from app.widgets.common import Metric, make_button
-from app.widgets.uptime_bar import UptimeTimelineBar
+from app.widgets.power_trend import BLUE, GREEN, PowerTrend
 
 
-class EnergyNodeCard(SimpleCardWidget):
-    """Home Assistant 风格能源节点卡片（市电输入 / 电池中枢 / 负载输出）"""
+MUTED = "#b6b6c0"
+TEXT = "#eeeef3"
+RED = "#ff91a6"
+UNKNOWN = "未知"
 
-    def __init__(self, title: str, icon: FluentIcon, parent=None, is_center: bool = False):
-        super().__init__(parent)
-        self.is_center = is_center
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(SPACE_3, SPACE_3, SPACE_3, SPACE_3)
-        layout.setSpacing(SPACE_2)
 
-        # 标头行
-        head_row = QHBoxLayout()
-        head_row.setSpacing(SPACE_2)
-        self.icon_widget = IconWidget(icon, self)
-        self.icon_widget.setFixedSize(20, 20)
-        self.title_label = CaptionLabel(title, self)
-        self.title_label.setTextColor("#8a8886", "#a0a0a0")
-        head_row.addWidget(self.icon_widget)
-        head_row.addWidget(self.title_label)
-        head_row.addStretch(1)
-        layout.addLayout(head_row)
+def sample_time(stamp):
+    return time.strftime("%H:%M:%S", time.localtime(stamp)) if stamp is not None else UNKNOWN
 
-        # 核心指标
-        self.val_label = TitleLabel("--", self)
-        if is_center:
-            self.val_label.setFont(QFont("Segoe UI Variable Display", 28, QFont.Weight.Bold))
-        else:
-            self.val_label.setFont(QFont("Segoe UI Variable Display", 22, QFont.Weight.Bold))
-        layout.addWidget(self.val_label)
 
-        # 状态/辅助标签
-        self.sub_label = CaptionLabel("", self)
-        self.sub_label.setTextColor("#5a5a5a", "#b0b0b0")
-        layout.addWidget(self.sub_label)
+def label(text="", size=13, *, color=TEXT, mono=False, bold=False):
+    item = QLabel(text)
+    item.setTextFormat(Qt.TextFormat.PlainText)
+    font = QFont()
+    if mono:
+        font.setFamilies(["Cascadia Mono", "Consolas", "DejaVu Sans Mono"])
+        font.setStyleHint(QFont.StyleHint.Monospace)
+    font.setPixelSize(size)
+    font.setBold(bold)
+    item.setFont(font)
+    item.setStyleSheet(f"color: {color}")
+    return item
 
-        # 进度条（仅中枢电池节点显示）
-        self.bar = ProgressBar(self)
-        self.bar.setFixedHeight(5)
-        self.bar.setValue(0)
-        if not is_center:
-            self.bar.setVisible(False)
-        layout.addWidget(self.bar)
 
-    def set_content(self, value: str, sub: str = "", progress: int | None = None, color: str | None = None) -> None:
-        self.val_label.setText(value)
-        if color:
-            self.val_label.setStyleSheet(f"color: {color};")
-        else:
-            self.val_label.setStyleSheet("")
-        self.sub_label.setText(sub)
-        if progress is not None and self.is_center:
-            self.bar.setVisible(True)
-            self.bar.setValue(max(0, min(100, progress)))
+def column(layout, stretch=1):
+    box = QVBoxLayout()
+    box.setSpacing(5)
+    layout.addLayout(box, stretch)
+    return box
+
+
+def divider(layout):
+    line = QFrame()
+    line.setFixedWidth(1)
+    line.setStyleSheet("background: #303037")
+    layout.addWidget(line)
+
+
+def panel(layout_type, name="panel"):
+    frame = QFrame()
+    frame.setObjectName(name)
+    layout = layout_type(frame)
+    layout.setContentsMargins(16, 12, 16, 12)
+    layout.setSpacing(14)
+    return frame, layout
+
+
+class BatteryBar(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.soc = None
+        self.setFixedHeight(12)
+        self.setAccessibleName("电量刻度")
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        pitch = self.width() / 40
+        filled = round(self.soc * 40 / 100) if self.soc is not None else 0
+        for i in range(40):
+            color = GREEN if i < filled else "#303035"
+            painter.fillRect(QRectF(i * pitch, 0, max(1, pitch - 2), self.height()), QColor(color))
 
 
 class DashboardPage(BasePage):
     def __init__(self, ctx, parent=None):
         super().__init__("dashboardPage", parent)
         self.ctx = ctx
-        self._last_events: tuple[str, ...] = ()
-        self._outage_notified = False
+        self._cancelling = False
+        self._last_events = ()
+        self.view.setObjectName("overview")
+        self.view.setStyleSheet("""
+            QWidget#overview { background: #09090b; }
+            QFrame#panel { background: #111113; border: 1px solid #2f2f35; border-radius: 7px; }
+            QFrame#alert { background: #231519; border: 1px solid #824451; border-radius: 7px; }
+            QPushButton { background: #19191d; color: #d3d3dc; border: 1px solid #393940;
+                          border-radius: 4px; padding: 4px 9px; }
+            QPushButton:hover, QPushButton:checked { background: #303038; color: white; }
+            QPushButton:focus { border-color: #8baaf5; }
+            QPushButton#cancel { background: #ef8499; color: #210f14; padding: 8px 14px; font-weight: bold; }
+            QPushButton#cancel:disabled { background: #68424a; color: #ead4d9; }
+            QListWidget { background: transparent; color: #e2e2e9; border: none; outline: 0; }
+            QListWidget::item { border-top: 1px solid #2b2b31; padding: 4px 1px; }
+        """)
+        self.layout.setContentsMargins(24, 16, 24, 16)
+        self.layout.setSpacing(10)
+        header = QHBoxLayout()
+        header.addWidget(label("供电概览", 26, bold=True))
+        self.device = label("", 13, color=MUTED)
+        self.device.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        header.addWidget(self.device, 1)
+        history = QPushButton("历史分析 ↗")
+        history.clicked.connect(self._on_view_history)
+        header.addWidget(history)
+        self.layout.addLayout(header)
 
-        # --- 1. 顶部 Header 状态栏 (Fluent 紧凑布局) ---
-        header_card = QWidget(self)
-        h_layout = QHBoxLayout(header_card)
-        h_layout.setContentsMargins(0, 0, 0, SPACE_2)
+        self.alert, row = panel(QHBoxLayout, "alert")
+        copy = column(row)
+        copy.addWidget(label("即将自动关机", 17, color="#ffd1db", bold=True))
+        copy.addWidget(label("已记录系统关机截止时间，请保存工作。", 12, color="#e6c0c9"))
+        self.countdown = label("", 36, color=RED, mono=True, bold=True)
+        row.addWidget(self.countdown)
+        self.cancel = QPushButton("取消关机")
+        self.cancel.setObjectName("cancel")
+        self.cancel.clicked.connect(self._cancel_shutdown)
+        row.addWidget(self.cancel)
+        self.add(self.alert)
 
-        title_box = QVBoxLayout()
-        title_box.setSpacing(2)
-        self.main_title = SubtitleLabel("供电监控仪表盘", header_card)
-        self.main_sub = CaptionLabel("EcoFlow RIVER 3 实时工况、能源流向与电网可用性", header_card)
-        self.main_sub.setTextColor("#7a7a7a", "#9a9a9a")
-        title_box.addWidget(self.main_title)
-        title_box.addWidget(self.main_sub)
-        h_layout.addLayout(title_box)
-        h_layout.addStretch(1)
+        status, row = panel(QHBoxLayout)
+        grid = column(row)
+        grid.addWidget(label("市电状态", 12, color=MUTED))
+        self.grid = label("", 18, bold=True)
+        grid.addWidget(self.grid)
+        divider(row)
+        source = column(row)
+        self.source = label("", 12, color=MUTED)
+        self.source.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        source.addWidget(self.source)
+        self.mode = label("", 18, bold=True)
+        source.addWidget(self.mode)
+        divider(row)
+        timing = column(row)
+        self.sample = label("", 12, color=MUTED, mono=True)
+        timing.addWidget(self.sample)
+        self.age = label("", 18, bold=True)
+        timing.addWidget(self.age)
+        self.add(status)
 
-        # 状态药丸徽章
-        self.grid_pill = CaptionLabel("● 市电正常", header_card)
-        self.grid_pill.setStyleSheet(
-            "background: rgba(16, 124, 65, 0.15); color: #107c41; "
-            "padding: 4px 12px; border-radius: 12px; font-weight: bold;"
+        hero, row = panel(QHBoxLayout)
+        battery = column(row, 3)
+        battery.addWidget(label("电池储能", 14, bold=True))
+        values = QHBoxLayout()
+        battery.addLayout(values)
+        self.soc = label("", 48, mono=True, bold=True)
+        values.addWidget(self.soc, 1)
+        divider(values)
+        runtime = column(values)
+        runtime.addWidget(label("预计续航", 12, color=MUTED))
+        self.runtime = label("", 25, mono=True)
+        runtime.addWidget(self.runtime)
+        self.gauge = BatteryBar()
+        battery.addWidget(self.gauge)
+        scale = QHBoxLayout()
+        for value in ("0%", "25", "50", "75", "100%"):
+            if scale.count():
+                scale.addStretch()
+            scale.addWidget(label(value, 10, color=MUTED, mono=True))
+        battery.addLayout(scale)
+        divider(row)
+        power = column(row, 2)
+        power.addWidget(label("实时功率", 14, bold=True))
+        watts = QHBoxLayout()
+        power.addLayout(watts)
+        self.input, self.output = (label("", 29, mono=True) for _ in range(2))
+        for name, color, reading in (("↓  输入功率", BLUE, self.input), ("↑  输出功率", GREEN, self.output)):
+            box = column(watts)
+            box.addWidget(label(name, 12, color=color))
+            box.addWidget(reading)
+        self.temp = label("", 12, color=MUTED)
+        power.addWidget(self.temp)
+        self.add(hero)
+
+        chart, layout = panel(QVBoxLayout)
+        layout.setSpacing(4)
+        head = QHBoxLayout()
+        head.addWidget(label("功率遥测趋势", 15, bold=True))
+        self.trend_notice = label("", 12, mono=True)
+        self.trend_notice.setStyleSheet(
+            "background: #1b1b20; color: #e8c28c; border: 1px solid #443728; "
+            "border-radius: 4px; padding: 1px 7px;"
         )
-        self.mode_pill = CaptionLabel("监控未运行", header_card)
-        self.mode_pill.setStyleSheet(
-            "background: rgba(0, 103, 192, 0.12); color: #0067c0; "
-            "padding: 4px 12px; border-radius: 12px;"
-        )
-        h_layout.addWidget(self.grid_pill)
-        h_layout.addWidget(self.mode_pill)
-        self.add(header_card)
+        head.addWidget(self.trend_notice)
+        head.addStretch()
+        head.addWidget(label("━ 输入", 12, color=BLUE))
+        head.addWidget(label("━ 输出", 12, color=GREEN))
+        self.trend = PowerTrend()
+        self.trend.setFont(label(size=11, mono=True).font())
+        group = QButtonGroup(self)
+        for minutes, caption in ((15, "15m"), (60, "1h"), (1440, "24h")):
+            button = QPushButton(caption)
+            button.setCheckable(True)
+            button.setAccessibleName(f"最近 {minutes} 分钟")
+            group.addButton(button, minutes)
+            button.setChecked(minutes == 15)
+            head.addWidget(button)
+        group.idClicked.connect(self.trend.set_range)
+        layout.addLayout(head)
+        layout.addWidget(self.trend)
+        self.readout = label("悬停或使用方向键查看采样", 12, color=MUTED)
+        self.trend.readoutChanged.connect(self.readout.setText)
+        foot = QHBoxLayout()
+        foot.addWidget(self.readout)
+        foot.addStretch()
+        foot.addWidget(label("W", 11, color=MUTED, mono=True))
+        layout.addLayout(foot)
+        self.add(chart)
 
-        # --- 2. Home Assistant 能源流转拓扑卡片组 ---
-        flow_container = QWidget(self)
-        flow_layout = QHBoxLayout(flow_container)
-        flow_layout.setContentsMargins(0, 0, 0, SPACE_2)
-        flow_layout.setSpacing(SPACE_3)
+        events, layout = panel(QVBoxLayout)
+        layout.setSpacing(4)
+        head = QHBoxLayout()
+        head.addWidget(label("最近事件", 15, bold=True))
+        head.addStretch()
+        refresh = QPushButton("刷新")
+        refresh.clicked.connect(self._refresh_now)
+        head.addWidget(refresh)
+        layout.addLayout(head)
+        self.empty_events = label("暂无事件记录", 13, color=MUTED)
+        layout.addWidget(self.empty_events)
+        self.events = QListWidget()
+        self.events.setFont(label(size=12, mono=True).font())
+        self.events.setFixedHeight(87)
+        layout.addWidget(self.events)
+        self.add(events)
+        self.add_stretch()
 
-        self.card_grid = EnergyNodeCard("市电输入 (Grid In)", FluentIcon.POWER_BUTTON, flow_container)
-        self.card_battery = EnergyNodeCard("睿 3 电池储能 (RIVER 3)", FluentIcon.HEART, flow_container, is_center=True)
-        self.card_load = EnergyNodeCard("电脑负载 (PC Load)", FluentIcon.APPLICATION, flow_container)
-
-        flow_layout.addWidget(self.card_grid, 1)
-        flow_layout.addWidget(self.card_battery, 1)
-        flow_layout.addWidget(self.card_load, 1)
-        self.add(flow_container)
-
-        # --- 3. Uptime Kuma 风格供电连续性状态条 ---
-        timeline_card = SimpleCardWidget(self)
-        t_layout = QVBoxLayout(timeline_card)
-        t_layout.setContentsMargins(SPACE_3, SPACE_2, SPACE_3, SPACE_2)
-        t_layout.setSpacing(SPACE_1)
-
-        t_header = QHBoxLayout()
-        t_title = StrongBodyLabel("供电稳定性时间线 (最近 24 小时)", timeline_card)
-        self.uptime_label = CaptionLabel("电网可用率: 100.0%", timeline_card)
-        self.uptime_label.setTextColor("#107c41", "#6ccb5f")
-        t_header.addWidget(t_title)
-        t_header.addStretch(1)
-        t_header.addWidget(self.uptime_label)
-        t_layout.addLayout(t_header)
-
-        self.timeline_bar = UptimeTimelineBar(slots=60, parent=timeline_card)
-        t_layout.addWidget(self.timeline_bar)
-        self.add(timeline_card)
-
-        # --- 4. 24 小时供电概况 (替代重复的图表) ---
-        stats_card = SimpleCardWidget(self)
-        s_layout = QVBoxLayout(stats_card)
-        s_layout.setContentsMargins(SPACE_3, SPACE_3, SPACE_3, SPACE_3)
-        s_layout.setSpacing(SPACE_2)
-
-        s_head = QHBoxLayout()
-        s_title = StrongBodyLabel("最近 24 小时供电统计概览", stats_card)
-        self.btn_goto_history = PushButton("查看详细曲线与分析 ↗", stats_card)
-        self.btn_goto_history.clicked.connect(self._on_view_history)
-        s_head.addWidget(s_title)
-        s_head.addStretch(1)
-        s_head.addWidget(self.btn_goto_history)
-        s_layout.addLayout(s_head)
-
-        metrics_row = QHBoxLayout()
-        metrics_row.setSpacing(SPACE_3)
-        self.stat_outages = Metric("停电次数", "次", stats_card)
-        self.stat_duration = Metric("停电总时长", "分钟", stats_card)
-        self.stat_min_soc = Metric("最低电量", "%", stats_card)
-        self.stat_peak_load = Metric("峰值输出", "W", stats_card)
-        metrics_row.addWidget(self.stat_outages)
-        metrics_row.addWidget(self.stat_duration)
-        metrics_row.addWidget(self.stat_min_soc)
-        metrics_row.addWidget(self.stat_peak_load)
-        s_layout.addLayout(metrics_row)
-        self.add(stats_card)
-
-        # --- 5. Uptime Kuma 风格近期告警与事件 ---
-        events_card = SimpleCardWidget(self)
-        ev_layout = QVBoxLayout(events_card)
-        ev_layout.setContentsMargins(SPACE_3, SPACE_3, SPACE_3, SPACE_3)
-        ev_layout.setSpacing(SPACE_2)
-        ev_layout.addWidget(StrongBodyLabel("系统事件与告警记录", events_card))
-
-        self.events_list = ListWidget(events_card)
-        self.events_list.setMinimumHeight(110)
-        self.events_list.setMaximumHeight(150)
-        self.events = self.events_list
-        ev_layout.addWidget(self.events_list)
-        self.add(events_card)
-
-        # --- 6. 底部控制栏 ---
-        bar = QWidget(self)
-        bar_layout = QHBoxLayout(bar)
-        bar_layout.setContentsMargins(0, SPACE_2, 0, 0)
-        bar_layout.setSpacing(SPACE_2)
-        self.refresh_btn = make_button(PrimaryPushButton, "立即刷新", bar, self.refresh)
-        self.history_btn = make_button(PushButton, "历史分析", bar, self._on_view_history)
-        bar_layout.addWidget(self.refresh_btn)
-        bar_layout.addWidget(self.history_btn)
-        bar_layout.addStretch(1)
-        self.add(bar)
-
+        self.timer = QTimer(self)
+        self.timer.setInterval(1000)
+        self.timer.timeout.connect(self._tick)
+        self.ctx.shutdownDeadlineChanged.connect(self._render_countdown)
         self.refresh()
 
-    def _on_view_history(self) -> None:
+    def _on_view_history(self):
         win = self.window()
-        if hasattr(win, "history") and hasattr(win, "switchTo"):
-            win.switchTo(win.history)
+        win.switchTo(win.history)
 
-    def refresh(self) -> None:
+    def _refresh_now(self):
+        self.ctx._poll_status()
+        self.window()._refresh_history_async()
+        self.refresh()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._tick()
+        self.timer.start()
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
+
+    def _tick(self):
+        self.ctx.refresh_shutdown_deadline()
+        self._render_countdown()
+        self._update_sample_age()
+
+    def _render_countdown(self):
+        deadline = self.ctx.shutdown_deadline
+        self.alert.setVisible(deadline is not None)
+        if deadline is not None:
+            seconds = max(0, math.ceil(deadline - time.time()))
+            minutes, seconds = divmod(seconds, 60)
+            self.countdown.setText(f"{minutes:02d}:{seconds:02d}")
+
+    def _update_sample_age(self):
+        now = time.time()
+        status = self.ctx.status
+        stamp = status.sample_ts
+        valid = stamp is not None and 0 <= stamp <= now
+        active = self.ctx.monitor_running() or status.background_active
+        self.sample.setText(f"最后采样  {sample_time(stamp if valid else None)}")
+        if active and status.offline:
+            age, color = "●  设备已掉线", RED
+        elif active and valid:
+            age, color = f"{int(now - stamp)} 秒前采样", TEXT
+        else:
+            age, color = "数据时效未知", MUTED
+        self.age.setText(age)
+        self.age.setStyleSheet(f"color: {color}")
+
+    def refresh_trend_notice(self):
+        status = self.ctx.status
+        if status.offline:
+            now = time.time()
+            stamp = status.sample_ts
+            if stamp is None or not 0 <= stamp <= now:
+                stamp = self.trend.latest_sample_ts(now)
+            self.trend_notice.setText(f"历史数据 · 最后采样 {sample_time(stamp)}")
+        self.trend_notice.setVisible(status.offline)
+
+    def _cancel_shutdown(self):
+        if self._cancelling or self.ctx.shutdown_deadline is None:
+            return
+        requested_deadline = self.ctx.shutdown_deadline
+        self.ctx.refresh_shutdown_deadline()
+        if requested_deadline != self.ctx.shutdown_deadline:
+            return
+        self._cancelling = True
+        self.cancel.setEnabled(False)
+        self.cancel.setText("正在取消…")
+        self.ctx.run_task(["cancel-shutdown"], announce="正在执行取消关机指令", on_done=self._cancel_finished)
+
+    @Slot(int)
+    def _cancel_finished(self, code):
+        self._cancelling = False
+        self.cancel.setEnabled(True)
+        self.cancel.setText("取消关机")
+        self.ctx.refresh_shutdown_deadline()
+        if code != 0:
+            self.ctx.toast.emit("error", f"取消关机失败（退出码 {code}），请查看日志")
+        elif self.ctx.shutdown_deadline is not None:
+            self.ctx.toast.emit("warning", "取消指令已返回，仍检测到有效关机记录")
+        else:
+            self.ctx.toast.emit("success", "已取消关机")
+
+    def refresh(self):
         status = self.ctx.status
         running = self.ctx.monitor_running()
-
-        # 1. 刷新市电输入卡片
-        in_w = status.in_w
-        in_text = f"{in_w:.0f} W" if in_w is not None else "-- W"
-        grid_state = status.grid or "未知"
-        if status.grid_ok is True:
-            self.card_grid.set_content(in_text, "供电正常 (AC在线)", color="#107c41")
-            self.grid_pill.setText("● 市电在线")
-            self.grid_pill.setStyleSheet(
-                "background: rgba(16, 124, 65, 0.15); color: #107c41; "
-                "padding: 4px 12px; border-radius: 12px; font-weight: bold;"
-            )
-            self._outage_notified = False
-        elif status.grid_ok is False:
-            self.card_grid.set_content(in_text, "市电中断 (已断电)", color="#d83b01")
-            self.grid_pill.setText("⚠️ 停电运行中")
-            self.grid_pill.setStyleSheet(
-                "background: rgba(216, 59, 1, 0.18); color: #d83b01; "
-                "padding: 4px 12px; border-radius: 12px; font-weight: bold;"
-            )
-            if not self._outage_notified:
-                self._outage_notified = True
-                InfoBar.warning(
-                    title="市电供电中断",
-                    content="睿 3 已自动切换至电池逆变供电，台式机目前运行正常，请注意保存工作。",
-                    orient=Qt.Orientation.Horizontal,
-                    isClosable=True,
-                    position=InfoBarPosition.TOP,
-                    duration=6000,
-                    parent=self,
-                )
-        else:
-            hint_txt = "通信中断 (设备离线)" if ("超时" in grid_state or "中断" in grid_state or "离线" in grid_state) else f"电网状态: {grid_state}"
-            self.card_grid.set_content(in_text, hint_txt, color="#8a8886")
-            pill_text = "○ 通信中断 (离线)" if ("超时" in grid_state or "中断" in grid_state or "离线" in grid_state) else "○ 状态未知"
-            self.grid_pill.setText(pill_text)
-            self.grid_pill.setStyleSheet(
-                "background: rgba(138, 136, 134, 0.15); color: #8a8886; "
-                "padding: 4px 12px; border-radius: 12px;"
-            )
-
-        # 2. 刷新电池中枢卡片
-        soc = status.soc
-        soc_text = f"{soc:.0f}%" if soc is not None else "--"
-        sub_parts = []
-        if status.remain:
-            sub_parts.append(f"预计可用 {status.remain}")
-        if status.temp is not None:
-            sub_parts.append(f"电芯 {status.temp:.0f}°C")
-        if not sub_parts:
-            sub_parts.append("等待设备遥测")
-
-        # 电池颜色规范：>50%绿，20-50%黄，<20%红
-        soc_color = None
-        if soc is not None:
-            if soc > 50:
-                soc_color = "#107c41"
-            elif soc >= 20:
-                soc_color = "#c19c00"
-            else:
-                soc_color = "#d83b01"
-
-        self.card_battery.set_content(
-            soc_text,
-            " · ".join(sub_parts),
-            progress=int(soc) if soc is not None else 0,
-            color=soc_color,
-        )
-
-        # 3. 刷新负载输出卡片
-        out_w = status.out_w
-        out_text = f"{out_w:.0f} W" if out_w is not None else "-- W"
-        channel_name = status.source or "就绪"
-        self.card_load.set_content(out_text, f"输出端口就绪 · 通道: {channel_name}")
-
-        # 4. 刷新模式胶囊
-        if running:
-            self.mode_pill.setText("GUI 独立监控运行中")
-            self.mode_pill.setStyleSheet("background: rgba(0, 103, 192, 0.15); color: #0067c0; padding: 4px 12px; border-radius: 12px;")
-        elif status.background_active:
-            self.mode_pill.setText("Windows 计划任务持续守护中")
-            self.mode_pill.setStyleSheet("background: rgba(16, 124, 65, 0.15); color: #107c41; padding: 4px 12px; border-radius: 12px;")
-        else:
-            self.mode_pill.setText("监控未运行")
-            self.mode_pill.setStyleSheet("background: rgba(127, 127, 127, 0.15); color: #666666; padding: 4px 12px; border-radius: 12px;")
-
-        # 5. 刷新事件列表 (Uptime Kuma 风格)
+        active = running or status.background_active
+        available = active and not status.offline
+        self.device.setText(status.device or "")
+        self.mode.setText("●  监控运行中" if active else "监控未运行")
+        self.mode.setStyleSheet(f"color: {TEXT if active else MUTED}")
+        source = "独立监控" if running else "后台监控" if active else "监控来源 · 未知"
+        if active and status.source:
+            source += f" · {status.source}"
+        self.source.setText(source)
+        self.source.setToolTip(self.source.text())
+        grid = status.grid_ok if available else None
+        self.grid.setText("●  市电正常" if grid is True else "●  市电中断" if grid is False else UNKNOWN)
+        self.grid.setStyleSheet(f"color: {GREEN if grid is True else RED if grid is False else MUTED}")
+        soc = status.soc if available else None
+        self.soc.setText(f"{soc}%" if soc is not None else UNKNOWN)
+        self.gauge.soc = soc
+        self.gauge.update()
+        self.runtime.setText(status.remain if available and status.remain else UNKNOWN)
+        for item, value in ((self.input, status.in_w), (self.output, status.out_w)):
+            item.setText(f"{value:g} W" if available and value is not None else UNKNOWN)
+        temp = f"{status.temp:g} °C" if available and status.temp is not None else UNKNOWN
+        self.temp.setText(f"电池温度    {temp}")
         events = tuple(status.events[:12])
         if events != self._last_events:
             self._last_events = events
-            self.events_list.clear()
-            for event in (events or ("（暂无系统告警事件）",)):
-                self.events_list.addItem(event)
-
-    def refresh_chart(self, points: list[dict], stats: dict | None = None) -> None:
-        self.timeline_bar.set_samples(points)
-        self.uptime_label.setText(f"电网可用率: {self.timeline_bar.uptime_pct:.1f}%")
-        if stats:
-            self._apply_quick_stats(stats)
-
-    def _apply_quick_stats(self, stats: dict) -> None:
-        self.stat_outages.set_value(str(stats.get("outages", 0)), "次")
-        dur = stats.get("outage_minutes", 0)
-        self.stat_duration.set_value(f"{dur:.1f}", "分钟")
-        soc_min = stats.get("soc_min")
-        self.stat_min_soc.set_value(f"{soc_min:.0f}" if soc_min is not None else "--", "%")
-        peak = stats.get("out_w_max")
-        self.stat_peak_load.set_value(f"{peak:.0f}" if peak is not None else "--", "W")
+            self.events.clear()
+            for event in events:
+                item = QListWidgetItem(event)
+                item.setToolTip(event)
+                self.events.addItem(item)
+        self.events.setVisible(bool(events))
+        self.empty_events.setVisible(not events)
+        self._render_countdown()
+        self._update_sample_age()
+        self.refresh_trend_notice()

@@ -3,10 +3,12 @@
 import json
 import os
 import tempfile
+import time
 import tomllib
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from ecoflow.cli import run_cli
 from ecoflow.storage import secrets
@@ -22,12 +24,12 @@ class TestGuiHeadless(unittest.TestCase):
 
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory(prefix="river3-gui-")
+        self.addCleanup(self.tmpdir.cleanup)
         self.base_dir = Path(self.tmpdir.name)
         self.cfg_path = self.base_dir / "config.toml"
 
     def tearDown(self):
         self.app.processEvents()
-        self.tmpdir.cleanup()
 
     def _make_window(self):
         from app.window import MainWindow
@@ -51,6 +53,214 @@ class TestGuiHeadless(unittest.TestCase):
         win.dashboard.refresh()
         self.assertEqual(win.dashboard.events.count(), 1)
         self.assertIn("测试事件", win.dashboard.events.item(0).text())
+
+    def test_theme_switch_is_synchronous_in_both_directions(self):
+        from PySide6.QtCore import QAbstractAnimation
+        from qfluentwidgets import Theme, qconfig
+
+        self.cfg_path.write_text('[ui]\ntheme = "dark"\n', encoding="utf-8")
+        win = self._make_window()
+        win.show()
+        win.switchTo(win.settings)
+        win.settings.stacked.setCurrentWidget(win.settings.tab_ui)
+        self.app.processEvents()
+        combo = win.settings.theme_box
+        self.assertEqual(qconfig.theme, Theme.DARK)
+        for index, theme in ((1, Theme.LIGHT), (2, Theme.DARK)):
+            with self.subTest(theme=theme):
+                before = [widget.styleSheet() for widget in (
+                    win.titleBar, win.navigationInterface.panel, combo
+                )]
+                combo.setCurrentIndex(index)
+                self.assertEqual(qconfig.theme, theme)
+                self.assertEqual(win.backgroundColor, win._normalBackgroundColor())
+                self.assertEqual(win.backgroundColorAni.state(), QAbstractAnimation.State.Stopped)
+                for widget, old_style in zip((win.titleBar, win.navigationInterface.panel, combo), before):
+                    self.assertNotEqual(widget.styleSheet(), old_style)
+
+    def test_auto_theme_updates_on_system_color_scheme_signal(self):
+        from PySide6.QtCore import QAbstractAnimation, Qt
+        from qfluentwidgets import Theme, qconfig
+
+        self.cfg_path.write_text('[ui]\ntheme = "dark"\n', encoding="utf-8")
+        with patch("darkdetect.theme", return_value="Dark") as system_theme:
+            win = self._make_window()
+            win.show()
+            win.settings.theme_box.setCurrentIndex(0)
+            self.assertEqual(qconfig.theme, Theme.DARK)
+            old_style = win.titleBar.styleSheet()
+            system_theme.return_value = "Light"
+            self.app.styleHints().colorSchemeChanged.emit(Qt.ColorScheme.Light)
+            self.assertEqual(qconfig.themeMode.value, Theme.AUTO)
+            self.assertEqual(qconfig.theme, Theme.LIGHT)
+            self.assertEqual(win.backgroundColor, win._normalBackgroundColor())
+            self.assertEqual(win.backgroundColorAni.state(), QAbstractAnimation.State.Stopped)
+            self.assertNotEqual(win.titleBar.styleSheet(), old_style)
+
+    def test_exit_disconnects_system_color_scheme_signal(self):
+        from PySide6.QtCore import Qt
+        from app.window import MainWindow
+
+        original = MainWindow._on_system_color_scheme_changed
+        calls = Mock(wraps=original)
+
+        def observe(window):
+            calls(window)
+
+        with patch.object(MainWindow, "_on_system_color_scheme_changed", observe):
+            win = self._make_window()
+            win.show()
+            signal = self.app.styleHints().colorSchemeChanged
+            win._tray_tip_shown = True
+            win.close()
+            self.assertFalse(win._closing)
+            signal.emit(Qt.ColorScheme.Dark)
+            calls.assert_called_once_with(win)
+
+            win._exit_app()
+            self.assertTrue(win._closing)
+            signal.emit(Qt.ColorScheme.Light)
+            calls.assert_called_once_with(win)
+
+    def test_dashboard_refresh_updates_live_and_offline_readings_without_timer(self):
+        from PySide6.QtWidgets import QSizePolicy
+        from app.pages.dashboard import MUTED, RED, TEXT
+
+        win = self._make_window()
+        win.show()
+        page = win.dashboard
+        page.timer.stop()
+        status = win.ctx.status
+        status.background_active = True
+        status.source = "App MQTT"
+        status.grid_ok = True
+        status.offline = False
+        stamp = int(time.time()) - 12
+        status.sample_ts = stamp
+        clock = time.strftime("%H:%M:%S", time.localtime(stamp))
+
+        page.refresh()
+        self.assertEqual(page.grid.text(), "●  市电正常")
+        self.assertEqual(page.mode.text(), "●  监控运行中")
+        self.assertEqual(page.mode.styleSheet(), f"color: {TEXT}")
+        self.assertEqual(page.source.text(), "后台监控 · App MQTT")
+        self.assertEqual(page.source.toolTip(), page.source.text())
+        self.assertEqual(page.source.font().pixelSize(), 12)
+        self.assertEqual(page.source.styleSheet(), f"color: {MUTED}")
+        self.assertEqual(page.source.sizePolicy().horizontalPolicy(), QSizePolicy.Policy.Ignored)
+        self.assertEqual(page.sample.text(), f"最后采样  {clock}")
+        self.assertRegex(page.age.text(), r"^\d+ 秒前采样$")
+        self.assertEqual(page.age.styleSheet(), f"color: {TEXT}")
+        self.assertTrue(page.trend_notice.isHidden())
+
+        status.offline = True
+        win._apply_history([{"ts": stamp + 1, "in_w": 12, "out_w": 8}], {})
+        page.refresh()
+        self.assertEqual(page.grid.text(), "未知")
+        self.assertEqual(page.mode.text(), "●  监控运行中")
+        self.assertEqual(page.source.text(), "后台监控 · App MQTT")
+        self.assertEqual(page.sample.text(), f"最后采样  {clock}")
+        self.assertEqual(page.age.text(), "●  设备已掉线")
+        self.assertEqual(page.age.styleSheet(), f"color: {RED}")
+        self.assertTrue(page.trend_notice.isVisible())
+        self.assertEqual(page.trend_notice.text(), f"历史数据 · 最后采样 {clock}")
+
+        status.sample_ts = None
+        win._apply_history([], {})
+        page.refresh()
+        self.assertEqual(page.sample.text(), "最后采样  未知")
+        self.assertEqual(page.trend_notice.text(), "历史数据 · 最后采样 未知")
+        win._apply_history([{"ts": stamp + 90}, {"ts": stamp}], {})
+        self.assertEqual(page.trend_notice.text(), f"历史数据 · 最后采样 {clock}")
+
+        status.background_active = False
+        status.source = ""
+        with patch.object(win.ctx, "monitor_running", return_value=True):
+            page.refresh()
+            self.assertEqual(page.source.text(), "独立监控")
+        status.offline = False
+        page.refresh()
+        self.assertEqual(page.mode.text(), "监控未运行")
+        self.assertEqual(page.source.text(), "监控来源 · 未知")
+        self.assertEqual(page.age.text(), "数据时效未知")
+        self.assertEqual(page.age.styleSheet(), f"color: {MUTED}")
+        self.assertTrue(page.trend_notice.isHidden())
+
+    def test_tray_and_dashboard_share_shutdown_cancellation_state(self):
+        from PySide6.QtCore import QEventLoop, QTimer
+        from ecoflow.service import safety
+
+        self.cfg_path.write_text('[safety]\ncancel_command = "qa-cancel"\n', encoding="utf-8")
+        run = Mock(side_effect=[
+            SimpleNamespace(returncode=1, stdout="", stderr="mock failure"),
+            SimpleNamespace(returncode=0, stdout="", stderr=""),
+        ])
+        # Keep the mock installed until window cleanup has joined every worker.
+        self.enterContext(patch.object(safety, "subprocess", SimpleNamespace(run=run)))
+        win = self._make_window()
+        win.show()
+        win.ctx.status.offline = True
+        win.ctx.status.grid = "通信超时 (设备离线)"
+        win._sync_status()
+        normal = win.tray_icon.toolTip()
+        self.assertIn("通信超时 (设备离线)", normal)
+        cfg = win.ctx.store.load_object()
+        safety._save_lease(cfg, time.time() + 60, "qa-simulated", "qa-cancel", 60)
+        win.dashboard._tick()
+        deadline = win.ctx.shutdown_deadline
+        self.assertIsNotNone(deadline)
+        countdown = "即将关机\n" + normal
+        self.assertEqual(win.tray_icon.toolTip(), countdown)
+        self.assertTrue(win.dashboard.alert.isVisible())
+
+        # Observe state in the toast callback itself, with both periodic timers stopped.
+        win.dashboard.timer.stop()
+        win.ctx._poll_timer.stop()
+        observations = []
+        win.ctx.toast.connect(lambda level, message: observations.append(
+            (level, message, win.ctx.shutdown_deadline, win.dashboard.alert.isVisible(),
+             win.tray_icon.toolTip(), safety._lease_path(cfg).exists())
+        ))
+        loop = QEventLoop()
+        timeout = QTimer()
+        timeout.setSingleShot(True)
+        timeout.timeout.connect(loop.quit)
+        win.ctx.toast.connect(loop.quit)
+        for expected_count in (1, 2):
+            timeout.start(3000)
+            win.dashboard.cancel.click()
+            loop.exec()
+            timeout.stop()
+            self.assertEqual(len(observations), expected_count)
+        self.assertEqual([call.args for call in run.call_args_list], [("qa-cancel",), ("qa-cancel",)])
+
+        level, message, *state = observations[0]
+        self.assertEqual(level, "error")
+        self.assertIn("取消关机失败", message)
+        self.assertEqual(state, [deadline, True, countdown, True])
+        self.assertEqual(observations[1], ("success", "已取消关机", None, False, normal, False))
+
+    def test_tray_shutdown_deadline_expires_while_window_is_hidden(self):
+        from PySide6.QtTest import QSignalSpy
+        from ecoflow.service import safety
+
+        win = self._make_window()
+        win.show()
+        normal = win.tray_icon.toolTip()
+        cfg = win.ctx.store.load_object()
+        safety._save_lease(cfg, time.time() + 0.5, "qa-simulated", "qa-cancel", 60)
+        win.ctx.refresh_shutdown_deadline()
+        self.assertEqual(win.tray_icon.toolTip(), "即将关机\n" + normal)
+        win._tray_tip_shown = True
+        win.close()
+        self.assertFalse(win.isVisible())
+        self.assertFalse(win.dashboard.timer.isActive())
+        # Prove expiry uses its own deadline even between background polls.
+        win.ctx._poll_timer.stop()
+        expiry = QSignalSpy(win.ctx.shutdownDeadlineChanged)
+        self.assertTrue(expiry.wait(2000))
+        self.assertIsNone(win.ctx.shutdown_deadline)
+        self.assertEqual(win.tray_icon.toolTip(), normal)
 
     def test_notify_page_channel_switch_deferred_delete_and_save(self):
         from PySide6.QtCore import QCoreApplication, QEvent
