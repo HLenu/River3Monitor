@@ -108,6 +108,30 @@ def _load_lease(cfg: Any) -> dict[str, Any] | None:
         return None
 
 
+def _active_deadline(lease: dict[str, Any], grace: int) -> float | None:
+    deadline = lease.get("deadline_epoch")
+    if type(deadline) not in (int, float):
+        return None
+    try:
+        remaining = deadline - time.time()
+        max_window = max(grace, int(lease.get("grace") or grace), 3600) + 60
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return deadline if 0 < remaining <= max_window else None
+
+
+def recorded_shutdown_deadline(cfg: Any) -> float | None:
+    """Read the deadline accepted by lease recovery, without acquiring or clearing it."""
+    lease = _load_lease(cfg)
+    if not lease:
+        return None
+    try:
+        grace = max(10, int(_cfg_get(cfg, "safety.grace_seconds", 60)))
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return _active_deadline(lease, grace)
+
+
 def _clear_lease(cfg: Any) -> None:
     path = _lease_path(cfg)
     if path is None:
@@ -165,13 +189,9 @@ class SafetyGuard:
         lease = _load_lease(self.cfg)
         if not lease:
             return
-        deadline_epoch = lease.get("deadline_epoch")
-        if type(deadline_epoch) not in (int, float):
-            _clear_lease(self.cfg)
-            return
-        remaining = float(deadline_epoch) - time.time()
-        max_window = max(self.grace, int(lease.get("grace") or self.grace), 3600) + 60
-        if 0 < remaining <= max_window:
+        deadline_epoch = _active_deadline(lease, self.grace)
+        if deadline_epoch is not None:
+            remaining = deadline_epoch - time.time()
             self.triggered = True
             self._owned_lease = lease
             self.cancel_command = str(lease.get("cancel_command") or "")

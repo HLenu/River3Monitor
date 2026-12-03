@@ -5,7 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from pathlib import Path
 
-from PySide6.QtCore import QSignalBlocker, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QSignalBlocker, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from qfluentwidgets import (
@@ -13,6 +13,9 @@ from qfluentwidgets import (
     InfoBar,
     InfoBarPosition,
     NavigationItemPosition,
+    Theme,
+    qconfig,
+    setTheme,
     setThemeColor,
 )
 
@@ -56,6 +59,9 @@ class MainWindow(FluentWindow):
         accent = str(self.ctx.cfg.get("ui", {}).get("accent", "#0067c0"))
         setThemeColor(accent)
         apply_appearance(theme)
+        self._color_scheme_connection = QApplication.styleHints().colorSchemeChanged.connect(
+            self._on_system_color_scheme_changed
+        )
 
         effects = str(self.ctx.cfg.get("ui", {}).get("effects", "smooth"))
         set_effects_level(effects)
@@ -81,7 +87,6 @@ class MainWindow(FluentWindow):
 
         self.navigationInterface.setExpandWidth(220)
         self.navigationInterface.setCollapsible(True)
-        self.navigationInterface.expand(useAni=False)
         try:
             self.navigationInterface.setIndicatorAnimationEnabled(False)
             self.navigationInterface.setAcrylicEnabled(False)
@@ -111,6 +116,25 @@ class MainWindow(FluentWindow):
         self._sync_status()
         self._refresh_chart()
         self.sync_ui_flags()
+
+    def _updateBackgroundColor(self):
+        # The title bar and sidebar show this shared window background.
+        self.backgroundColorAni.stop()
+        self.setBackgroundColor(self._normalBackgroundColor())
+
+    def _onThemeChangedFinished(self):
+        super()._onThemeChangedFinished()
+        self._updateBackgroundColor()
+
+    def _on_system_color_scheme_changed(self):
+        if self._closing:
+            return
+        if qconfig.themeMode.value == Theme.AUTO:
+            previous = qconfig.theme
+            qconfig.theme = Theme.AUTO
+            if qconfig.theme != previous:
+                qconfig.themeChanged.emit(Theme.AUTO)
+                setTheme(Theme.AUTO)
 
     def _show_toast(self, level: str, message: str) -> None:
         factory = {
@@ -165,8 +189,16 @@ class MainWindow(FluentWindow):
             if status.out_w is not None:
                 summary += f" · 负载 {status.out_w:.0f}W"
             self.act_tray_status.setText(summary)
-            self.tray_icon.setToolTip(f"{APP_NAME}\n{summary}\n状态: {state_text}")
+            self._tray_normal_tooltip = f"{APP_NAME}\n{summary}\n状态: {state_text}"
+            self._refresh_tray_tooltip()
             self.act_tray_monitor.setText("停止独立监控" if running else "启动独立监控")
+
+    def _refresh_tray_tooltip(self) -> None:
+        tooltip = self._tray_normal_tooltip
+        if self.ctx.shutdown_deadline is not None:
+            tooltip = f"即将关机\n{tooltip}"
+        if self.tray_icon.toolTip() != tooltip:
+            self.tray_icon.setToolTip(tooltip)
 
     def _setup_tray(self) -> None:
         icon_path = asset("app.ico")
@@ -176,7 +208,9 @@ class MainWindow(FluentWindow):
         self.setWindowIcon(icon)
 
         self.tray_icon = QSystemTrayIcon(icon, self)
-        self.tray_icon.setToolTip(APP_NAME)
+        self._tray_normal_tooltip = APP_NAME
+        self.ctx.shutdownDeadlineChanged.connect(self._refresh_tray_tooltip)
+        self._refresh_tray_tooltip()
 
         menu = QMenu()
         self.act_tray_show = QAction("显示主界面", self)
@@ -291,7 +325,9 @@ class MainWindow(FluentWindow):
                     )
             return
 
-        self._closing = True
+        if not self._closing:
+            self._closing = True
+            QObject.disconnect(self._color_scheme_connection)
         for timer in (self._refresh_timer, self._timer, self._idle_timer, self.ctx._poll_timer):
             timer.stop()
         if self._history_loader is not None:
@@ -338,7 +374,8 @@ class MainWindow(FluentWindow):
     def _apply_history(self, points: list, stats: dict) -> None:
         if self._closing:
             return
-        self.dashboard.refresh_chart(points, stats)
+        self.dashboard.trend.set_history(points)
+        self.dashboard.refresh_trend_notice()
         if self.history.current_hours == 24:
             self.history.apply(points, stats)
 
@@ -354,7 +391,4 @@ class MainWindow(FluentWindow):
                 screen.x() + (screen.width() - width) // 2,
                 screen.y() + max(0, (screen.height() - height) // 2),
             )
-            if width >= 1008:
-                self.navigationInterface.setExpandWidth(220)
-                self.navigationInterface.expand()
         QApplication.processEvents()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -13,13 +14,15 @@ from app.core.runner import CliWorker, MonitorThread
 from app.core.status import LiveStatus, history_snapshot
 from ecoflow.models import LiveSnapshot
 from ecoflow.service.instance import applied_safety, config_revision, instance_active, monitor_instance
-from ecoflow.service.safety import SafetyGuard
+from ecoflow.service.safety import SafetyGuard, recorded_shutdown_deadline
+from ecoflow.storage.config import Config
 
 
 class AppContext(QObject):
     configChanged = Signal()
     logLine = Signal(str)
     statusChanged = Signal()
+    shutdownDeadlineChanged = Signal()
     snapshotUpdated = Signal(object)  # LiveSnapshot
     toast = Signal(str, str)          # level: info/success/warning/error
     notificationHistoryUpdated = Signal()
@@ -37,6 +40,11 @@ class AppContext(QObject):
         self.monitor_thread.stoppedMonitoring.connect(self._on_monitor_stopped)
         self._workers: list[CliWorker] = []
         self._last_grid: bool | None = None
+        self.shutdown_deadline: float | None = None
+        self._shutdown_expiry_timer = QTimer(self)
+        self._shutdown_expiry_timer.setSingleShot(True)
+        self._shutdown_expiry_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._shutdown_expiry_timer.timeout.connect(self.refresh_shutdown_deadline)
 
         # 启动后台状态轮询定时器（当本界面未单开监控线程时，从后台采样流回读最新数据）
         self._poll_timer = QTimer(self)
@@ -46,6 +54,7 @@ class AppContext(QObject):
         self._poll_status()
 
     def _poll_status(self) -> None:
+        self.refresh_shutdown_deadline()
         if self.monitor_running():
             return
         active = instance_active(self.store.path)
@@ -53,9 +62,20 @@ class AppContext(QObject):
         self.status.background_active = active
         snap = history_snapshot(cfg=self.cfg, base_dir=self.store.base_dir)
         if active and snap is not None:
-            self._on_snapshot(snap)
+            self._on_snapshot(snap, from_history=True)
         elif changed:
             self.statusChanged.emit()
+
+    def refresh_shutdown_deadline(self) -> None:
+        previous = self.shutdown_deadline
+        self.shutdown_deadline = recorded_shutdown_deadline(Config(self.cfg, self.store.base_dir))
+        if self.shutdown_deadline is None:
+            self._shutdown_expiry_timer.stop()
+        elif self.shutdown_deadline != previous or not self._shutdown_expiry_timer.isActive():
+            remaining_ms = math.ceil((self.shutdown_deadline - time.time()) * 1000)
+            self._shutdown_expiry_timer.start(max(1, min(remaining_ms, 2_147_483_647)))
+        if self.shutdown_deadline != previous:
+            self.shutdownDeadlineChanged.emit()
 
     # -- 配置 --------------------------------------------------------------
     def reload(self) -> None:
@@ -170,8 +190,8 @@ class AppContext(QObject):
             self._record_event(line)
 
     @Slot(object)
-    def _on_snapshot(self, snap: LiveSnapshot) -> None:
-        self.status.apply_snapshot(snap)
+    def _on_snapshot(self, snap: LiveSnapshot, *, from_history: bool = False) -> None:
+        self.status.apply_snapshot(snap, from_history=from_history)
         grid = self.status.grid_ok
         if snap.fresh and grid is not None:
             if self._last_grid is not None and grid != self._last_grid:
@@ -219,6 +239,7 @@ class AppContext(QObject):
 
     def shutdown(self) -> None:
         self._poll_timer.stop()
+        self._shutdown_expiry_timer.stop()
         if self.monitor_running() and not self.monitor_thread.stop():
             self.monitor_thread.wait()
         for worker in self._workers:
