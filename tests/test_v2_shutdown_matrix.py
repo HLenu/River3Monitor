@@ -360,7 +360,16 @@ def test_machine_startup_outage_summary_and_hysteresis():
 def test_active_countdown_without_auto_cancel_is_not_rescheduled(settings, shutdown_commands):
     guard = safety.SafetyGuard({"safety.auto_shutdown": True, "monitor.confirm_samples": 1, **settings})
     assert guard.check(Metrics(ac_line=False, soc=10), False)
-    assert guard.check(Metrics(ac_line=True), True) is None
+    shutdown_commands.assert_called_once()
+    scheduled_command = shutdown_commands.call_args
+    recovery = guard.check(Metrics(ac_line=True), True)
+    if "safety.command" in settings:
+        assert scheduled_command.args == ("custom-shutdown 60",)
+        assert recovery is not None and recovery.urgent
+        assert "取消关机失败" in recovery.title
+        assert recovery.body == "原关机记录没有取消命令"
+    else:
+        assert recovery is None
     assert guard.check(Metrics(ac_line=False, soc=10), False) is None
     shutdown_commands.assert_called_once()
 
