@@ -107,7 +107,10 @@ pub struct Metrics {
 impl Metrics {
     pub fn current(mut self, now: u64, max_age: u64) -> Self {
         fn live<T: Copy>(d: Option<Datum<T>>, now: u64, age: u64) -> Option<Datum<T>> {
-            d.filter(|d| now.checked_sub(d.at_ms).is_some_and(|elapsed| elapsed <= age))
+            d.filter(|d| {
+                now.checked_sub(d.at_ms)
+                    .is_some_and(|elapsed| elapsed <= age)
+            })
         }
         self.ac_line = live(self.ac_line, now, max_age);
         self.voltage = live(self.voltage, now, max_age).filter(|d| nonnegative(d.value));
@@ -120,9 +123,13 @@ impl Metrics {
         self.floor = live(self.floor, now, max_age).filter(|d| percent(d.value));
         self.output = live(self.output, now, max_age)
             .filter(|d| d.value.is_finite())
-            .map(|d| Datum { value: d.value.abs(), ..d });
+            .map(|d| Datum {
+                value: d.value.abs(),
+                ..d
+            });
         self.remain_min = live(self.remain_min, now, max_age).filter(|d| nonnegative(d.value));
-        self.temp_c = live(self.temp_c, now, max_age).filter(|d| (-40.0..=120.0).contains(&d.value));
+        self.temp_c =
+            live(self.temp_c, now, max_age).filter(|d| (-40.0..=120.0).contains(&d.value));
         self.batt_vol = live(self.batt_vol, now, max_age).filter(|d| nonnegative(d.value));
         self.plug_zero = live(self.plug_zero, now, max_age).filter(|d| d.value);
         self
@@ -244,7 +251,9 @@ fn choose(m: &Metrics, candidates: Vec<Vec<Field>>) -> Verdict {
 
 /// The caller supplies current, normalized metrics (see Metrics::current).
 pub fn evaluate(m: &Metrics, rule: Rule, voltage_threshold: f64, power_threshold: f64) -> Verdict {
-    use Field::{AcLine, AcPower, Charge as ChargeField, Output, PlugZero, Solar, TotalPower, Voltage};
+    use Field::{
+        AcLine, AcPower, Charge as ChargeField, Output, PlugZero, Solar, TotalPower, Voltage,
+    };
 
     if let Some(line) = value(m.ac_line) {
         return known(line, vec![AcLine]);
@@ -270,7 +279,8 @@ pub fn evaluate(m: &Metrics, rule: Rule, voltage_threshold: f64, power_threshold
         }
     }
 
-    let above_ceiling = matches!((value(m.soc), value(m.ceiling)), (Some(s), Some(c)) if s > c + 1.0);
+    let above_ceiling =
+        matches!((value(m.soc), value(m.ceiling)), (Some(s), Some(c)) if s > c + 1.0);
     let mut power_charge = power_fields.clone();
     power_charge.push(ChargeField);
     if rule == Rule::Power {
@@ -302,7 +312,11 @@ pub fn evaluate(m: &Metrics, rule: Rule, voltage_threshold: f64, power_threshold
             }
             return choose(m, proofs);
         }
-        return if plug { unknown() } else { known(true, vec![Voltage]) };
+        return if plug {
+            unknown()
+        } else {
+            known(true, vec![Voltage])
+        };
     }
 
     if plug && (positive_ac || charging) {
@@ -310,7 +324,11 @@ pub fn evaluate(m: &Metrics, rule: Rule, voltage_threshold: f64, power_threshold
     }
     if let Some(p) = power {
         if p > power_threshold {
-            return if plug { unknown() } else { known(true, power_fields) };
+            return if plug {
+                unknown()
+            } else {
+                known(true, power_fields)
+            };
         }
         let mut proofs = Vec::new();
         if discharging && !above_ceiling {

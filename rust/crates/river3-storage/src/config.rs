@@ -425,6 +425,7 @@ pub struct LoadedConfig {
     pub path: PathBuf,
     pub base_dir: PathBuf,
     pub secret_warnings: Vec<String>,
+    pub failed_secret_paths: Vec<String>,
 }
 
 impl LoadedConfig {
@@ -438,6 +439,14 @@ impl LoadedConfig {
         }
     }
 
+    /// Returns `true` if `dotted_path` (or any array element `dotted_path[i]`) failed DPAPI decryption.
+    pub fn secret_failed(&self, dotted_path: &str) -> bool {
+        let array_prefix = format!("{dotted_path}[");
+        self.failed_secret_paths
+            .iter()
+            .any(|p| p == dotted_path || p.starts_with(&array_prefix))
+    }
+
     /// Returns deduplicated lowercase push channels, appending `windows_toast` when enabled.
     pub fn effective_channels(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -447,9 +456,7 @@ impl LoadedConfig {
                 out.push(norm);
             }
         }
-        if self.config.push.windows_toast.enabled
-            && !out.iter().any(|ch| ch == "windows_toast")
-        {
+        if self.config.push.windows_toast.enabled && !out.iter().any(|ch| ch == "windows_toast") {
             out.push("windows_toast".to_string());
         }
         out
@@ -490,7 +497,12 @@ impl LoadedConfig {
             power_threshold: m.ac_power_threshold,
             confirm_samples,
             low_confirm_samples: confirm_samples,
-            max_age_ms: m.poll_seconds.saturating_mul(3).max(30).saturating_mul(1000),
+            max_age_ms: m
+                .poll_seconds
+                .saturating_mul(3)
+                .max(30)
+                .saturating_mul(1000),
+            shutdown_max_age_ms: 30_000,
             capacity_wh: m.capacity_wh,
             low_battery_thresholds: m.low_battery_thresholds.clone(),
             auto_safe_threshold: m.auto_safe_threshold,
@@ -528,6 +540,10 @@ impl Config {
 
         migrate_legacy_toml(&mut raw);
         let (_, raw_warnings) = secrets::decrypt_toml_value(&mut raw);
+        let failed_secret_paths: Vec<String> = raw_warnings
+            .iter()
+            .map(|(field, _)| field.clone())
+            .collect();
         let secret_warnings = raw_warnings
             .into_iter()
             .map(|(field, err)| format!("{field}: {err}"))
@@ -555,6 +571,7 @@ impl Config {
             path: abs_path,
             base_dir,
             secret_warnings,
+            failed_secret_paths,
         })
     }
 
@@ -690,7 +707,7 @@ impl Config {
         let output_text = if let Some(old_text) = existing_text {
             let mut doc: toml_edit::DocumentMut = old_text.parse()?;
             if let Some(table) = cfg_val.as_table() {
-                apply_table_to_doc(doc.as_table_mut(), table);
+                apply_table_to_doc(doc.as_table_mut(), table, false);
             }
             doc.to_string()
         } else {
@@ -706,6 +723,10 @@ impl Config {
             toml::to_string_pretty(&cfg_val)?
         };
 
+        // Verify the rendered TOML parses back into a valid Config before replacing disk file.
+        let parsed_back: toml::Value = toml::from_str(&output_text)?;
+        let _: Config = parsed_back.try_into()?;
+
         atomic_write(path, output_text.as_bytes())
     }
 }
@@ -718,10 +739,11 @@ fn migrate_legacy_toml(root: &mut toml::Value) {
     };
 
     // Extract legacy [quiet_hours] values before borrowing monitor mutably.
-    let (legacy_qh_range, legacy_qh_min_soc) = match top.get("quiet_hours").and_then(|v| v.as_table()) {
-        Some(qh) => (qh.get("time_range").cloned(), qh.get("min_soc").cloned()),
-        None => (None, None),
-    };
+    let (legacy_qh_range, legacy_qh_min_soc) =
+        match top.get("quiet_hours").and_then(|v| v.as_table()) {
+            Some(qh) => (qh.get("time_range").cloned(), qh.get("min_soc").cloned()),
+            None => (None, None),
+        };
 
     // Ensure [ecoflow] migration: device_name -> device_name_match (only if absent).
     if let Some(ecoflow) = top.get_mut("ecoflow").and_then(|v| v.as_table_mut()) {
@@ -834,32 +856,51 @@ fn toml_value_to_edit_value(val: &toml::Value) -> toml_edit::Value {
 }
 
 fn apply_table_to_doc(
-    doc_table: &mut toml_edit::Table,
+    doc_table: &mut dyn toml_edit::TableLike,
     src: &toml::map::Map<String, toml::Value>,
+    is_inline: bool,
 ) {
     for (key, val) in src {
         match val {
             toml::Value::Table(sub_src) => {
-                if !doc_table.contains_key(key) {
+                if let Some(existing) = doc_table.get_mut(key) {
+                    let child_inline = is_inline || existing.as_inline_table().is_some();
+                    if let Some(sub_doc) = existing.as_table_like_mut() {
+                        apply_table_to_doc(sub_doc, sub_src, child_inline);
+                        continue;
+                    }
+                    if is_inline {
+                        *existing = toml_edit::Item::Value(toml_value_to_edit_value(val));
+                        continue;
+                    }
+                    let mut new_tbl = toml_edit::Table::new();
+                    new_tbl.set_implicit(false);
+                    *existing = toml_edit::Item::Table(new_tbl);
+                    if let Some(sub_doc) = existing.as_table_like_mut() {
+                        apply_table_to_doc(sub_doc, sub_src, false);
+                    }
+                } else if is_inline {
+                    doc_table.insert(key, toml_edit::Item::Value(toml_value_to_edit_value(val)));
+                } else {
                     let mut new_tbl = toml_edit::Table::new();
                     new_tbl.set_implicit(false);
                     doc_table.insert(key, toml_edit::Item::Table(new_tbl));
-                }
-                if let Some(sub_doc) = doc_table
-                    .get_mut(key)
-                    .and_then(|item| item.as_table_mut())
-                {
-                    apply_table_to_doc(sub_doc, sub_src);
+                    if let Some(sub_doc) = doc_table
+                        .get_mut(key)
+                        .and_then(|item| item.as_table_like_mut())
+                    {
+                        apply_table_to_doc(sub_doc, sub_src, false);
+                    }
                 }
             }
             toml::Value::Array(arr)
-                if !arr.is_empty() && arr.iter().all(|v| v.is_table()) =>
+                if !is_inline && !arr.is_empty() && arr.iter().all(|v| v.is_table()) =>
             {
                 let mut aot = toml_edit::ArrayOfTables::new();
                 for item in arr {
                     if let Some(tbl_map) = item.as_table() {
                         let mut t = toml_edit::Table::new();
-                        apply_table_to_doc(&mut t, tbl_map);
+                        apply_table_to_doc(&mut t, tbl_map, false);
                         aot.push(t);
                     }
                 }

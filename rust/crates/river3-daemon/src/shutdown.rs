@@ -3,12 +3,15 @@
 use river3_core::alerts::{Notice, NoticeKind, NoticeLevel};
 use river3_ipc::ShutdownStatus;
 use river3_storage::config::SafetyConfig;
-use river3_storage::lease::{active_deadline, clear_lease, load_lease, save_lease, ShutdownLease};
+use river3_storage::lease::{
+    active_deadline, clear_lease, lease_path_for, load_lease, save_lease, ShutdownLease,
+};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +20,8 @@ const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(25);
 const SCHEDULE_TIMEOUT: Duration = Duration::from_secs(20);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(15);
 const MIN_GRACE_SECONDS: u64 = 10;
+const MAX_PIPE_CAPTURE_BYTES: usize = 8 * 1024;
+const PIPE_JOIN_DEADLINE: Duration = Duration::from_millis(500);
 
 /// Result of executing an OS shutdown or cancel command.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,8 +65,8 @@ impl CommandRunner for OsCommandRunner {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
-        let out_handle = std::thread::spawn(move || read_pipe(stdout_pipe));
-        let err_handle = std::thread::spawn(move || read_pipe(stderr_pipe));
+        let out_rx = spawn_bounded_pipe_reader(stdout_pipe);
+        let err_rx = spawn_bounded_pipe_reader(stderr_pipe);
 
         let deadline = Instant::now() + timeout;
         let status = loop {
@@ -71,26 +76,23 @@ impl CommandRunner for OsCommandRunner {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
-                        let _ = out_handle.join();
-                        let _ = err_handle.join();
-                        return Err(format!(
-                            "command timed out after {}s",
-                            timeout.as_secs()
-                        ));
+                        let _ = out_rx.recv_timeout(PIPE_JOIN_DEADLINE);
+                        let _ = err_rx.recv_timeout(PIPE_JOIN_DEADLINE);
+                        return Err(format!("command timed out after {}s", timeout.as_secs()));
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 Err(e) => {
                     let _ = child.kill();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
+                    let _ = out_rx.recv_timeout(PIPE_JOIN_DEADLINE);
+                    let _ = err_rx.recv_timeout(PIPE_JOIN_DEADLINE);
                     return Err(format!("wait failed: {e}"));
                 }
             }
         };
 
-        let stdout = out_handle.join().unwrap_or_default();
-        let stderr = err_handle.join().unwrap_or_default();
+        let stdout = out_rx.recv_timeout(PIPE_JOIN_DEADLINE).unwrap_or_default();
+        let stderr = err_rx.recv_timeout(PIPE_JOIN_DEADLINE).unwrap_or_default();
         let combined = if !stderr.trim().is_empty() {
             stderr.trim().to_string()
         } else {
@@ -104,13 +106,34 @@ impl CommandRunner for OsCommandRunner {
     }
 }
 
-fn read_pipe<R: Read>(pipe: Option<R>) -> String {
+fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let text = read_pipe_bounded(pipe);
+        let _ = tx.send(text);
+    });
+    rx
+}
+
+fn read_pipe_bounded<R: Read>(pipe: Option<R>) -> String {
     let Some(mut reader) = pipe else {
         return String::new();
     };
-    let mut buf = Vec::new();
-    let _ = reader.read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if captured.len() < MAX_PIPE_CAPTURE_BYTES {
+                    let remaining = MAX_PIPE_CAPTURE_BYTES - captured.len();
+                    let take = n.min(remaining);
+                    captured.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&captured).into_owned()
 }
 
 fn build_os_command(program_or_shell: &str, use_shell: bool) -> Result<Command, String> {
@@ -231,9 +254,7 @@ fn with_shutdown_lock<T>(
             }
             let code = unsafe { GetLastError() };
             if code != ERROR_LOCK_VIOLATION || Instant::now() >= deadline {
-                return Err(format!(
-                    "acquire shutdown lock failed (Win32 error {code})"
-                ));
+                return Err(format!("acquire shutdown lock failed (Win32 error {code})"));
             }
             std::thread::sleep(LOCK_RETRY_INTERVAL);
         }
@@ -272,15 +293,12 @@ impl DeadlineState {
         self.owned_lease = None;
     }
 
-    fn expire_if_elapsed(&mut self, now_epoch: Option<f64>) -> bool {
-        let elapsed_mono = self
+    fn expire_if_elapsed(&mut self) -> bool {
+        // Running countdown expiry is strictly monotonic so wall-clock NTP jumps cannot drop ownership.
+        if self
             .shutdown_deadline
-            .is_some_and(|dl| Instant::now() >= dl);
-        let elapsed_epoch = match (self.deadline_epoch, now_epoch) {
-            (Some(dl), Some(now)) if now.is_finite() => now >= dl,
-            _ => false,
-        };
-        if elapsed_mono || elapsed_epoch {
+            .is_some_and(|dl| Instant::now() >= dl)
+        {
             self.clear();
             true
         } else {
@@ -336,7 +354,8 @@ impl ShutdownExecutor {
                     st.cancel_command = lease.cancel_command.clone();
                     st.cancel_shell = lease.cancel_shell;
                     st.deadline_epoch = Some(dl_epoch);
-                    st.shutdown_deadline = Some(Instant::now() + Duration::from_secs_f64(remaining));
+                    st.shutdown_deadline =
+                        Some(Instant::now() + Duration::from_secs_f64(remaining));
                     st.owned_lease = Some(lease);
                     tracing::warn!(
                         remaining_secs = remaining as u64,
@@ -367,7 +386,7 @@ impl ShutdownExecutor {
     /// Returns whether an in-memory shutdown trigger or dry-run drill is latched.
     pub fn is_latched(&self) -> bool {
         let mut st = self.lock_state();
-        st.expire_if_elapsed(Some(current_epoch_secs()));
+        st.expire_if_elapsed();
         st.latched
     }
 
@@ -380,7 +399,7 @@ impl ShutdownExecutor {
     pub fn reconcile_config(&mut self) -> Option<Notice> {
         let has_active_deadline = {
             let mut st = self.lock_state();
-            st.expire_if_elapsed(Some(current_epoch_secs()));
+            st.expire_if_elapsed();
             st.shutdown_deadline.is_some()
         };
 
@@ -410,7 +429,7 @@ impl ShutdownExecutor {
 
         {
             let mut st = self.lock_state();
-            st.expire_if_elapsed(Some(current_epoch_secs()));
+            st.expire_if_elapsed();
             if st.shutdown_deadline.is_none() {
                 st.cancel_command = configured_cancel;
                 st.cancel_shell = configured_cancel_shell;
@@ -432,7 +451,7 @@ impl ShutdownExecutor {
     ) -> Option<Notice> {
         {
             let mut st = self.lock_state();
-            st.expire_if_elapsed(Some(current_epoch_secs()));
+            st.expire_if_elapsed();
             if st.latched {
                 return None;
             }
@@ -446,6 +465,7 @@ impl ShutdownExecutor {
         } else {
             format!(r#"shutdown /s /t {grace} /c "RIVER 3 battery low ({soc:.0}%)""#)
         };
+        let display_command = redacted_command_label(use_shell, &command, grace);
 
         let mut preflight = Some(preflight);
         let outcome = with_shutdown_lock(&self.state_file, || {
@@ -456,7 +476,7 @@ impl ShutdownExecutor {
             }
 
             if self.cfg.dry_run {
-                tracing::info!(command = %command, "[DRY-RUN] simulated shutdown command");
+                tracing::info!(command = %display_command, "[DRY-RUN] simulated shutdown command");
                 let mut st = self.lock_state();
                 st.latched = true;
                 return Ok(ScheduleResult::DryRun);
@@ -478,10 +498,20 @@ impl ShutdownExecutor {
                         grace,
                         cancel_shell,
                     };
-                    if let Err(err) = save_lease(&self.state_file, &lease) {
-                        tracing::warn!(error = %err, "failed to persist shutdown lease");
-                    }
-                    let persisted = load_lease(&self.state_file).ok().flatten().unwrap_or(lease);
+                    let lease_warn = match save_lease(&self.state_file, &lease) {
+                        Ok(()) => None,
+                        Err(err) => {
+                            tracing::error!(
+                                error = %err,
+                                "failed to persist shutdown lease; retaining in-memory ownership"
+                            );
+                            Some(err.to_string())
+                        }
+                    };
+                    let persisted = match read_lease_classified(&self.state_file) {
+                        LeaseRead::Found(disk) => disk,
+                        _ => lease,
+                    };
                     let mut st = self.lock_state();
                     st.latched = true;
                     st.shutdown_deadline = Some(dl_instant);
@@ -489,7 +519,7 @@ impl ShutdownExecutor {
                     st.cancel_command = cancel_cmd;
                     st.cancel_shell = cancel_shell;
                     st.owned_lease = Some(persisted);
-                    Ok(ScheduleResult::Scheduled)
+                    Ok(ScheduleResult::Scheduled(lease_warn))
                 }
                 Ok(out) => {
                     let detail = if out.output.is_empty() {
@@ -510,26 +540,32 @@ impl ShutdownExecutor {
                 kind: NoticeKind::Shutdown,
                 level: NoticeLevel::Warning,
                 title: "⏻ 低电量关机演练".to_string(),
-                body: format!("模拟命令：{command}"),
+                body: format!("模拟命令：{display_command}"),
                 urgent: true,
             }),
-            Ok(ScheduleResult::Scheduled) => {
+            Ok(ScheduleResult::Scheduled(lease_warn)) => {
                 self.apply_error.clear();
-                tracing::warn!(grace, command = %command, "OS shutdown scheduled");
+                tracing::warn!(grace, command = %display_command, "OS shutdown scheduled");
+                let mut body = format!(
+                    "剩余电量：{soc:.0}%（阈值 {}%）\n已发出关机命令：{display_command}\n倒计时：{grace} 秒\n想取消：在电脑上执行 river3 cancel-shutdown（或 shutdown /a）\n提示：电脑将在电池耗尽前平稳关机，避免硬断电丢失工作数据。",
+                    self.cfg.shutdown_at_soc
+                );
+                if let Some(warn) = lease_warn {
+                    body.push_str(&format!(
+                        "\n⚠️ 警告：关机倒计时状态写入磁盘失败（{warn}），已保留内存倒计时控制权。"
+                    ));
+                }
                 Some(Notice {
                     scope: scope.to_string(),
                     kind: NoticeKind::Shutdown,
                     level: NoticeLevel::Error,
                     title: format!("⏻ 电量低，{grace} 秒后自动关机"),
-                    body: format!(
-                        "剩余电量：{soc:.0}%（阈值 {}%）\n已发出关机命令：{command}\n倒计时：{grace} 秒\n想取消：在电脑上执行 river3 cancel-shutdown（或 shutdown /a）\n提示：电脑将在电池耗尽前平稳关机，避免硬断电丢失工作数据。",
-                        self.cfg.shutdown_at_soc
-                    ),
+                    body,
                     urgent: true,
                 })
             }
             Ok(ScheduleResult::Failed(info)) | Err(info) => {
-                tracing::error!(error = %info, command = %command, "OS shutdown execution failed");
+                tracing::error!(error = %info, command = %display_command, "OS shutdown execution failed");
                 Some(Notice {
                     scope: scope.to_string(),
                     kind: NoticeKind::Shutdown,
@@ -549,18 +585,16 @@ impl ShutdownExecutor {
     pub fn trigger_manual_drill(&self, soc: Option<f64>, scope: &str) -> Notice {
         let grace = self.effective_grace();
         let display_soc = soc.unwrap_or(self.cfg.shutdown_at_soc);
-        let custom_cmd = self.cfg.command.trim();
-        let command = if !custom_cmd.is_empty() {
-            custom_cmd.replace("{seconds}", &grace.to_string())
-        } else {
-            format!(r#"shutdown /s /t {grace} /c "RIVER 3 battery low ({display_soc:.0}%)""#)
-        };
+        let use_shell = !self.cfg.command.trim().is_empty();
+        let native_cmd =
+            format!(r#"shutdown /s /t {grace} /c "RIVER 3 battery low ({display_soc:.0}%)""#);
+        let display_command = redacted_command_label(use_shell, &native_cmd, grace);
         Notice {
             scope: scope.to_string(),
             kind: NoticeKind::Shutdown,
             level: NoticeLevel::Warning,
             title: "⏻ 低电量关机演练".to_string(),
-            body: format!("模拟命令：{command}"),
+            body: format!("模拟命令：{display_command}"),
             urgent: true,
         }
     }
@@ -585,22 +619,37 @@ impl ShutdownExecutor {
         let dl = deadline?;
 
         let result = with_shutdown_lock(&self.state_file, || {
-            let disk_lease = load_lease(&self.state_file).ok().flatten();
-            if owned_lease.is_none() || disk_lease.as_ref() != owned_lease.as_ref() {
-                let mut st = self.lock_state();
-                st.clear();
-                return Ok(CancelResult::AlreadyCleared);
+            match read_lease_classified(&self.state_file) {
+                LeaseRead::Missing => {
+                    let mut st = self.lock_state();
+                    st.clear();
+                    return Ok(CancelResult::AlreadyCleared);
+                }
+                LeaseRead::Found(disk_lease) => {
+                    if owned_lease.as_ref() != Some(&disk_lease) {
+                        let mut st = self.lock_state();
+                        st.clear();
+                        return Ok(CancelResult::AlreadyCleared);
+                    }
+                }
+                LeaseRead::IoError(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "unreadable shutdown lease during cancel; retaining ownership and attempting OS cancel"
+                    );
+                }
             }
 
             if Instant::now() < dl {
                 let trimmed_cancel = cancel_cmd.trim();
                 if trimmed_cancel.is_empty() {
-                    return Ok(CancelResult::Failed(
-                        "原关机记录没有取消命令".to_string(),
-                    ));
+                    return Ok(CancelResult::Failed("原关机记录没有取消命令".to_string()));
                 }
 
-                match self.runner.run(trimmed_cancel, cancel_shell, CANCEL_TIMEOUT) {
+                match self
+                    .runner
+                    .run(trimmed_cancel, cancel_shell, CANCEL_TIMEOUT)
+                {
                     Ok(out) if is_cancel_success(trimmed_cancel, cancel_shell, out.exit_code) => {
                         let mut st = self.lock_state();
                         st.clear();
@@ -652,13 +701,15 @@ impl ShutdownExecutor {
         }
     }
 
-    /// Returns current `ShutdownStatus`, clearing any expired in-memory deadline cleanly.
-    pub fn status(&self, now_epoch: f64) -> ShutdownStatus {
+    /// Returns current `ShutdownStatus`, expiring only on monotonic elapsed deadline.
+    pub fn status(&self, _now_epoch: f64) -> ShutdownStatus {
         let mut st = self.lock_state();
-        st.expire_if_elapsed(Some(now_epoch));
-        let active_deadline_epoch = st
-            .deadline_epoch
-            .filter(|dl| dl.is_finite() && now_epoch.is_finite() && now_epoch < *dl);
+        st.expire_if_elapsed();
+        let active_deadline_epoch = if st.shutdown_deadline.is_some() {
+            st.deadline_epoch.filter(|dl| dl.is_finite())
+        } else {
+            None
+        };
         ShutdownStatus {
             armed: self.cfg.auto_shutdown,
             dry_run: self.cfg.dry_run,
@@ -707,11 +758,37 @@ pub fn cancel_shutdown_manual(
     })
 }
 
+enum LeaseRead {
+    Missing,
+    Found(ShutdownLease),
+    IoError(String),
+}
+
+fn read_lease_classified(state_file: &Path) -> LeaseRead {
+    let path = lease_path_for(state_file);
+    match fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<ShutdownLease>(&bytes) {
+            Ok(lease) => LeaseRead::Found(lease),
+            Err(err) => LeaseRead::IoError(format!("corrupt shutdown lease JSON: {err}")),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => LeaseRead::Missing,
+        Err(err) => LeaseRead::IoError(err.to_string()),
+    }
+}
+
 enum ScheduleResult {
     Aborted,
     DryRun,
-    Scheduled,
+    Scheduled(Option<String>),
     Failed(String),
+}
+
+fn redacted_command_label(use_shell: bool, native_cmd: &str, grace: u64) -> String {
+    if use_shell {
+        format!("custom shutdown command ({grace}s)")
+    } else {
+        native_cmd.to_string()
+    }
 }
 
 enum CancelResult {

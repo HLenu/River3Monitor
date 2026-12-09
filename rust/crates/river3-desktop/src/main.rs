@@ -18,18 +18,19 @@ use eframe::egui::{self, Align, Layout, RichText, Stroke, ViewportCommand};
 use river3_core::grid::Grid;
 use river3_ipc::{
     BleDeviceInfo, DaemonStatus, DoctorReport, EventRecord, HistoryPoint, HistoryResponse,
-    IpcPayload, IpcRequest, NotifyAuditRecord, PushEvent,
+    IpcPayload, IpcRequest, NotifyAuditRecord,
 };
 use river3_storage::Config;
 
-use ipc_client::{IpcClient, Purpose, Update};
+use ipc_client::{CommandResult, IpcClient, Purpose, LOG_LIMIT};
 use pages::settings::BleSort;
 use theme::{Palette, ThemeMode};
 use tray::{TrayAction, TrayController};
 
 const TITLE: &str = "River3Monitor V3";
 const TREND_WINDOWS: [(&str, f64); 3] = [("15m", 0.25), ("1h", 1.0), ("24h", 24.0)];
-const HISTORY_WINDOWS: [(&str, f64); 4] = [("6h", 6.0), ("12h", 12.0), ("24h", 24.0), ("7d", 168.0)];
+const HISTORY_WINDOWS: [(&str, f64); 4] =
+    [("6h", 6.0), ("12h", 12.0), ("24h", 24.0), ("7d", 168.0)];
 const EVENT_LIMIT: usize = 500;
 const AUDIT_LIMIT: usize = 100;
 
@@ -48,7 +49,8 @@ fn config_path(explicit: Option<PathBuf>) -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     explicit.map_or_else(
         || {
-            std::env::current_exe().ok()
+            std::env::current_exe()
+                .ok()
                 .map(|path| path.with_file_name("config.toml"))
                 .filter(|path| path.is_file())
                 .unwrap_or_else(|| cwd.join("config.toml"))
@@ -71,11 +73,34 @@ fn main() -> eframe::Result<()> {
                 height: 32,
             }),
         dithering: false,
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        multisampling: 0,
+        vsync: true,
         ..Default::default()
     };
-    eframe::run_native(TITLE, options, Box::new(move |cc| {
-        Ok(Box::new(Desktop::new(&cc.egui_ctx, path, args.minimized, args.minibar)))
-    }))
+    eframe::run_native(
+        TITLE,
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(Desktop::new(
+                &cc.egui_ctx,
+                path,
+                args.minimized,
+                args.minibar,
+            )))
+        }),
+    )
+}
+
+#[cfg(windows)]
+fn trim_working_set() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle that needs no closing.
+    unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,7 +185,14 @@ impl Desktop {
     fn new(ctx: &egui::Context, path: PathBuf, minimized: bool, minibar: bool) -> Self {
         theme::install_system_fonts(ctx);
         let dark = ThemeMode::Auto.is_dark(ctx);
-        theme::apply_theme(ctx, if dark { &Palette::DARK } else { &Palette::LIGHT });
+        theme::apply_theme(
+            ctx,
+            if dark {
+                &Palette::DARK
+            } else {
+                &Palette::LIGHT
+            },
+        );
         let (tray, message) = match TrayController::new(ctx) {
             Ok(tray) => (Some(tray), None),
             Err(error) => (None, Some((true, error))),
@@ -168,7 +200,12 @@ impl Desktop {
         let visible = !minimized || tray.is_none();
         let client = IpcClient::new(path.clone(), ctx.clone());
         Self {
-            client, path, tray, visible, message, dark,
+            client,
+            path,
+            tray,
+            visible,
+            message,
+            dark,
             config: Config::default(),
             config_ready: false,
             file_pending: false,
@@ -242,12 +279,23 @@ impl Desktop {
     }
 
     fn primary_id(&self) -> Option<String> {
-        self.status.as_ref().map(|s| s.primary.device_id.clone()).filter(|id| !id.is_empty())
+        self.status
+            .as_ref()
+            .map(|s| s.primary.device_id.clone())
+            .filter(|id| !id.is_empty())
     }
 
     fn query_history(&mut self, purpose: Purpose, hours: f64, max_points: usize, quiet: bool) {
         let device_id = self.primary_id();
-        self.query(purpose, IpcRequest::QueryHistory { device_id, hours, max_points }, quiet);
+        self.query(
+            purpose,
+            IpcRequest::QueryHistory {
+                device_id,
+                hours,
+                max_points,
+            },
+            quiet,
+        );
     }
 
     fn refresh_dashboard(&mut self) {
@@ -260,7 +308,12 @@ impl Desktop {
     }
 
     fn refresh_trend(&mut self, quiet: bool) {
-        self.query_history(Purpose::Trend(self.trend_window, self.data_generation), TREND_WINDOWS[self.trend_window].1, 360, quiet);
+        self.query_history(
+            Purpose::Trend(self.trend_window, self.data_generation),
+            TREND_WINDOWS[self.trend_window].1,
+            360,
+            quiet,
+        );
     }
 
     fn refresh_uptime(&mut self, quiet: bool, now: f64) {
@@ -269,7 +322,14 @@ impl Desktop {
     }
 
     fn refresh_events(&mut self, quiet: bool) {
-        self.query(Purpose::Events, IpcRequest::QueryEvents { device_id: None, limit: EVENT_LIMIT }, quiet);
+        self.query(
+            Purpose::Events,
+            IpcRequest::QueryEvents {
+                device_id: None,
+                limit: EVENT_LIMIT,
+            },
+            quiet,
+        );
     }
 
     fn refresh_history(&mut self) {
@@ -278,11 +338,20 @@ impl Desktop {
     }
 
     fn refresh_history_data(&mut self, quiet: bool) {
-        self.query_history(Purpose::History(self.history_window, self.data_generation), HISTORY_WINDOWS[self.history_window].1, 600, quiet);
+        self.query_history(
+            Purpose::History(self.history_window, self.data_generation),
+            HISTORY_WINDOWS[self.history_window].1,
+            600,
+            quiet,
+        );
     }
 
     fn refresh_audit(&mut self) {
-        self.query(Purpose::Audit, IpcRequest::QueryNotifyAudit { limit: AUDIT_LIMIT }, false);
+        self.query(
+            Purpose::Audit,
+            IpcRequest::QueryNotifyAudit { limit: AUDIT_LIMIT },
+            false,
+        );
     }
 
     fn set_trend_window(&mut self, index: usize) {
@@ -323,25 +392,37 @@ impl Desktop {
         if self.stop_pending {
             return;
         }
-        let purpose = if exit { Purpose::StopAndExit } else { Purpose::Stop };
+        let purpose = if exit {
+            Purpose::StopAndExit
+        } else {
+            Purpose::Stop
+        };
         self.stop_pending = self.rpc(purpose, IpcRequest::StopDaemon);
     }
 
     fn run_doctor(&mut self, fix: bool) {
         if self.connected && !self.doctor_pending {
-            self.doctor_pending = self.rpc(Purpose::Doctor, IpcRequest::RunDoctor { fix, notify: false });
+            self.doctor_pending = self.rpc(
+                Purpose::Doctor,
+                IpcRequest::RunDoctor { fix, notify: false },
+            );
         }
     }
 
     fn can_cancel(&self, now: f64) -> bool {
-        self.connected && !self.cancelling && self.status.as_ref().is_some_and(|status| {
-            status.shutdown.cancel_available && widgets::active_deadline(&status.shutdown, now).is_some()
-        })
+        self.connected
+            && !self.cancelling
+            && self.status.as_ref().is_some_and(|status| {
+                status.shutdown.cancel_available
+                    && widgets::active_deadline(&status.shutdown, now).is_some()
+            })
     }
 
     fn cancel_shutdown(&mut self, now: f64) {
         if self.can_cancel(now)
-            && !self.last_cancel.is_some_and(|last| last.elapsed() < Duration::from_millis(550))
+            && !self
+                .last_cancel
+                .is_some_and(|last| last.elapsed() < Duration::from_millis(550))
         {
             self.cancelling = self.rpc(Purpose::Cancel, IpcRequest::CancelShutdown);
             self.last_cancel = Some(Instant::now());
@@ -349,8 +430,18 @@ impl Desktop {
     }
 
     fn save_button(&mut self, ui: &mut egui::Ui) {
-        let label = if self.file_pending { "正在处理…" } else { "保存并重载" };
-        if ui.add_enabled(self.config_ready && !self.file_pending, egui::Button::new(label)).clicked() {
+        let label = if self.file_pending {
+            "正在处理…"
+        } else {
+            "保存并重载"
+        };
+        if ui
+            .add_enabled(
+                self.config_ready && !self.file_pending,
+                egui::Button::new(label),
+            )
+            .clicked()
+        {
             match self.client.save(self.config.clone()) {
                 Ok(()) => self.file_pending = true,
                 Err(error) => self.tell(Err(error)),
@@ -366,32 +457,37 @@ impl Desktop {
     }
 
     fn export_history(&mut self) {
-        let result = self.client.export(self.primary_id(), HISTORY_WINDOWS[self.history_window].1);
+        let result = self
+            .client
+            .export(self.primary_id(), HISTORY_WINDOWS[self.history_window].1);
         match result {
             Ok(()) => self.tell(Ok("正在导出历史…".into())),
             Err(error) => self.tell(Err(error)),
         }
     }
 
-    fn update_connection(&mut self, connected: bool, now: f64) {
-        self.connected = connected;
-        if connected {
-            self.refresh_trend(true);
-            self.refresh_uptime(true, now);
-            self.refresh_events(true);
-            if self.page == Page::History {
-                self.refresh_history_data(true);
-            }
-            if self.page == Page::Notify {
-                self.query(Purpose::Audit, IpcRequest::QueryNotifyAudit { limit: AUDIT_LIMIT }, true);
-            }
+    fn on_connected(&mut self, now: f64) {
+        self.connected = true;
+        self.refresh_trend(true);
+        self.refresh_uptime(true, now);
+        self.refresh_events(true);
+        if self.page == Page::History {
+            self.refresh_history_data(true);
+        }
+        if self.page == Page::Notify {
+            self.query(
+                Purpose::Audit,
+                IpcRequest::QueryNotifyAudit { limit: AUDIT_LIMIT },
+                true,
+            );
         }
     }
 
     fn set_status(&mut self, status: Box<DaemonStatus>, now: f64) {
         let primary = &status.primary;
         let previous = self.status.as_ref();
-        let device_changed = !previous.is_some_and(|previous| previous.primary.device_id == primary.device_id);
+        let device_changed =
+            !previous.is_some_and(|previous| previous.primary.device_id == primary.device_id);
         let grid_changed = previous.is_some_and(|previous| previous.primary.grid != primary.grid);
         if device_changed {
             self.data_generation = self.data_generation.wrapping_add(1);
@@ -403,15 +499,23 @@ impl Desktop {
         }
         if let Some(sample) = primary.sample_at_ms {
             let sample = (status.pid, primary.source_generation, sample);
-            if self.trend_last_sample != Some(sample) && primary.fresh && primary.ts_epoch.is_finite() {
+            if self.trend_last_sample != Some(sample)
+                && primary.fresh
+                && primary.ts_epoch.is_finite()
+            {
                 let span = TREND_WINDOWS[self.trend_window].1 * 3600.0;
                 let min_spacing = span / 360.0;
                 let point = HistoryPoint {
-                    ts_epoch: primary.ts_epoch, soc: primary.soc, out_w: primary.out_w,
-                    in_w: primary.in_w, grid: primary.grid,
+                    ts_epoch: primary.ts_epoch,
+                    soc: primary.soc,
+                    out_w: primary.out_w,
+                    in_w: primary.in_w,
+                    grid: primary.grid,
                 };
                 let bucket = |point: &HistoryPoint| (point.ts_epoch / min_spacing).floor();
-                let index = self.trend_points.partition_point(|old| bucket(old) < bucket(&point));
+                let index = self
+                    .trend_points
+                    .partition_point(|old| bucket(old) < bucket(&point));
                 match self.trend_points.get_mut(index) {
                     Some(old) if bucket(old) == bucket(&point) => {
                         if old.ts_epoch <= point.ts_epoch {
@@ -420,10 +524,14 @@ impl Desktop {
                     }
                     _ => self.trend_points.insert(index, point),
                 }
-                let first_live = self.trend_points.partition_point(|point| point.ts_epoch < now - span);
+                let first_live = self
+                    .trend_points
+                    .partition_point(|point| point.ts_epoch < now - span);
                 if first_live != 0 {
                     self.trend_points.drain(..first_live);
-                    self.trend_selected = self.trend_selected.map(|idx| idx.saturating_sub(first_live));
+                    self.trend_selected = self
+                        .trend_selected
+                        .map(|idx| idx.saturating_sub(first_live));
                 }
                 self.trend_last_sample = Some(sample);
             }
@@ -436,34 +544,13 @@ impl Desktop {
                     self.refresh_history_data(true);
                 }
             }
-            if device_changed || grid_changed || (self.visible && self.page == Page::Dashboard && now - self.last_uptime_query >= 1800.0) {
+            if device_changed
+                || grid_changed
+                || (self.visible
+                    && self.page == Page::Dashboard
+                    && now - self.last_uptime_query >= 1800.0)
+            {
                 self.refresh_uptime(true, now);
-            }
-        }
-    }
-
-    fn process_push(&mut self, push: PushEvent, now: f64) {
-        match push {
-            PushEvent::StatusUpdate(status) => self.set_status(status, now),
-            PushEvent::DeviceEvent(event) => merge_records(&mut self.events, [event], EVENT_LIMIT, |event| (event.ts_epoch, event.id)),
-            PushEvent::NotifyResult(result) => merge_records(&mut self.audit, [result], AUDIT_LIMIT, |result| (result.ts_epoch, result.id)),
-            PushEvent::LogLine { ts_epoch, level, target, message } => {
-                if self.logs.len() >= 2000 {
-                    self.logs.pop_front();
-                }
-                let time = widgets::local_time(ts_epoch, "%H:%M:%S");
-                let message = message.replace(['\r', '\n'], " ");
-                self.logs.push_back(LogEntry {
-                    text: format!("{time}  {level:<5}  {target}  {message}"),
-                    level,
-                });
-            }
-            PushEvent::ConfigReloaded { ok, error } => {
-                if !ok {
-                    self.tell(Err(error.unwrap_or_else(|| "后台配置重载失败".into())));
-                } else if !self.file_pending {
-                    self.tell(Ok("后台配置已重载".into()));
-                }
             }
         }
     }
@@ -494,10 +581,16 @@ impl Desktop {
             }
         };
         match (purpose, payload) {
-            (Purpose::Refresh, IpcPayload::Status(status)) => self.set_status(Box::new(status), now),
-            (Purpose::Trend(index, _), IpcPayload::History(mut history)) if index == self.trend_window => {
+            (Purpose::Refresh, IpcPayload::Status(status)) => {
+                self.set_status(Box::new(status), now)
+            }
+            (Purpose::Trend(index, _), IpcPayload::History(mut history))
+                if index == self.trend_window =>
+            {
                 if let Some(last) = history.points.last() {
-                    let updates = self.trend_points.partition_point(|point| point.ts_epoch <= last.ts_epoch);
+                    let updates = self
+                        .trend_points
+                        .partition_point(|point| point.ts_epoch <= last.ts_epoch);
                     history.points.extend(self.trend_points.drain(updates..));
                 } else {
                     history.points.append(&mut self.trend_points);
@@ -505,22 +598,47 @@ impl Desktop {
                 self.trend_points = history.points;
                 self.trend_selected = None;
             }
-            (Purpose::History(index, _), IpcPayload::History(history)) if index == self.history_window => {
+            (Purpose::History(index, _), IpcPayload::History(history))
+                if index == self.history_window =>
+            {
                 self.history = Some(history);
             }
             (Purpose::Trend(..) | Purpose::History(..), IpcPayload::History(_)) => {}
             (Purpose::Uptime(_), IpcPayload::History(history)) => self.uptime = Some(history),
             (Purpose::Events, IpcPayload::Events(events)) => {
-                merge_records(&mut self.events, events, EVENT_LIMIT, |event| (event.ts_epoch, event.id));
+                merge_records(&mut self.events, events, EVENT_LIMIT, |event| {
+                    (event.ts_epoch, event.id)
+                });
             }
-            (Purpose::Audit, IpcPayload::NotifyAudit(audit)) => {
-                merge_records(&mut self.audit, audit, AUDIT_LIMIT, |result| (result.ts_epoch, result.id));
+            (Purpose::Audit | Purpose::Notify, IpcPayload::NotifyAudit(audit)) => {
+                if purpose == Purpose::Notify {
+                    let sent = !audit.is_empty()
+                        && audit.iter().all(|record| {
+                            record.success
+                                && record
+                                    .results
+                                    .iter()
+                                    .all(|delivery| delivery.status == "ok")
+                        });
+                    self.tell(if sent {
+                        Ok("测试通知发送成功".into())
+                    } else {
+                        Err("测试通知部分/全部失败".into())
+                    });
+                }
+                merge_records(&mut self.audit, audit, AUDIT_LIMIT, |record| {
+                    (record.ts_epoch, record.id)
+                });
             }
             (Purpose::Scan, IpcPayload::BleScan(devices)) => self.ble_devices = devices,
             (Purpose::Doctor, IpcPayload::Doctor(report)) => self.doctor = Some(report),
             (Purpose::StopAndExit, IpcPayload::Ack { .. }) => self.force_exit = true,
             (purpose, IpcPayload::Ack { message }) => {
-                if matches!(purpose, Purpose::Cancel | Purpose::Drill | Purpose::SwitchSource) && self.connected {
+                if matches!(
+                    purpose,
+                    Purpose::Cancel | Purpose::Drill | Purpose::SwitchSource
+                ) && self.connected
+                {
                     self.query(Purpose::Refresh, IpcRequest::GetStatus, true);
                 }
                 if !message.is_empty() {
@@ -533,24 +651,80 @@ impl Desktop {
     }
 
     fn drain_updates(&mut self, now: f64) {
-        while let Ok(update) = self.client.updates.try_recv() {
-            match update {
-                Update::Config(config, warnings) => {
+        let inbox = self.client.drain();
+        if !inbox.connected {
+            self.connected = false;
+        }
+        if let Some(config) = inbox.config {
+            match config {
+                Ok((config, warnings)) => {
                     self.config = *config;
                     self.config_ready = true;
                     self.secret_warnings = warnings;
                     if !self.mini_overridden {
                         self.mini_visible = self.config.ui.mini_bar;
                     }
-                    if !self.connected {
+                    if !inbox.connected {
                         self.refresh_events(true);
                     }
                 }
-                Update::ConfigError(error) => self.config_error = Some(error),
-                Update::Connected(connected) => self.update_connection(connected, now),
-                Update::Push(push) => self.process_push(push, now),
-                Update::Reply(purpose, result) => self.process_reply(purpose, *result, now),
-                Update::Saved(result) => {
+                Err(error) => self.config_error = Some(error),
+            }
+        }
+        if let Some(status) = inbox.latest_status {
+            self.set_status(Box::new(status), now);
+        }
+        if inbox.connected && inbox.reconnected {
+            self.on_connected(now);
+        }
+        if !inbox.device_events.is_empty() {
+            merge_records(
+                &mut self.events,
+                inbox.device_events,
+                EVENT_LIMIT,
+                |event| (event.ts_epoch, event.id),
+            );
+        }
+        if !inbox.notify_audits.is_empty() {
+            merge_records(
+                &mut self.audit,
+                inbox.notify_audits,
+                AUDIT_LIMIT,
+                |record| (record.ts_epoch, record.id),
+            );
+        }
+        let overflow = (self.logs.len() + inbox.log_lines.len()).saturating_sub(LOG_LIMIT);
+        if overflow != 0 {
+            drop(self.logs.drain(..overflow));
+        }
+        self.logs.extend(inbox.log_lines.into_iter().map(|line| {
+            let ipc_client::LogEntry {
+                ts_epoch,
+                level,
+                target,
+                message,
+            } = line;
+            let time = widgets::local_time(ts_epoch, "%H:%M:%S");
+            let message = message.replace(['\r', '\n'], " ");
+            LogEntry {
+                text: format!("{time}  {level:<5}  {target}  {message}"),
+                level,
+            }
+        }));
+        if let Some((ok, error)) = inbox.config_reloaded {
+            if !ok {
+                self.tell(Err(error.unwrap_or_else(|| "后台配置重载失败".into())));
+            } else if !self.file_pending {
+                self.tell(Ok("后台配置已重载".into()));
+            }
+        }
+        if let Some(error) = inbox.background_error {
+            self.tell(Err(error));
+        }
+        for reply in inbox.rpc_results {
+            match reply.result {
+                CommandResult::Reply(purpose, result) => self.process_reply(purpose, *result, now),
+                CommandResult::Saved(result) => {
                     self.file_pending = false;
                     self.tell(match result {
                         Ok(None) => Ok("配置已保存并重载".into()),
@@ -558,11 +732,11 @@ impl Desktop {
                         Err(error) => Err(error),
                     });
                 }
-                Update::Encrypted(result) => {
+                CommandResult::Encrypted(result) => {
                     self.file_pending = false;
                     self.tell(result);
                 }
-                Update::Message(result) => self.tell(result),
+                CommandResult::Message(result) => self.tell(result),
             }
         }
     }
@@ -604,12 +778,24 @@ impl Desktop {
             || format!("{TITLE} · 等待后台守护"),
             |status| {
                 let primary = &status.primary;
-                let state = if !self.connected { "守护已断开" }
-                    else if primary.offline { "设备离线" } else { "监控中" };
-                let grid = if self.connected { primary.grid } else { Grid::Unknown };
-                format!("{TITLE} · {state}  电量 {}  负载 {}  供电: {}",
+                let state = if !self.connected {
+                    "守护已断开"
+                } else if primary.offline {
+                    "设备离线"
+                } else {
+                    "监控中"
+                };
+                let grid = if self.connected {
+                    primary.grid
+                } else {
+                    Grid::Unknown
+                };
+                format!(
+                    "{TITLE} · {state}  电量 {}  负载 {}  供电: {}",
                     widgets::value(primary.soc, 0, "%"),
-                    widgets::value(primary.out_w, 0, "W"), grid.zh_text())
+                    widgets::value(primary.out_w, 0, "W"),
+                    grid.zh_text()
+                )
             },
         );
         if title != self.title {
@@ -620,17 +806,29 @@ impl Desktop {
 
     fn sidebar(&mut self, ctx: &egui::Context, palette: &Palette) {
         let width = if self.collapsed { 52.0 } else { 192.0 };
-        egui::SidePanel::left("navigation").exact_width(width).resizable(false)
-            .frame(egui::Frame::new().fill(palette.panel).stroke(Stroke::new(1.0_f32, palette.border))
-                .inner_margin(egui::Margin::symmetric(9, 12)))
+        egui::SidePanel::left("navigation")
+            .exact_width(width)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.panel)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .inner_margin(egui::Margin::symmetric(9, 12)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if !self.collapsed {
                         ui.label(widgets::mono("RIVER 3", 18.0, palette.text_primary).strong());
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button(if self.collapsed { "›" } else { "‹" })
-                            .on_hover_text(if self.collapsed { "展开导航" } else { "收起导航" }).clicked()
+                        if ui
+                            .small_button(if self.collapsed { "›" } else { "‹" })
+                            .on_hover_text(if self.collapsed {
+                                "展开导航"
+                            } else {
+                                "收起导航"
+                            })
+                            .clicked()
                         {
                             self.collapsed = !self.collapsed;
                         }
@@ -641,12 +839,27 @@ impl Desktop {
                     self.nav_button(ui, page, palette);
                 }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    let (text, color) = if self.connected { ("● 守护在线", palette.green) }
-                        else { ("● 守护离线", palette.amber) };
-                    ui.label(RichText::new(if self.collapsed { "●" } else { text }).size(12.0).color(color))
-                        .on_hover_text(text);
-                    let (mode, short) = if self.dark { ("浅色", "☼") } else { ("深色", "☾") };
-                    if ui.small_button(if self.collapsed { short } else { mode }).on_hover_text(mode).clicked() {
+                    let (text, color) = if self.connected {
+                        ("● 守护在线", palette.green)
+                    } else {
+                        ("● 守护离线", palette.amber)
+                    };
+                    ui.label(
+                        RichText::new(if self.collapsed { "●" } else { text })
+                            .size(12.0)
+                            .color(color),
+                    )
+                    .on_hover_text(text);
+                    let (mode, short) = if self.dark {
+                        ("浅色", "☼")
+                    } else {
+                        ("深色", "☾")
+                    };
+                    if ui
+                        .small_button(if self.collapsed { short } else { mode })
+                        .on_hover_text(mode)
+                        .clicked()
+                    {
                         self.config.ui.theme = if self.dark { "light" } else { "dark" }.into();
                     }
                     ui.separator();
@@ -657,60 +870,88 @@ impl Desktop {
 
     fn nav_button(&mut self, ui: &mut egui::Ui, page: Page, palette: &Palette) {
         let (symbol, label) = page.nav();
-        let text = if self.collapsed { symbol.into() } else { format!("{symbol}   {label}") };
+        let text = if self.collapsed {
+            symbol.into()
+        } else {
+            format!("{symbol}   {label}")
+        };
         let selected = self.page == page;
-        let color = if selected { palette.blue } else { palette.text_secondary };
+        let color = if selected {
+            palette.blue
+        } else {
+            palette.text_secondary
+        };
         let button = egui::Button::new(RichText::new(text).color(color))
-            .selected(selected).frame(selected);
-        if ui.add_sized([ui.available_width(), 34.0], button).on_hover_text(label).clicked() {
+            .selected(selected)
+            .frame(selected);
+        if ui
+            .add_sized([ui.available_width(), 34.0], button)
+            .on_hover_text(label)
+            .clicked()
+        {
             self.navigate(page);
         }
     }
 
     fn content(&mut self, ctx: &egui::Context, palette: &Palette, now: f64) {
         self.sidebar(ctx, palette);
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(palette.canvas)
-            .inner_margin(egui::Margin::same(18))).show(ctx, |ui| {
-            let cancel = self.status.as_ref().is_some_and(|status| {
-                let mut clicked = false;
-                let mut shutdown = status.shutdown.clone();
-                shutdown.cancel_available &= self.connected;
-                widgets::shutdown_banner(ui, palette, &shutdown, now, self.cancelling, || clicked = true);
-                clicked
-            });
-            if cancel {
-                self.cancel_shutdown(now);
-            }
-            if let Some(error) = &self.config_error {
-                ui.label(RichText::new(error).color(palette.red));
-            }
-            if !self.secret_warnings.is_empty() {
-                ui.collapsing(RichText::new("配置凭据读取警告").color(palette.amber), |ui| {
-                    for warning in &self.secret_warnings {
-                        ui.label(warning);
-                    }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.canvas)
+                    .inner_margin(egui::Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                let cancel = self.status.as_ref().is_some_and(|status| {
+                    let mut clicked = false;
+                    let mut shutdown = status.shutdown.clone();
+                    shutdown.cancel_available &= self.connected;
+                    widgets::shutdown_banner(ui, palette, &shutdown, now, self.cancelling, || {
+                        clicked = true
+                    });
+                    clicked
                 });
-            }
-            let mut dismiss = false;
-            if let Some((error, message)) = &self.message {
-                ui.horizontal(|ui| {
-                    dismiss = ui.small_button("×").on_hover_text("关闭消息").clicked();
-                    ui.label(RichText::new(message).color(if *error { palette.red } else { palette.text_secondary }));
-                });
-            }
-            if dismiss {
-                self.message = None;
-            }
-            egui::ScrollArea::vertical().id_salt(self.page as u8).auto_shrink([false, false]).show(ui, |ui| {
-                match self.page {
-                    Page::Dashboard => pages::dashboard::show(ui, self, palette, now),
-                    Page::History => pages::history::show(ui, self, palette, now),
-                    Page::Power => pages::power::show(ui, self, palette, now),
-                    Page::Notify => pages::notify::show(ui, self, palette),
-                    Page::Settings => pages::settings::show(ui, self, palette),
+                if cancel {
+                    self.cancel_shutdown(now);
                 }
+                if let Some(error) = &self.config_error {
+                    ui.label(RichText::new(error).color(palette.red));
+                }
+                if !self.secret_warnings.is_empty() {
+                    ui.collapsing(
+                        RichText::new("配置凭据读取警告").color(palette.amber),
+                        |ui| {
+                            for warning in &self.secret_warnings {
+                                ui.label(warning);
+                            }
+                        },
+                    );
+                }
+                let mut dismiss = false;
+                if let Some((error, message)) = &self.message {
+                    ui.horizontal(|ui| {
+                        dismiss = ui.small_button("×").on_hover_text("关闭消息").clicked();
+                        ui.label(RichText::new(message).color(if *error {
+                            palette.red
+                        } else {
+                            palette.text_secondary
+                        }));
+                    });
+                }
+                if dismiss {
+                    self.message = None;
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt(self.page as u8)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.page {
+                        Page::Dashboard => pages::dashboard::show(ui, self, palette, now),
+                        Page::History => pages::history::show(ui, self, palette, now),
+                        Page::Power => pages::power::show(ui, self, palette, now),
+                        Page::Notify => pages::notify::show(ui, self, palette),
+                        Page::Settings => pages::settings::show(ui, self, palette),
+                    });
             });
-        });
     }
 }
 
@@ -731,13 +972,19 @@ impl eframe::App for Desktop {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 self.visible = false;
+                #[cfg(windows)]
+                trim_working_set();
             } else {
                 return;
             }
         }
 
         let dark = ThemeMode::parse(&self.config.ui.theme).is_dark(ctx);
-        let palette = if dark { &Palette::DARK } else { &Palette::LIGHT };
+        let palette = if dark {
+            &Palette::DARK
+        } else {
+            &Palette::LIGHT
+        };
         if dark != self.dark {
             theme::apply_theme(ctx, palette);
             self.dark = dark;
@@ -745,7 +992,13 @@ impl eframe::App for Desktop {
         self.update_title(ctx);
         let can_cancel = self.can_cancel(now);
         if let Some(tray) = &mut self.tray {
-            tray.update(self.status.as_deref(), self.connected, self.mini_visible, can_cancel, now);
+            tray.update(
+                self.status.as_deref(),
+                self.connected,
+                self.mini_visible,
+                can_cancel,
+                now,
+            );
         }
 
         if self.visible {
@@ -760,7 +1013,10 @@ impl eframe::App for Desktop {
                 self.mini_overridden = true;
                 self.mini_visible = false;
                 self.config.ui.mini_bar = false;
-                ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("river3_minibar"), ViewportCommand::Close);
+                ctx.send_viewport_cmd_to(
+                    egui::ViewportId::from_hash_of("river3_minibar"),
+                    ViewportCommand::Close,
+                );
             }
         }
         if let Some(status) = &self.status {
@@ -768,7 +1024,9 @@ impl eframe::App for Desktop {
                 let remaining = deadline - now;
                 let next_tick = remaining - (remaining.ceil() - 1.0);
                 ctx.request_repaint_after(Duration::from_secs_f64(next_tick.clamp(0.01, 1.0)));
-            } else if self.visible && self.page == Page::Dashboard && status.primary.sample_at_ms.is_some()
+            } else if self.visible
+                && self.page == Page::Dashboard
+                && status.primary.sample_at_ms.is_some()
                 && ctx.input(|input| input.viewport().minimized != Some(true))
             {
                 ctx.request_repaint_after(Duration::from_secs(1));
@@ -777,7 +1035,11 @@ impl eframe::App for Desktop {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        let canvas = if self.dark { Palette::DARK.canvas } else { Palette::LIGHT.canvas };
+        let canvas = if self.dark {
+            Palette::DARK.canvas
+        } else {
+            Palette::LIGHT.canvas
+        };
         canvas.to_normalized_gamma_f32()
     }
 }

@@ -1,11 +1,11 @@
 use river3_core::alerts::{Notice, NoticeKind, NoticeLevel};
-use river3_notify::{
-    classify_http_status, sanitize_url_scheme, send_test_notify_with_backend,
-    validate_receipt, BoxFuture, ChannelResult, DeliveryBackend, DeliveryOutcome,
-    DispatcherConfig, HttpChannelSender, NotificationDispatcher,
-};
 #[cfg(not(windows))]
 use river3_notify::show_windows_toast;
+use river3_notify::{
+    classify_http_status, sanitize_url_scheme, send_test_notify_with_backend, validate_receipt,
+    BoxFuture, ChannelResult, DeliveryBackend, DeliveryOutcome, DispatcherConfig,
+    HttpChannelSender, NotificationDispatcher,
+};
 use river3_storage::config::PushConfig;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -285,9 +285,18 @@ fn receipt_validation_all_channels() {
 
 #[test]
 fn http_status_and_channel_result_semantics() {
-    assert_eq!(classify_http_status(429).0, DeliveryOutcome::FailedRetryable);
-    assert_eq!(classify_http_status(500).0, DeliveryOutcome::FailedRetryable);
-    assert_eq!(classify_http_status(503).0, DeliveryOutcome::FailedRetryable);
+    assert_eq!(
+        classify_http_status(429).0,
+        DeliveryOutcome::FailedRetryable
+    );
+    assert_eq!(
+        classify_http_status(500).0,
+        DeliveryOutcome::FailedRetryable
+    );
+    assert_eq!(
+        classify_http_status(503).0,
+        DeliveryOutcome::FailedRetryable
+    );
     assert_eq!(classify_http_status(400).0, DeliveryOutcome::FailedTerminal);
     assert_eq!(classify_http_status(401).0, DeliveryOutcome::FailedTerminal);
     assert_eq!(classify_http_status(404).0, DeliveryOutcome::FailedTerminal);
@@ -398,15 +407,9 @@ async fn test_notify_helper_targets_specific_or_all_channels() {
     assert_eq!(rec_single.results.len(), 1);
     assert_eq!(rec_single.results[0].channel, "wecom");
 
-    let rec_all = send_test_notify_with_backend(
-        &backend,
-        &cfg,
-        &effective,
-        None,
-        "Test Title",
-        "Test Body",
-    )
-    .await;
+    let rec_all =
+        send_test_notify_with_backend(&backend, &cfg, &effective, None, "Test Title", "Test Body")
+            .await;
     assert_eq!(rec_all.results.len(), 2);
 }
 
@@ -436,19 +439,55 @@ async fn dispatcher_urgent_priority_and_eviction_at_capacity() {
     );
 
     // Job 1 starts executing and blocks on gate.
-    assert!(disp.submit(make_notice("d1", NoticeKind::Startup, "normal-1", "b1", false)));
+    assert!(disp.submit(make_notice(
+        "d1",
+        NoticeKind::Startup,
+        "normal-1",
+        "b1",
+        false
+    )));
     in_flight.acquire().await.unwrap().forget();
 
     // Job 2 fills capacity (1 in-flight + 1 queued = 2).
-    assert!(disp.submit(make_notice("d1", NoticeKind::Digest, "normal-2", "b2", false)));
+    assert!(disp.submit(make_notice(
+        "d1",
+        NoticeKind::Digest,
+        "normal-2",
+        "b2",
+        false
+    )));
     // Normal job 3 is rejected at capacity.
-    assert!(!disp.submit(make_notice("d1", NoticeKind::Startup, "normal-3", "b3", false)));
+    assert!(!disp.submit(make_notice(
+        "d1",
+        NoticeKind::Startup,
+        "normal-3",
+        "b3",
+        false
+    )));
     // Urgent job evicts queued normal-2.
-    assert!(disp.submit(make_notice("d1", NoticeKind::Shutdown, "urgent-1", "u1", true)));
+    assert!(disp.submit(make_notice(
+        "d1",
+        NoticeKind::Shutdown,
+        "urgent-1",
+        "u1",
+        true
+    )));
     // Second urgent job uses the +1 urgent reserve (now active = 3 == capacity + reserve).
-    assert!(disp.submit(make_notice("d1", NoticeKind::Outage, "urgent-2", "u2", true)));
+    assert!(disp.submit(make_notice(
+        "d1",
+        NoticeKind::Outage,
+        "urgent-2",
+        "u2",
+        true
+    )));
     // Third urgent job exceeds capacity + urgent_reserve.
-    assert!(!disp.submit(make_notice("d1", NoticeKind::Outage, "urgent-3", "u3", true)));
+    assert!(!disp.submit(make_notice(
+        "d1",
+        NoticeKind::Outage,
+        "urgent-3",
+        "u3",
+        true
+    )));
 
     gate.add_permits(3);
     disp.shutdown(Duration::from_secs(2)).await;
@@ -473,19 +512,49 @@ async fn dispatcher_dedup_and_per_device_throttle() {
     );
 
     // Same scope+kind+title within cooldown -> throttled on second call even if body differs.
-    assert!(disp.submit(make_notice("devA", NoticeKind::LowBattery, "低电量", "30%", false)));
+    assert!(disp.submit(make_notice(
+        "devA",
+        NoticeKind::LowBattery,
+        "低电量",
+        "30%",
+        false
+    )));
     tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(disp.submit(make_notice("devA", NoticeKind::LowBattery, "低电量", "29%", false)));
+    assert!(disp.submit(make_notice(
+        "devA",
+        NoticeKind::LowBattery,
+        "低电量",
+        "29%",
+        false
+    )));
 
     // Different scope ("devB") with same kind+title -> NOT throttled (per-device scoped!).
-    assert!(disp.submit(make_notice("devB", NoticeKind::LowBattery, "低电量", "30%", false)));
+    assert!(disp.submit(make_notice(
+        "devB",
+        NoticeKind::LowBattery,
+        "低电量",
+        "30%",
+        false
+    )));
 
     // Urgent bypasses throttle cooldown even for same scope+kind+title.
-    assert!(disp.submit(make_notice("devA", NoticeKind::LowBattery, "低电量", "10%", true)));
+    assert!(disp.submit(make_notice(
+        "devA",
+        NoticeKind::LowBattery,
+        "低电量",
+        "10%",
+        true
+    )));
 
     // After cooldown expires, normal notice on devA goes through again.
     tokio::time::sleep(Duration::from_millis(130)).await;
-    assert!(disp.submit(make_notice("devA", NoticeKind::LowBattery, "低电量", "25%", false)));
+    assert!(disp.submit(make_notice(
+        "devA",
+        NoticeKind::LowBattery,
+        "低电量",
+        "25%",
+        false
+    )));
 
     disp.shutdown(Duration::from_secs(2)).await;
 
@@ -542,7 +611,13 @@ async fn dispatcher_retries_only_failed_retryable_channels() {
     );
     let mut rx = disp.subscribe_audits();
 
-    assert!(disp.submit(make_notice("dev1", NoticeKind::Outage, "Outage", "Body", false)));
+    assert!(disp.submit(make_notice(
+        "dev1",
+        NoticeKind::Outage,
+        "Outage",
+        "Body",
+        false
+    )));
 
     wait_until(|| disp.active_count() == 0, Duration::from_secs(2)).await;
     disp.shutdown(Duration::from_secs(1)).await;
@@ -552,7 +627,11 @@ async fn dispatcher_retries_only_failed_retryable_channels() {
     assert_eq!(count_for("ok_ch"), 1, "already-ok channel must not retry");
     assert_eq!(count_for("term_ch"), 1, "terminal failure must not retry");
     assert_eq!(count_for("tout_ch"), 1, "ambiguous timeout must not retry");
-    assert_eq!(count_for("retry_ch"), 3, "retryable channel should run 3 attempts");
+    assert_eq!(
+        count_for("retry_ch"),
+        3,
+        "retryable channel should run 3 attempts"
+    );
 
     let audits = disp.recent_audits();
     assert_eq!(audits.len(), 3);
@@ -565,10 +644,7 @@ async fn dispatcher_retries_only_failed_retryable_channels() {
 #[tokio::test]
 async fn dispatcher_recovery_cancels_obsolete_retries_per_scope() {
     let backend = Arc::new(MockBackend::new());
-    backend.set_sequence(
-        "wecom",
-        vec![ChannelResult::retryable("wecom", "HTTP 503")],
-    );
+    backend.set_sequence("wecom", vec![ChannelResult::retryable("wecom", "HTTP 503")]);
 
     let cfg = DispatcherConfig {
         max_attempts: 3,
@@ -584,15 +660,39 @@ async fn dispatcher_recovery_cancels_obsolete_retries_per_scope() {
         None,
     );
 
-    assert!(disp.submit(make_notice("dev1", NoticeKind::Outage, "dev1 outage", "b", false)));
-    assert!(disp.submit(make_notice("dev1", NoticeKind::LowBattery, "dev1 low", "b", false)));
-    assert!(disp.submit(make_notice("dev2", NoticeKind::Outage, "dev2 outage", "b", false)));
+    assert!(disp.submit(make_notice(
+        "dev1",
+        NoticeKind::Outage,
+        "dev1 outage",
+        "b",
+        false
+    )));
+    assert!(disp.submit(make_notice(
+        "dev1",
+        NoticeKind::LowBattery,
+        "dev1 low",
+        "b",
+        false
+    )));
+    assert!(disp.submit(make_notice(
+        "dev2",
+        NoticeKind::Outage,
+        "dev2 outage",
+        "b",
+        false
+    )));
 
     wait_until(|| backend.calls().len() == 3, Duration::from_secs(1)).await;
 
     // Recovery on dev1 cancels dev1 outage & low_battery retries, NOT dev2 outage retry.
     backend.set_sequence("wecom", vec![ChannelResult::ok("wecom", "ok")]);
-    assert!(disp.submit(make_notice("dev1", NoticeKind::Recovery, "dev1 recovered", "ok", false)));
+    assert!(disp.submit(make_notice(
+        "dev1",
+        NoticeKind::Recovery,
+        "dev1 recovered",
+        "ok",
+        false
+    )));
 
     // Wait for dev1 recovery + dev2 outage attempt 2 to complete.
     wait_until(|| disp.active_count() == 0, Duration::from_secs(2)).await;
@@ -632,10 +732,7 @@ async fn dispatcher_recovery_cancels_obsolete_retries_per_scope() {
 #[tokio::test]
 async fn dispatcher_hot_config_update_and_graceful_shutdown() {
     let backend = Arc::new(MockBackend::new());
-    backend.set_sequence(
-        "ch1",
-        vec![ChannelResult::retryable("ch1", "HTTP 503")],
-    );
+    backend.set_sequence("ch1", vec![ChannelResult::retryable("ch1", "HTTP 503")]);
 
     let cfg = DispatcherConfig {
         max_attempts: 3,
@@ -698,4 +795,56 @@ async fn dispatcher_shutdown_timeout_aborts_hung_delivery() {
     let start = tokio::time::Instant::now();
     disp.shutdown(Duration::from_millis(40)).await;
     assert!(start.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn dispatcher_retry_intersects_with_updated_effective_channels() {
+    let backend = Arc::new(MockBackend::new());
+    backend.set_sequence("ch1", vec![ChannelResult::retryable("ch1", "HTTP 503")]);
+    backend.set_sequence(
+        "ch2",
+        vec![
+            ChannelResult::retryable("ch2", "HTTP 503"),
+            ChannelResult::retryable("ch2", "HTTP 503"),
+        ],
+    );
+
+    let cfg = DispatcherConfig {
+        max_attempts: 3,
+        retry_delay: Duration::from_millis(90),
+        throttle_cooldown: Duration::ZERO,
+        ..DispatcherConfig::default()
+    };
+    let disp = NotificationDispatcher::with_backend(
+        PushConfig::default(),
+        vec!["ch1".into(), "ch2".into()],
+        cfg,
+        Arc::clone(&backend) as Arc<dyn DeliveryBackend>,
+        None,
+    );
+
+    assert!(disp.submit(make_notice(
+        "d1",
+        NoticeKind::Outage,
+        "retry-filter",
+        "b",
+        false
+    )));
+
+    // Wait for attempt 1 across ch1 and ch2 to finish.
+    wait_until(|| backend.calls().len() == 2, Duration::from_secs(1)).await;
+
+    // Remove ch1 before attempt 2 runs -> attempt 2 must only contact ch2.
+    disp.update_config(PushConfig::default(), vec!["ch2".into()]);
+    wait_until(|| backend.calls().len() == 3, Duration::from_secs(1)).await;
+
+    // Remove ch2 too before attempt 3 runs -> attempt 3 must drop cleanly with zero calls.
+    disp.update_config(PushConfig::default(), vec!["ch3".into()]);
+    wait_until(|| disp.active_count() == 0, Duration::from_secs(1)).await;
+    disp.shutdown(Duration::from_secs(1)).await;
+
+    let calls = backend.calls();
+    assert_eq!(calls.iter().filter(|c| c.channel == "ch1").count(), 1);
+    assert_eq!(calls.iter().filter(|c| c.channel == "ch2").count(), 2);
+    assert_eq!(calls.iter().filter(|c| c.channel == "ch3").count(), 0);
 }

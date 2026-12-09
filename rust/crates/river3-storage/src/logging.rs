@@ -155,7 +155,16 @@ impl RotatingInner {
         }
         let backup = RotatingFileWriter::backup_path(&self.path);
         let _ = fs::remove_file(&backup);
-        fs::rename(&self.path, &backup)?;
+        match fs::rename(&self.path, &backup) {
+            Ok(()) => {
+                // Reset size immediately so a subsequent open failure never retries renaming a moved file.
+                self.current_bytes = 0;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.current_bytes = 0;
+            }
+            Err(err) => return Err(err),
+        }
         let new_file = OpenOptions::new()
             .create(true)
             .write(true)
@@ -240,7 +249,9 @@ impl Visit for MessageVisitor {
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         if field.name() == "message" {
             self.message = format!("{value:?}");
-            if self.message.starts_with('"') && self.message.ends_with('"') && self.message.len() >= 2
+            if self.message.starts_with('"')
+                && self.message.ends_with('"')
+                && self.message.len() >= 2
             {
                 self.message = self.message[1..self.message.len() - 1].to_string();
             }
@@ -294,8 +305,8 @@ pub fn init_logging_with_stream(
     stream: LogStream,
 ) -> Result<(), StorageError> {
     let default_level = if verbose { "debug" } else { "info" };
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(default_level));
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
 
     let file_writer = match log_file {
         Some(path) => Some(RotatingFileWriter::open_default(path)?),

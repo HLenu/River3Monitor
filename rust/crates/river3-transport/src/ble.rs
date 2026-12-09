@@ -1,6 +1,9 @@
 use std::{
     cmp::Reverse,
+    fs,
     future::Future,
+    io::{self, Write},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -131,10 +134,12 @@ async fn scan_target(
 ) -> Result<Peripheral, TransportError> {
     if let Some(address) = address {
         let peripherals = scan(adapter, SCAN_TIME, session_end(stopping, deadline)).await?;
-        if let Some(device) = peripherals
-            .into_iter()
-            .find(|peripheral| peripheral.address().to_string().eq_ignore_ascii_case(address))
-        {
+        if let Some(device) = peripherals.into_iter().find(|peripheral| {
+            peripheral
+                .address()
+                .to_string()
+                .eq_ignore_ascii_case(address)
+        }) {
             return Ok(device);
         }
     }
@@ -245,7 +250,11 @@ async fn run_session(
     let mut deadline = setup_deadline;
 
     loop {
-        let operation = if session.is_some() { "BLE telemetry" } else { "BLE authentication" };
+        let operation = if session.is_some() {
+            "BLE telemetry"
+        } else {
+            "BLE authentication"
+        };
         if time::Instant::now() >= deadline {
             return Err(TransportError::Timeout(operation));
         }
@@ -258,7 +267,11 @@ async fn run_session(
         }
 
         for frame in frames.feed(&notification.value) {
-            let Frame::Encrypted { frame_type, payload } = frame else {
+            let Frame::Encrypted {
+                frame_type,
+                payload,
+            } = frame
+            else {
                 continue;
             };
             if let Some(session) = &session {
@@ -283,7 +296,10 @@ async fn run_session(
                     .map_err(|_| TransportError::Protocol("BLE handshake"))?;
                 let packet = match action {
                     HandshakeAction::Send(packet) => packet,
-                    HandshakeAction::Authenticated { session: established, time_sync_packet } => {
+                    HandshakeAction::Authenticated {
+                        session: established,
+                        time_sync_packet,
+                    } => {
                         observe(SessionEvent::Authenticated);
                         deadline = time::Instant::now() + TELEMETRY_TIMEOUT;
                         session = Some(established);
@@ -316,7 +332,11 @@ fn target<'a>(
     }
     let address = address.map(str::trim).filter(|value| !value.is_empty());
     let prefix = name_prefix.trim();
-    let prefix = if prefix.is_empty() { DEFAULT_NAME } else { prefix };
+    let prefix = if prefix.is_empty() {
+        DEFAULT_NAME
+    } else {
+        prefix
+    };
     Ok((address, prefix))
 }
 
@@ -375,6 +395,43 @@ impl State {
     }
 }
 
+fn cached_user_id(path: &Path) -> Result<Option<String>, TransportError> {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let id = text.trim();
+            Ok((valid_identifier(id) && !id.eq_ignore_ascii_case("auto")).then(|| id.to_owned()))
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(io_error("read BLE user ID cache", e)),
+    }
+}
+
+fn cache_user_id(path: &Path, id: &str) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .expect("BLE user ID cache has a state directory");
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".ble_user_id.{}.tmp", Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let written = file.write_all(id.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
 pub struct BleSource {
     state: Arc<Mutex<State>>,
     worker: Worker,
@@ -387,13 +444,29 @@ impl BleSource {
         timeout: Duration,
         origin: Instant,
     ) -> Result<Self, TransportError> {
+        Self::start_with_cache_dir(config, ecoflow, timeout, origin, Path::new("."))
+    }
+
+    pub fn start_with_cache_dir(
+        config: &BleConfig,
+        ecoflow: &EcoflowConfig,
+        timeout: Duration,
+        origin: Instant,
+        base_dir: &Path,
+    ) -> Result<Self, TransportError> {
+        let cache_path = base_dir.join("state/ble_user_id.txt");
         let (address, prefix) = target(Some(&config.address), &config.name, &ecoflow.device_sn)?;
         let user_id = config.user_id.trim();
         let user_id = if user_id.is_empty() || user_id.eq_ignore_ascii_case("auto") {
-            if ecoflow.app_email.trim().is_empty() || ecoflow.app_password.is_empty() {
-                return Err(TransportError::Config("App credentials are required for BLE user ID"));
+            let cached = cached_user_id(&cache_path)?;
+            if cached.is_none()
+                && (ecoflow.app_email.trim().is_empty() || ecoflow.app_password.is_empty())
+            {
+                return Err(TransportError::Config(
+                    "App credentials are required for BLE user ID",
+                ));
             }
-            None
+            cached
         } else if valid_identifier(user_id) {
             Some(user_id.to_owned())
         } else {
@@ -404,6 +477,7 @@ impl BleSource {
             address: address.map(str::to_owned),
             prefix: prefix.to_owned(),
             user_id,
+            cache_path,
             ecoflow: ecoflow.clone(),
             timeout,
             origin,
@@ -420,7 +494,9 @@ impl BleSource {
     pub fn read_latest(&self, now_ms: u64, max_age_ms: u64) -> Option<SourceReading> {
         let mut state = lock(&self.state);
         let generation = state.generation;
-        let mut reading = state.cache.reading(Source::Ble, generation, now_ms, max_age_ms)?;
+        let mut reading = state
+            .cache
+            .reading(Source::Ble, generation, now_ms, max_age_ms)?;
         state.history.drain_into(&mut reading, now_ms, max_age_ms);
         Some(reading)
     }
@@ -434,6 +510,7 @@ struct BleWorker {
     address: Option<String>,
     prefix: String,
     user_id: Option<String>,
+    cache_path: PathBuf,
     ecoflow: EcoflowConfig,
     timeout: Duration,
     origin: Instant,
@@ -448,7 +525,12 @@ impl BleWorker {
                 biased;
                 () = cancelled(&mut stopping) => return,
                 result = fetch_user_id(&self.ecoflow, self.timeout) => match result {
-                    Ok(user_id) => self.user_id = Some(user_id),
+                    Ok(user_id) => {
+                        if let Err(error) = cache_user_id(&self.cache_path, &user_id) {
+                            tracing::warn!(%error, "Could not persist BLE user ID");
+                        }
+                        self.user_id = Some(user_id);
+                    }
                     Err(error) => tracing::warn!(%error, "BLE user ID lookup failed"),
                 }
             }
@@ -463,7 +545,9 @@ impl BleWorker {
         let mut backoff = RETRY_MIN;
         loop {
             let mut authenticated = false;
-            let result = self.attempt(user_id, &mut authenticated, &mut stopping).await;
+            let result = self
+                .attempt(user_id, &mut authenticated, &mut stopping)
+                .await;
             if let Err(error) = result {
                 tracing::debug!(%error, "BLE session ended");
             }
@@ -493,8 +577,14 @@ impl BleWorker {
                 result.map_err(|_| TransportError::Timeout("BLE adapter"))??
             }
         };
-        let peripheral =
-            scan_target(&adapter, self.address.as_deref(), &self.prefix, deadline, stopping).await?;
+        let peripheral = scan_target(
+            &adapter,
+            self.address.as_deref(),
+            &self.prefix,
+            deadline,
+            stopping,
+        )
+        .await?;
         let result = tokio::select! {
             biased;
             () = cancelled(stopping) => Ok(()),
@@ -517,5 +607,23 @@ impl BleWorker {
         lock(&self.state).reset();
         disconnect(&peripheral).await;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_user_id_replaces_invalid_cache() {
+        let dir = std::env::temp_dir().join(format!("river3-id-{}", Uuid::new_v4()));
+        let path = dir.join("state/ble_user_id.txt");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, [0xff]).unwrap();
+        assert_eq!(cached_user_id(&path).unwrap(), None);
+        cache_user_id(&path, "user-123").unwrap();
+        assert_eq!(cached_user_id(&path).unwrap().as_deref(), Some("user-123"));
+        assert_eq!(fs::read_dir(dir.join("state")).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

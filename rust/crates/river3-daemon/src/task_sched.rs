@@ -129,7 +129,10 @@ pub fn encode_utf16le_bom(xml: &str) -> Vec<u8> {
 }
 
 fn resolve_task_name(task_name: Option<&str>) -> Result<&str, String> {
-    let name = task_name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_TASK_NAME);
+    let name = task_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_TASK_NAME);
     if name.chars().any(|c| c.is_control()) {
         return Err("task name contains invalid control characters".to_string());
     }
@@ -150,16 +153,15 @@ pub fn install_autostart(
         static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
         let abs_exe = std::fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
-        let abs_cfg = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+        let abs_cfg =
+            std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
         let user_id = current_windows_user();
         let xml = build_task_xml(&abs_exe, &abs_cfg, &user_id);
         let payload = encode_utf16le_bom(&xml);
 
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = std::env::temp_dir().join(format!(
-            "river3-task-{}-{seq}.xml",
-            std::process::id()
-        ));
+        let tmp_path =
+            std::env::temp_dir().join(format!("river3-task-{}-{seq}.xml", std::process::id()));
         std::fs::write(&tmp_path, &payload)
             .map_err(|e| format!("failed to write temporary task XML: {e}"))?;
 

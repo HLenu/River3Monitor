@@ -7,7 +7,11 @@ mod replay;
 mod storage;
 mod telemetry;
 
-use std::{path::{Path, PathBuf}, process::ExitCode, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
 
 use anyhow::{ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -18,7 +22,13 @@ use river3_transport::heartbeat::send_heartbeat_loop;
 #[derive(Parser)]
 #[command(name = "river3", version, about = "River3Monitor V3")]
 struct Cli {
-    #[arg(short, long, global = true, value_name = "PATH", default_value = "config.toml")]
+    #[arg(
+        short,
+        long,
+        global = true,
+        value_name = "PATH",
+        default_value = "config.toml"
+    )]
     config: PathBuf,
     #[command(subcommand)]
     command: Command,
@@ -168,7 +178,9 @@ async fn execute(cli: Cli) -> Result<()> {
         Command::Run(args) => foreground(cli.config, &args).await,
         // Task Scheduler invokes the registered image as `daemon --config ...`.
         Command::Daemon { action: None } => foreground(cli.config, &RunArgs::default()).await,
-        Command::Daemon { action: Some(action) } => lifecycle::daemon(path, action).await,
+        Command::Daemon {
+            action: Some(action),
+        } => lifecycle::daemon(path, action).await,
         Command::Status { json } => lifecycle::status(path, json).await,
         Command::Watch => ipc::watch(path).await,
         Command::Probe { ble: true, .. } => {
@@ -176,36 +188,84 @@ async fn execute(cli: Cli) -> Result<()> {
             telemetry::scan(8, false, Some(&loaded.resolve_path("state/ble_scan.json"))).await
         }
         Command::Probe { no_notify, .. } => telemetry::probe(&load_config(path)?, no_notify).await,
-        Command::Ble { action: BleAction::Scan { timeout, json } } => {
-            telemetry::scan(timeout, json, None).await
-        }
-        Command::Ble { action: BleAction::Read { sn, address, name, seconds } } => {
+        Command::Ble {
+            action: BleAction::Scan { timeout, json },
+        } => telemetry::scan(timeout, json, None).await,
+        Command::Ble {
+            action:
+                BleAction::Read {
+                    sn,
+                    address,
+                    name,
+                    seconds,
+                },
+        } => {
             let loaded = load_config(path)?;
-            telemetry::read_ble(&loaded, sn.as_deref(), address.as_deref(), Some(&name), seconds)
-                .await
+            telemetry::read_ble(
+                &loaded,
+                sn.as_deref(),
+                address.as_deref(),
+                Some(&name),
+                seconds,
+            )
+            .await
         }
         Command::CancelShutdown => lifecycle::cancel(path).await,
         Command::Drill => lifecycle::drill(path).await,
         Command::TestNotify { channel } => {
             let loaded = load_config(path)?;
-            ensure!(channel.as_deref().map_or(true, |name| !name.trim().is_empty()), "--channel must not be blank");
-            ensure!(telemetry::notify(&loaded, channel.as_deref(), "River3Monitor test",
-                "Test notification from River3Monitor V3.").await, "no notification was delivered");
+            ensure!(
+                channel
+                    .as_deref()
+                    .map_or(true, |name| !name.trim().is_empty()),
+                "--channel must not be blank"
+            );
+            ensure!(
+                telemetry::notify(
+                    &loaded,
+                    channel.as_deref(),
+                    "River3Monitor test",
+                    "Test notification from River3Monitor V3."
+                )
+                .await,
+                "no notification was delivered"
+            );
             Ok(())
         }
-        Command::History { hours, device, export, json } => {
-            storage::history(&load_config(path)?, hours, device.as_deref(), export.as_deref(), json)
-        }
-        Command::Doctor { fix, no_notify, json } => {
+        Command::History {
+            hours,
+            device,
+            export,
+            json,
+        } => storage::history(
+            &load_config(path)?,
+            hours,
+            device.as_deref(),
+            export.as_deref(),
+            json,
+        ),
+        Command::Doctor {
+            fix,
+            no_notify,
+            json,
+        } => {
             let loaded = load_config(path)?;
             let report = river3_daemon::doctor::run_doctor(&loaded, fix, !no_notify).await;
             if json {
                 print_json(&serde_json::to_value(&report)?)?;
             } else {
                 for check in &report.checks {
-                    println!("{:<5}  {:<24} {}", check.status.to_ascii_uppercase(), check.name, check.detail);
+                    println!(
+                        "{:<5}  {:<24} {}",
+                        check.status.to_ascii_uppercase(),
+                        check.name,
+                        check.detail
+                    );
                 }
-                println!("{} OK  {} WARN  {} FAIL", report.passed, report.warned, report.failed);
+                println!(
+                    "{} OK  {} WARN  {} FAIL",
+                    report.passed, report.warned, report.failed
+                );
             }
             ensure!(report.failed == 0, "{} doctor checks failed", report.failed);
             Ok(())
@@ -217,9 +277,13 @@ async fn execute(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Migrate => storage::migrate(&load_config(path)?),
-        Command::HeartbeatSend { host, port, seconds, interval, token } => {
-            heartbeat_send(&host, port, seconds, interval, &token).await
-        }
+        Command::HeartbeatSend {
+            host,
+            port,
+            seconds,
+            interval,
+            token,
+        } => heartbeat_send(&host, port, seconds, interval, &token).await,
         Command::Replay { simulate_shutdown } => replay::run(false, simulate_shutdown),
         Command::ReplayFrames => replay::run(true, false),
         Command::Selftest => diagnostics::selftest(),
@@ -238,12 +302,27 @@ async fn foreground(config_path: PathBuf, args: &RunArgs) -> Result<()> {
     .await
 }
 
-async fn heartbeat_send(host: &str, port: u16, seconds: u64, interval: f64, token: &str) -> Result<()> {
+async fn heartbeat_send(
+    host: &str,
+    port: u16,
+    seconds: u64,
+    interval: f64,
+    token: &str,
+) -> Result<()> {
     let interval = Duration::try_from_secs_f64(interval).context("invalid heartbeat interval")?;
     ensure!(!interval.is_zero(), "heartbeat interval must be positive");
-    let target = tokio::net::lookup_host((host, port)).await?.next().context("host resolved to no addresses")?;
+    let target = tokio::net::lookup_host((host, port))
+        .await?
+        .next()
+        .context("host resolved to no addresses")?;
     let (stop, receiver) = tokio::sync::watch::channel(false);
-    let send = send_heartbeat_loop(target, Some(token), interval, Duration::from_secs(seconds), receiver);
+    let send = send_heartbeat_loop(
+        target,
+        Some(token),
+        interval,
+        Duration::from_secs(seconds),
+        receiver,
+    );
     tokio::pin!(send);
     let count = tokio::select! {
         result = &mut send => result?,

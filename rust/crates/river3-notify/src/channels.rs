@@ -139,7 +139,12 @@ impl HttpChannelSender {
         Self::try_new().unwrap_or_else(|_| Client::new().into())
     }
 
-    pub async fn send_one(&self, cfg: &PushConfig, channel: &str, notice: &Notice) -> ChannelResult {
+    pub async fn send_one(
+        &self,
+        cfg: &PushConfig,
+        channel: &str,
+        notice: &Notice,
+    ) -> ChannelResult {
         let norm = channel.trim().to_ascii_lowercase();
         let ch = norm.as_str();
         match ch {
@@ -184,9 +189,10 @@ impl HttpChannelSender {
         match tokio::task::spawn_blocking(move || toast::show_windows_toast(&title, &body)).await {
             Ok(Ok(())) => ChannelResult::ok("windows_toast", "ok"),
             Ok(Err(err)) => ChannelResult::terminal("windows_toast", err),
-            Err(err) => {
-                ChannelResult::terminal("windows_toast", format!("Windows Toast task failed: {err}"))
-            }
+            Err(err) => ChannelResult::terminal(
+                "windows_toast",
+                format!("Windows Toast task failed: {err}"),
+            ),
         }
     }
 
@@ -467,8 +473,10 @@ impl HttpChannelSender {
             .timeout(Some(SMTP_TIMEOUT));
 
         if !username.is_empty() {
-            transport_builder = transport_builder
-                .credentials(Credentials::new(username.to_string(), smtp.password.clone()));
+            transport_builder = transport_builder.credentials(Credentials::new(
+                username.to_string(),
+                smtp.password.clone(),
+            ));
         }
 
         let mailer = transport_builder.build::<Tokio1Executor>();
@@ -561,7 +569,10 @@ impl HttpChannelSender {
         let sanitized = sanitize_url_scheme(raw_url);
         let Some((scheme_raw, rest)) = raw_url.split_once("://") else {
             tracing::warn!(target_scheme = %sanitized, "invalid apprise URL without scheme");
-            return ChannelResult::terminal("apprise", format!("REJECTED: invalid apprise URL {sanitized}"));
+            return ChannelResult::terminal(
+                "apprise",
+                format!("REJECTED: invalid apprise URL {sanitized}"),
+            );
         };
         let scheme = scheme_raw.trim().to_ascii_lowercase();
 
@@ -734,9 +745,15 @@ impl DeliveryBackend for HttpChannelSender {
 /// Classifies an HTTP non-2xx status code into `FailedRetryable` (429 / 5xx) or `FailedTerminal`.
 pub fn classify_http_status(status: u16) -> (DeliveryOutcome, String) {
     if status == 429 || (500..600).contains(&status) {
-        (DeliveryOutcome::FailedRetryable, format!("REJECTED: HTTP {status}"))
+        (
+            DeliveryOutcome::FailedRetryable,
+            format!("REJECTED: HTTP {status}"),
+        )
     } else {
-        (DeliveryOutcome::FailedTerminal, format!("REJECTED: HTTP {status}"))
+        (
+            DeliveryOutcome::FailedTerminal,
+            format!("REJECTED: HTTP {status}"),
+        )
     }
 }
 
@@ -910,16 +927,12 @@ pub fn validate_receipt(channel: &str, body: &str) -> (DeliveryOutcome, String) 
                     );
                 }
             }
-            if map
-                .get("status")
-                .and_then(Value::as_str)
-                .is_some_and(|s| {
-                    matches!(
-                        s.to_ascii_lowercase().as_str(),
-                        "error" | "failed" | "failure" | "rejected"
-                    )
-                })
-            {
+            if map.get("status").and_then(Value::as_str).is_some_and(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "error" | "failed" | "failure" | "rejected"
+                )
+            }) {
                 return (
                     DeliveryOutcome::FailedTerminal,
                     "REJECTED: status indicates failure".to_string(),
@@ -1140,7 +1153,10 @@ fn parse_apprise_tgram(rest: &str) -> Option<TelegramConfig> {
         Some((p, q)) => (p, Some(q)),
         None => (rest, None),
     };
-    let mut parts = path_part.trim_matches('/').split('/').filter(|s| !s.is_empty());
+    let mut parts = path_part
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty());
     let bot_token = parts.next()?.trim();
     let mut chat_id = parts.next().map(str::trim).unwrap_or_default().to_string();
 
@@ -1224,8 +1240,15 @@ pub async fn send_test_notify(
     body: &str,
 ) -> NotifyAuditRecord {
     let sender = HttpChannelSender::new();
-    send_test_notify_with_backend(&sender, cfg, effective_channels, specific_channel, title, body)
-        .await
+    send_test_notify_with_backend(
+        &sender,
+        cfg,
+        effective_channels,
+        specific_channel,
+        title,
+        body,
+    )
+    .await
 }
 
 /// Sends a test notification using a custom [`DeliveryBackend`] (useful for tests).

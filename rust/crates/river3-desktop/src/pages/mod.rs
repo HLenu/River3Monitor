@@ -7,7 +7,10 @@ pub mod settings;
 use eframe::egui::{self, DragValue, RichText, TextEdit, Ui};
 use river3_ipc::EventRecord;
 
-use crate::{theme::Palette, widgets::{card, mono}};
+use crate::{
+    theme::Palette,
+    widgets::{card, mono},
+};
 
 pub fn heading(ui: &mut Ui, title: &str) {
     ui.label(RichText::new(title).size(25.0).strong());
@@ -25,7 +28,11 @@ pub fn section(ui: &mut Ui, palette: &Palette, title: &str, contents: impl FnOnc
 pub fn text_field(ui: &mut Ui, name: &str, value: &mut String, secret: bool) {
     ui.horizontal(|ui| {
         ui.add_sized([125.0, 24.0], egui::Label::new(name));
-        ui.add(TextEdit::singleline(value).password(secret).desired_width(285.0));
+        ui.add(
+            TextEdit::singleline(value)
+                .password(secret)
+                .desired_width(285.0),
+        );
     });
 }
 
@@ -45,13 +52,15 @@ pub fn number<T: egui::emath::Numeric>(
 pub fn choice(ui: &mut Ui, label: &str, value: &mut String, options: &[&str]) {
     ui.horizontal(|ui| {
         ui.add_sized([125.0, 24.0], egui::Label::new(label));
-        egui::ComboBox::from_id_salt(label).selected_text(value.as_str()).show_ui(ui, |ui| {
-            for &option in options {
-                if ui.selectable_label(value == option, option).clicked() {
-                    *value = option.into();
+        egui::ComboBox::from_id_salt(label)
+            .selected_text(value.as_str())
+            .show_ui(ui, |ui| {
+                for &option in options {
+                    if ui.selectable_label(value == option, option).clicked() {
+                        *value = option.into();
+                    }
                 }
-            }
-        });
+            });
     });
 }
 
@@ -62,7 +71,11 @@ pub fn string_list(ui: &mut Ui, label: &str, values: &mut Vec<String>, secret: b
         for (idx, value) in values.iter_mut().enumerate() {
             ui.push_id(idx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(TextEdit::singleline(value).password(secret).desired_width(280.0));
+                    ui.add(
+                        TextEdit::singleline(value)
+                            .password(secret)
+                            .desired_width(280.0),
+                    );
                     if ui.small_button("移除").clicked() {
                         remove = Some(idx);
                     }
@@ -78,7 +91,11 @@ pub fn string_list(ui: &mut Ui, label: &str, values: &mut Vec<String>, secret: b
     });
 }
 
-pub fn event_table<'a>(ui: &mut Ui, palette: &Palette, records: impl Iterator<Item = &'a EventRecord>) {
+pub fn event_table<'a>(
+    ui: &mut Ui,
+    palette: &Palette,
+    records: impl Iterator<Item = &'a EventRecord>,
+) {
     let mut records = records.peekable();
     if records.peek().is_none() {
         ui.label(RichText::new("暂无事件记录").color(palette.text_muted));
@@ -102,8 +119,10 @@ pub fn event_table<'a>(ui: &mut Ui, palette: &Palette, records: impl Iterator<It
                     _ if event.level.eq_ignore_ascii_case("warn") => palette.amber,
                     _ => palette.text_primary,
                 };
-                ui.label(RichText::new(&event.title).color(color)).on_hover_text(&event.kind);
-                ui.add(egui::Label::new(&event.body).truncate()).on_hover_text(&event.body);
+                ui.label(RichText::new(&event.title).color(color))
+                    .on_hover_text(&event.kind);
+                ui.add(egui::Label::new(&event.body).truncate())
+                    .on_hover_text(&event.body);
                 ui.end_row();
             }
         });

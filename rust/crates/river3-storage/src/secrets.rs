@@ -111,7 +111,8 @@ fn protect_platform(plaintext: &str) -> Result<String, SecretError> {
         Vec::new()
     } else {
         // SAFETY: `out_blob.pbData` is non-null and valid for `out_blob.cbData` bytes until LocalFree.
-        let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+        let slice =
+            unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
         let copy = slice.to_vec();
         unsafe { LocalFree(out_blob.pbData as HLOCAL) };
         copy
@@ -172,7 +173,8 @@ fn unprotect_platform(encoded: &str) -> Result<String, SecretError> {
         Vec::new()
     } else {
         // SAFETY: `out_blob.pbData` is non-null and valid for `out_blob.cbData` bytes until LocalFree.
-        let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+        let slice =
+            unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
         let copy = slice.to_vec();
         unsafe { LocalFree(out_blob.pbData as HLOCAL) };
         copy
@@ -194,7 +196,10 @@ fn get_toml_value<'a>(root: &'a toml::Value, dotted_path: &str) -> Option<&'a to
     Some(cur)
 }
 
-fn get_toml_value_mut<'a>(root: &'a mut toml::Value, dotted_path: &str) -> Option<&'a mut toml::Value> {
+fn get_toml_value_mut<'a>(
+    root: &'a mut toml::Value,
+    dotted_path: &str,
+) -> Option<&'a mut toml::Value> {
     let mut cur = root;
     for part in dotted_path.split('.') {
         cur = cur.as_table_mut()?.get_mut(part)?;
@@ -202,7 +207,10 @@ fn get_toml_value_mut<'a>(root: &'a mut toml::Value, dotted_path: &str) -> Optio
     Some(cur)
 }
 
-fn get_doc_item_mut<'a>(doc: &'a mut toml_edit::DocumentMut, dotted_path: &str) -> Option<&'a mut toml_edit::Item> {
+fn get_doc_item_mut<'a>(
+    doc: &'a mut toml_edit::DocumentMut,
+    dotted_path: &str,
+) -> Option<&'a mut toml_edit::Item> {
     let mut parts = dotted_path.split('.');
     let first = parts.next()?;
     let mut cur = doc.get_mut(first)?;

@@ -1,16 +1,18 @@
 use std::{
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use river3_core::monitor::{Channel, Source};
 use river3_protocol::RawMetrics;
 use river3_storage::config::{Config, EcoflowConfig, ExtraDeviceConfig, HeartbeatConfig};
-use tokio::task::JoinHandle;
+use tokio::{sync::watch, task::JoinHandle, time};
 
 use crate::{
-    app_mqtt::AppMqttSource, ble::BleSource, heartbeat::HeartbeatListener, local_ups::read_local_ups,
-    openapi::OpenApiSource, Provenance, SourceReading, TransportError,
+    app_mqtt::AppMqttSource, ble::BleSource, cancelled, heartbeat::HeartbeatListener,
+    local_ups::read_local_ups, lock, monotonic_ms, openapi::OpenApiSource, Provenance,
+    SourceReading, TransportError, Worker,
 };
 
 const FALLBACK_GRACE: Duration = Duration::from_secs(60);
@@ -34,7 +36,9 @@ fn resolve_selection(cfg: &Config, selection: &str) -> Result<Source, TransportE
         "auto" if cfg.ble.enabled && !cfg.ble.address.trim().is_empty() => Ok(Source::Ble),
         "auto" if has_app_credentials(&cfg.ecoflow) => Ok(Source::App),
         "auto" if has_openapi_credentials(&cfg.ecoflow) => Ok(Source::Public),
-        "auto" => Err(TransportError::Config("auto has no configured telemetry source")),
+        "auto" => Err(TransportError::Config(
+            "auto has no configured telemetry source",
+        )),
         "ble" => Ok(Source::Ble),
         "app" => Ok(Source::App),
         "public" => Ok(Source::Public),
@@ -44,21 +48,31 @@ fn resolve_selection(cfg: &Config, selection: &str) -> Result<Source, TransportE
     }
 }
 
-async fn bind_heartbeat(cfg: &HeartbeatConfig) -> Result<HeartbeatListener, TransportError> {
-    let senders = cfg
-        .allowed_senders
+fn heartbeat_senders(cfg: &HeartbeatConfig) -> Result<Vec<IpAddr>, TransportError> {
+    cfg.allowed_senders
         .iter()
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .map(str::parse::<IpAddr>)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| TransportError::Config("invalid heartbeat sender IP"))?;
+        .collect::<Result<_, _>>()
+        .map_err(|_| TransportError::Config("invalid heartbeat sender IP"))
+}
+
+fn heartbeat_token(cfg: &HeartbeatConfig) -> Option<String> {
     let token = cfg.token.trim();
-    HeartbeatListener::bind(
-        cfg.port,
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+async fn bind_heartbeat(
+    cfg: &HeartbeatConfig,
+    origin: Instant,
+) -> Result<HeartbeatListener, TransportError> {
+    HeartbeatListener::bind_with_origin(
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, cfg.port)),
         Duration::from_secs(cfg.timeout_seconds),
-        Some(senders),
-        (!token.is_empty()).then(|| token.to_owned()),
+        heartbeat_senders(cfg)?,
+        heartbeat_token(cfg),
+        origin,
     )
     .await
 }
@@ -75,9 +89,19 @@ impl Primary {
     async fn start(cfg: &Config, source: Source, origin: Instant) -> Result<Self, TransportError> {
         let timeout = Duration::from_secs(cfg.monitor.http_timeout);
         match source {
-            Source::Ble => Ok(Self::Ble(BleSource::start(&cfg.ble, &cfg.ecoflow, timeout, origin)?)),
-            Source::App => Ok(Self::App(AppMqttSource::start(&cfg.ecoflow, timeout, origin).await?)),
-            Source::Public => Ok(Self::Public(Box::new(OpenApiSource::new(&cfg.ecoflow, timeout)?))),
+            Source::Ble => Ok(Self::Ble(BleSource::start(
+                &cfg.ble,
+                &cfg.ecoflow,
+                timeout,
+                origin,
+            )?)),
+            Source::App => Ok(Self::App(
+                AppMqttSource::start(&cfg.ecoflow, timeout, origin).await?,
+            )),
+            Source::Public => Ok(Self::Public(Box::new(OpenApiSource::new(
+                &cfg.ecoflow,
+                timeout,
+            )?))),
             Source::Local => Ok(Self::Local),
             Source::Heartbeat => Ok(Self::Heartbeat),
         }
@@ -130,7 +154,11 @@ impl Fallback {
     }
 
     fn route(&self, now: Instant, ble_fresh: bool) -> BleRoute {
-        ble_route(ble_fresh, self.app.is_some(), self.starting.is_none() && now >= self.retry_at)
+        ble_route(
+            ble_fresh,
+            self.app.is_some(),
+            self.starting.is_none() && now >= self.retry_at,
+        )
     }
 
     fn retry(&mut self, now: Instant) {
@@ -192,23 +220,12 @@ impl SourceSupervisor {
     pub async fn start(cfg: &Config, origin: Instant) -> Result<Self, TransportError> {
         let source = resolve_source(cfg)?;
         let heartbeat = if cfg.heartbeat.enabled || source == Source::Heartbeat {
-            Some(bind_heartbeat(&cfg.heartbeat).await?)
+            Some(bind_heartbeat(&cfg.heartbeat, origin).await?)
         } else {
             None
         };
         let primary = Primary::start(cfg, source, origin).await?;
-        let timeout = Duration::from_secs(cfg.monitor.http_timeout);
-        let extras = cfg
-            .devices
-            .iter()
-            .filter_map(|device| match ExtraDeviceWorker::new(device, &cfg.ecoflow, timeout, origin) {
-                Ok(worker) => Some(worker),
-                Err(error) => {
-                    tracing::warn!(%error, "Extra device configuration rejected");
-                    None
-                }
-            })
-            .collect();
+        let extras = Self::start_extras(cfg, origin);
         Ok(Self {
             cfg: cfg.clone(),
             origin,
@@ -220,6 +237,23 @@ impl SourceSupervisor {
             last_channel: None,
             generation: 0,
         })
+    }
+
+    fn start_extras(cfg: &Config, origin: Instant) -> Vec<ExtraDeviceWorker> {
+        let timeout = Duration::from_secs(cfg.monitor.http_timeout);
+        let interval = Duration::from_secs(cfg.monitor.poll_seconds.max(1));
+        cfg.devices
+            .iter()
+            .filter_map(|device| {
+                match ExtraDeviceWorker::start(device, &cfg.ecoflow, timeout, origin, interval) {
+                    Ok(worker) => Some(worker),
+                    Err(error) => {
+                        tracing::warn!(%error, "Extra device configuration rejected");
+                        None
+                    }
+                }
+            })
+            .collect()
     }
 
     fn fallback(cfg: &Config, source: Source, selection: &str) -> Option<Fallback> {
@@ -239,41 +273,98 @@ impl SourceSupervisor {
 
     pub fn heartbeat_online(&self, now: Instant) -> bool {
         self.source != Source::Heartbeat
-            && self.heartbeat.as_ref().is_some_and(|heartbeat| heartbeat.is_auxiliary_online(now))
+            && self
+                .heartbeat
+                .as_ref()
+                .is_some_and(|heartbeat| heartbeat.is_auxiliary_online(now))
     }
 
     pub async fn switch_source(&mut self, selection: &str) -> Result<(), TransportError> {
-        let source = resolve_selection(&self.cfg, selection)?;
-        if self.primary.is_some() && self.cfg.ecoflow.source.eq_ignore_ascii_case(selection.trim()) {
+        if self.primary.is_some()
+            && self
+                .cfg
+                .ecoflow
+                .source
+                .eq_ignore_ascii_case(selection.trim())
+        {
             return Ok(());
         }
+        let mut cfg = self.cfg.clone();
+        cfg.ecoflow.source = selection.trim().to_ascii_lowercase();
+        self.reconfigure(&cfg).await.map(|_| ())
+    }
 
-        let needs_heartbeat = self.cfg.heartbeat.enabled || source == Source::Heartbeat;
-        let new_heartbeat = if needs_heartbeat && self.heartbeat.is_none() {
-            Some(bind_heartbeat(&self.cfg.heartbeat).await?)
-        } else {
-            None
-        };
-        let primary = Primary::start(&self.cfg, source, self.origin).await?;
-        let old_primary = self.primary.replace(primary);
-        let old_fallback = self.fallback.take();
-        self.fallback = Self::fallback(&self.cfg, source, selection);
-        if !needs_heartbeat {
-            self.heartbeat = None;
-        } else if new_heartbeat.is_some() {
-            self.heartbeat = new_heartbeat;
+    pub async fn reconfigure(&mut self, new_cfg: &Config) -> Result<bool, TransportError> {
+        let changed = self.primary.is_none()
+            || self.cfg.ecoflow != new_cfg.ecoflow
+            || self.cfg.ble != new_cfg.ble
+            || self.cfg.heartbeat != new_cfg.heartbeat
+            || self.cfg.monitor.http_timeout != new_cfg.monitor.http_timeout;
+        let refresh_extras = changed
+            || self.cfg.devices != new_cfg.devices
+            || self.cfg.monitor.poll_seconds != new_cfg.monitor.poll_seconds;
+        let mut old_primary = None;
+        let mut old_fallback = None;
+        let mut old_heartbeat = None;
+        if changed {
+            let source = resolve_source(new_cfg)?;
+            let cfg = &new_cfg.heartbeat;
+            let needs_listener = cfg.enabled || source == Source::Heartbeat;
+            let reuse =
+                needs_listener && self.heartbeat.is_some() && cfg.port == self.cfg.heartbeat.port;
+            let settings = if reuse {
+                Some((heartbeat_senders(cfg)?, heartbeat_token(cfg)))
+            } else {
+                None
+            };
+            let replacement = if needs_listener && !reuse {
+                Some(bind_heartbeat(cfg, self.origin).await?)
+            } else {
+                None
+            };
+            let primary = match Primary::start(new_cfg, source, self.origin).await {
+                Ok(primary) => primary,
+                Err(error) => {
+                    if let Some(listener) = replacement {
+                        listener.stop().await;
+                    }
+                    return Err(error);
+                }
+            };
+
+            if let (Some(listener), Some((senders, token))) = (&mut self.heartbeat, settings) {
+                listener.update_settings(Duration::from_secs(cfg.timeout_seconds), senders, token);
+            } else {
+                old_heartbeat = std::mem::replace(&mut self.heartbeat, replacement);
+            }
+            old_primary = self.primary.replace(primary);
+            old_fallback = std::mem::replace(
+                &mut self.fallback,
+                Self::fallback(new_cfg, source, &new_cfg.ecoflow.source),
+            );
+            self.source = source;
+            self.generation = self.generation.saturating_add(1);
+            self.last_channel = None;
         }
-        self.cfg.ecoflow.source = selection.trim().to_ascii_lowercase();
-        self.source = source;
-        self.last_channel = None;
-
+        self.cfg.clone_from(new_cfg);
+        let mut old_extras = if refresh_extras {
+            std::mem::replace(&mut self.extras, Self::start_extras(new_cfg, self.origin))
+        } else {
+            Vec::new()
+        };
+        if let Some(listener) = old_heartbeat {
+            listener.stop().await;
+        }
         if let Some(primary) = old_primary {
             primary.stop().await;
         }
         if let Some(fallback) = old_fallback {
             fallback.stop().await;
         }
-        Ok(())
+        for extra in &mut old_extras {
+            extra.stop().await;
+        }
+        Ok(changed)
     }
 
     pub async fn read_primary(
@@ -303,9 +394,10 @@ impl SourceSupervisor {
                         }
                         BleRoute::Wait | BleRoute::ReadApp => {
                             fallback.collect_start().await;
-                            fallback.app.as_ref().and_then(|app| {
-                                app.read_latest(now_ms, max_age_ms, shutdown_armed)
-                            })
+                            fallback
+                                .app
+                                .as_ref()
+                                .and_then(|app| app.read_latest(now_ms, max_age_ms, shutdown_armed))
                         }
                     }
                 } else {
@@ -317,7 +409,10 @@ impl SourceSupervisor {
             Some(Primary::Local) => {
                 let (metrics, raw) = read_local_ups(now_ms)?;
                 metrics.latest().map(|_| SourceReading {
-                    channel: Channel { source: Source::Local, generation: 1 },
+                    channel: Channel {
+                        source: Source::Local,
+                        generation: 1,
+                    },
                     metrics,
                     raw,
                     intervening: Vec::new(),
@@ -329,7 +424,10 @@ impl SourceSupervisor {
                 let metrics = heartbeat.standalone_metrics(now, now_ms);
                 let ac_line = metrics.ac_line?;
                 Some(SourceReading {
-                    channel: Channel { source: Source::Heartbeat, generation: 1 },
+                    channel: Channel {
+                        source: Source::Heartbeat,
+                        generation: 1,
+                    },
                     metrics,
                     raw: RawMetrics::from([(
                         "local_ac_line".into(),
@@ -344,9 +442,14 @@ impl SourceSupervisor {
         };
 
         if let Some(reading) = &mut reading {
-            let channel = (reading.channel, reading.channel.source == Source::App && shutdown_armed);
+            let channel = (
+                reading.channel,
+                reading.channel.source == Source::App && shutdown_armed,
+            );
             if self.last_channel != Some(channel) {
-                self.generation = self.generation.saturating_add(1);
+                if self.last_channel.is_some() || self.generation == 0 {
+                    self.generation = self.generation.saturating_add(1);
+                }
                 self.last_channel = Some(channel);
             }
             reading.channel.generation = self.generation;
@@ -355,7 +458,9 @@ impl SourceSupervisor {
     }
 
     pub async fn stop_all(&mut self) {
-        self.heartbeat = None;
+        if let Some(heartbeat) = self.heartbeat.take() {
+            heartbeat.stop().await;
+        }
         self.last_channel = None;
         if let Some(fallback) = self.fallback.take() {
             fallback.stop().await;
@@ -369,20 +474,11 @@ impl SourceSupervisor {
     }
 }
 
-enum ExtraSource {
-    App {
-        cfg: EcoflowConfig,
-        timeout: Duration,
-        origin: Instant,
-        source: Option<AppMqttSource>,
-    },
-    Public(OpenApiSource),
-}
-
 pub struct ExtraDeviceWorker {
     name: String,
-    source: ExtraSource,
-    latest: Option<SourceReading>,
+    worker: Option<Worker>,
+    latest: Arc<Mutex<Option<SourceReading>>>,
+    last_polled: Option<(Channel, u64)>,
 }
 
 impl ExtraDeviceWorker {
@@ -392,27 +488,110 @@ impl ExtraDeviceWorker {
         timeout: Duration,
         origin: Instant,
     ) -> Result<Self, TransportError> {
+        Self::start(device, cfg, timeout, origin, Duration::from_secs(10))
+    }
+
+    fn start(
+        device: &ExtraDeviceConfig,
+        cfg: &EcoflowConfig,
+        timeout: Duration,
+        origin: Instant,
+        interval: Duration,
+    ) -> Result<Self, TransportError> {
         let mut cfg = cfg.clone();
         cfg.device_sn = device.sn.trim().to_owned();
         if !river3_protocol::app_auth::valid_identifier(&cfg.device_sn) {
             return Err(TransportError::Config("invalid extra device serial"));
         }
-        let source = match device.source.trim().to_ascii_lowercase().as_str() {
-            "app" => ExtraSource::App { cfg, timeout, origin, source: None },
-            "public" => ExtraSource::Public(OpenApiSource::new(&cfg, timeout)?),
-            _ => return Err(TransportError::Config("extra device source must be app or public")),
+        let latest = Arc::new(Mutex::new(None));
+        let cache = Arc::clone(&latest);
+        let (stop, mut stopping) = watch::channel(false);
+        let task = match device.source.trim().to_ascii_lowercase().as_str() {
+            "app" => tokio::spawn(async move {
+                loop {
+                    let start = AppMqttSource::start_with_cache(
+                        &cfg,
+                        timeout,
+                        origin,
+                        Some(Arc::clone(&cache)),
+                    );
+                    let result = tokio::select! {
+                        biased;
+                        () = cancelled(&mut stopping) => break,
+                        result = start => result,
+                    };
+                    match result {
+                        Ok(app) => {
+                            cancelled(&mut stopping).await;
+                            app.stop().await;
+                            break;
+                        }
+                        Err(error) => {
+                            *lock(&cache) = None;
+                            tracing::debug!(%error, "Extra App source failed to start");
+                        }
+                    }
+                    tokio::select! {
+                        () = cancelled(&mut stopping) => break,
+                        () = time::sleep(interval) => {}
+                    }
+                }
+            }),
+            "public" => {
+                let mut api = OpenApiSource::new(&cfg, timeout)?;
+                tokio::spawn(async move {
+                    let poll = async {
+                        loop {
+                            let result = api.poll(monotonic_ms(origin)).await;
+                            *lock(&cache) = result.ok();
+                            time::sleep(interval).await;
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        () = cancelled(&mut stopping) => {}
+                        () = poll => {}
+                    }
+                })
+            }
+            _ => {
+                return Err(TransportError::Config(
+                    "extra device source must be app or public",
+                ))
+            }
         };
-        Ok(Self { name: device.name.clone(), source, latest: None })
+        Ok(Self {
+            name: device.name.clone(),
+            worker: Some(Worker { stop, task }),
+            latest,
+            last_polled: None,
+        })
     }
 
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    pub fn read_latest(&self, now_ms: u64, max_age_ms: u64) -> Option<&SourceReading> {
-        self.latest.as_ref().filter(|reading| {
-            now_ms.checked_sub(reading.received_at_ms).is_some_and(|age| age <= max_age_ms)
-        })
+    pub fn read_cached(&self, now_ms: u64, max_age_ms: u64) -> Option<SourceReading> {
+        let mut reading = lock(&self.latest)
+            .as_ref()
+            .filter(|reading| {
+                now_ms
+                    .checked_sub(reading.received_at_ms)
+                    .is_some_and(|age| age <= max_age_ms)
+            })
+            .cloned()?;
+        reading.metrics = reading.metrics.current(now_ms, max_age_ms);
+        reading.metrics.latest()?;
+        reading.intervening.retain_mut(|sample| {
+            *sample = sample.current(now_ms, max_age_ms);
+            sample.latest().is_some()
+        });
+        Some(reading)
+    }
+
+    pub fn read_latest(&self, now_ms: u64, max_age_ms: u64) -> Option<SourceReading> {
+        self.read_cached(now_ms, max_age_ms)
     }
 
     pub async fn poll(
@@ -420,27 +599,25 @@ impl ExtraDeviceWorker {
         now_ms: u64,
         max_age_ms: u64,
     ) -> Result<Option<SourceReading>, TransportError> {
-        self.latest = None;
-        let reading = match &mut self.source {
-            ExtraSource::App { cfg, timeout, origin, source } => {
-                if source.is_none() {
-                    *source = Some(AppMqttSource::start(cfg, *timeout, *origin).await?);
-                }
-                source.as_ref().and_then(|app| app.read_latest(now_ms, max_age_ms, false))
-            }
-            ExtraSource::Public(api) => Some(api.poll(now_ms).await?),
+        let Some(mut reading) = self.read_cached(now_ms, max_age_ms) else {
+            return Ok(None);
         };
-        self.latest.clone_from(&reading);
-        Ok(reading)
+        if let Some((channel, at_ms)) = self.last_polled {
+            if channel == reading.channel {
+                reading
+                    .intervening
+                    .retain(|m| m.latest().is_some_and(|at| at > at_ms));
+            }
+        }
+        self.last_polled = Some((reading.channel, reading.received_at_ms));
+        Ok(Some(reading))
     }
 
     pub async fn stop(&mut self) {
-        self.latest = None;
-        if let ExtraSource::App { source, .. } = &mut self.source {
-            if let Some(app) = source.take() {
-                app.stop().await;
-            }
+        if let Some(worker) = self.worker.take() {
+            worker.stop().await;
         }
+        *lock(&self.latest) = None;
     }
 }
 
@@ -453,7 +630,10 @@ mod tests {
         let start = Instant::now();
         let mut fallback = Fallback::new(start);
         let due = start + FALLBACK_GRACE;
-        assert_eq!(fallback.route(due - Duration::from_millis(1), false), BleRoute::Wait);
+        assert_eq!(
+            fallback.route(due - Duration::from_millis(1), false),
+            BleRoute::Wait
+        );
         assert_eq!(fallback.route(due, false), BleRoute::StartApp);
         assert_eq!(fallback.route(due, true), BleRoute::Ble);
         assert_eq!(ble_route(false, true, false), BleRoute::ReadApp);
@@ -463,7 +643,10 @@ mod tests {
         for seconds in [5, 10, 20, 40, 80, 120, 120] {
             fallback.retry(now);
             let next = now + Duration::from_secs(seconds);
-            assert_eq!(fallback.route(next - Duration::from_millis(1), false), BleRoute::Wait);
+            assert_eq!(
+                fallback.route(next - Duration::from_millis(1), false),
+                BleRoute::Wait
+            );
             assert_eq!(fallback.route(now, true), BleRoute::Ble);
             assert_eq!(fallback.route(next, false), BleRoute::StartApp);
             now = next;

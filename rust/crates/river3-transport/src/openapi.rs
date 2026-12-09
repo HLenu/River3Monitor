@@ -33,7 +33,9 @@ impl OpenApiSource {
     pub fn new(cfg: &EcoflowConfig, timeout: Duration) -> Result<Self, TransportError> {
         let host = cfg.host.trim();
         if host.is_empty()
-            || !host.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
+            || !host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
         {
             return Err(TransportError::Config("invalid OpenAPI host"));
         }
@@ -134,7 +136,9 @@ impl OpenApiSource {
         Ok(devices
             .iter()
             .filter_map(|entry| {
-                let serial = entry["sn"].as_str().filter(|serial| valid_identifier(serial))?;
+                let serial = entry["sn"]
+                    .as_str()
+                    .filter(|serial| valid_identifier(serial))?;
                 let name = entry["deviceName"].as_str().unwrap_or_default();
                 Some((serial.to_owned(), name.to_owned()))
             })
@@ -152,7 +156,10 @@ impl OpenApiSource {
             self.serial.clone_from(&selected.0);
         }
         let response = self
-            .request("device/quota/all", BTreeMap::from([("sn".into(), self.serial.clone())]))
+            .request(
+                "device/quota/all",
+                BTreeMap::from([("sn".into(), self.serial.clone())]),
+            )
             .await?;
         let raw = flatten_quota(&response["data"]);
         let mut telemetry = TelemetryCache::default();
@@ -162,7 +169,10 @@ impl OpenApiSource {
             return Err(TransportError::Protocol("OpenAPI quota"));
         }
         Ok(SourceReading {
-            channel: Channel { source: Source::Public, generation: 1 },
+            channel: Channel {
+                source: Source::Public,
+                generation: 1,
+            },
             metrics,
             raw,
             intervening: Vec::new(),
@@ -173,10 +183,19 @@ impl OpenApiSource {
 }
 
 fn retry_after(value: &str) -> Option<Duration> {
-    value.trim().parse().ok().map(Duration::from_secs).or_else(|| {
-        let deadline = httpdate::parse_http_date(value).ok()?;
-        Some(deadline.duration_since(SystemTime::now()).unwrap_or_default())
-    })
+    value
+        .trim()
+        .parse()
+        .ok()
+        .map(Duration::from_secs)
+        .or_else(|| {
+            let deadline = httpdate::parse_http_date(value).ok()?;
+            Some(
+                deadline
+                    .duration_since(SystemTime::now())
+                    .unwrap_or_default(),
+            )
+        })
 }
 
 fn nonce() -> Result<u32, TransportError> {

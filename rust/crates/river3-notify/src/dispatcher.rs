@@ -373,11 +373,7 @@ impl NotificationDispatcher {
         }
         self.shared.wakeup.notify_one();
 
-        let maybe_handle = self
-            .worker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let maybe_handle = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some(mut handle) = maybe_handle else {
             return;
         };
@@ -413,12 +409,7 @@ impl Drop for NotificationDispatcher {
         }
         let _ = self.shared.abort_tx.send(true);
         self.shared.wakeup.notify_one();
-        if let Some(handle) = self
-            .worker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             handle.abort();
         }
     }
@@ -443,11 +434,8 @@ fn cancel_obsolete_retries(state: &mut QueueState, notice: &Notice) {
     let mut dropped_keys = Vec::new();
     let mut kept = Vec::with_capacity(state.queue.len());
     for job in state.queue.drain(..) {
-        let should_drop = job.attempt > 1
-            && state
-                .active
-                .get(&job.key)
-                .is_some_and(|e| e.cancel_retry);
+        let should_drop =
+            job.attempt > 1 && state.active.get(&job.key).is_some_and(|e| e.cancel_retry);
         if should_drop {
             tracing::info!(
                 scope = %job.notice.scope,
@@ -487,13 +475,7 @@ async fn run_worker(shared: Arc<SharedDispatcher>) {
                     .iter()
                     .enumerate()
                     .filter(|(_, j)| j.due <= now)
-                    .min_by_key(|(_, j)| {
-                        (
-                            if j.notice.urgent { 0u8 } else { 1u8 },
-                            j.due,
-                            j.serial,
-                        )
-                    })
+                    .min_by_key(|(_, j)| (if j.notice.urgent { 0u8 } else { 1u8 }, j.due, j.serial))
                     .map(|(i, _)| i);
 
                 if let Some(idx) = best_due_idx {
@@ -520,10 +502,7 @@ async fn run_worker(shared: Arc<SharedDispatcher>) {
             NextAction::Run(mut job) => {
                 let retry_channels = deliver_job(&shared, &job).await;
                 let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                let cancelled = state
-                    .active
-                    .get(&job.key)
-                    .is_some_and(|e| e.cancel_retry);
+                let cancelled = state.active.get(&job.key).is_some_and(|e| e.cancel_retry);
 
                 if !retry_channels.is_empty() && !state.closing && !cancelled {
                     if job.attempt < shared.cfg.max_attempts
@@ -562,16 +541,24 @@ async fn run_worker(shared: Arc<SharedDispatcher>) {
 
 async fn deliver_job(shared: &SharedDispatcher, job: &QueuedJob) -> Vec<String> {
     let (push_cfg, effective_channels) = {
-        let guard = shared
-            .push_cfg
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = shared.push_cfg.read().unwrap_or_else(|e| e.into_inner());
         (guard.0.clone(), guard.1.clone())
     };
-    let target_channels = match &job.channels {
-        Some(ch) => ch.clone(),
+    let target_channels: Vec<String> = match &job.channels {
+        Some(ch) => ch
+            .iter()
+            .filter(|c| effective_channels.iter().any(|cur| cur == *c))
+            .cloned()
+            .collect(),
         None => effective_channels,
     };
+    if job.channels.is_some() && target_channels.is_empty() {
+        tracing::info!(
+            title = %job.notice.title,
+            "dropped notification retry: all pending channels were removed by config update"
+        );
+        return Vec::new();
+    }
 
     let mut abort_rx = shared.abort_tx.subscribe();
     let mut results = Vec::with_capacity(target_channels.len());

@@ -7,7 +7,7 @@ use river3_daemon::shutdown::{
     cancel_shutdown_manual, CommandOutcome, CommandRunner, ShutdownExecutor,
 };
 use river3_daemon::task_sched::{build_task_xml, encode_utf16le_bom, escape_xml};
-use river3_daemon::web::{build_router, WebState};
+use river3_daemon::web::{serve_web, WebState};
 use river3_ipc::{
     decode_ndjson, encode_ndjson, DaemonStatus, IpcPayload, IpcRequest, PushEvent, RpcEnvelope,
     RpcReply, ShutdownStatus,
@@ -452,11 +452,31 @@ fn shutdown_config_disarm_and_external_manual_cancel_guard() {
     assert!(!exec2.is_latched());
     assert!(runner2.calls().is_empty());
 
-    // Status clears expired in-memory deadline cleanly
+    // Monotonic-only active expiry (#9): wall-clock jump does NOT drop in-memory ownership
     save_lease(&state_file, &lease).unwrap();
     let exec3 = ShutdownExecutor::new(state_file.clone(), armed_cfg.clone(), runner2.clone());
-    assert!(exec3.status(lease.deadline_epoch + 1.0).active_deadline_epoch.is_none());
-    assert!(!exec3.is_latched());
+    assert_eq!(
+        exec3
+            .status(lease.deadline_epoch + 1.0)
+            .active_deadline_epoch,
+        Some(lease.deadline_epoch)
+    );
+    assert!(exec3.is_latched());
+
+    // Monotonic deadline actually elapsing DOES expire ownership even with backward wall-clock arg
+    let short_lease = ShutdownLease {
+        deadline_epoch: now_epoch() + 0.05,
+        command: "shutdown /s /t 60".to_string(),
+        cancel_command: "shutdown /a".to_string(),
+        grace: 60,
+        cancel_shell: false,
+    };
+    save_lease(&state_file, &short_lease).unwrap();
+    let exec_short = ShutdownExecutor::new(state_file.clone(), armed_cfg.clone(), runner2.clone());
+    assert!(exec_short.is_latched());
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(exec_short.status(0.0).active_deadline_epoch.is_none());
+    assert!(!exec_short.is_latched());
 
     // Standalone cancel_shutdown_manual clears lease on 1116 (Err) and 0 (Ok)
     save_lease(&state_file, &lease).unwrap();
@@ -478,6 +498,88 @@ fn shutdown_config_disarm_and_external_manual_cancel_guard() {
     );
 }
 
+#[test]
+fn shutdown_redacts_custom_command_and_retains_ownership_on_lease_io_error() {
+    let dir = TempDirGuard::new("redact-ioerr");
+    let state_file = dir.join("state/monitor_state.json");
+    let custom_cfg = SafetyConfig {
+        auto_shutdown: true,
+        shutdown_at_soc: 10.0,
+        grace_seconds: 60,
+        dry_run: true,
+        command: "curl -H 'Authorization: Bearer topsecret' https://hooks.local/{seconds}"
+            .to_string(),
+        cancel_command: "curl -X DELETE https://hooks.local/cancel".to_string(),
+        ..SafetyConfig::default()
+    };
+
+    // #23: custom command is redacted in dry-run, manual drill, and real schedule notices
+    let runner = MockRunner::with_outcomes(vec![
+        Ok(CommandOutcome {
+            exit_code: 0,
+            output: String::new(),
+        }),
+        Ok(CommandOutcome {
+            exit_code: 5,
+            output: "denied".to_string(),
+        }),
+        Ok(CommandOutcome {
+            exit_code: 0,
+            output: String::new(),
+        }),
+    ]);
+
+    let mut exec_dry =
+        ShutdownExecutor::new(state_file.clone(), custom_cfg.clone(), runner.clone());
+    let drill = exec_dry.trigger_manual_drill(Some(9.0), "R3-01");
+    assert!(drill.body.contains("custom shutdown command (60s)"));
+    assert!(!drill.body.contains("topsecret"));
+    assert!(!drill.body.contains("curl"));
+
+    let dry_notice = exec_dry
+        .schedule_shutdown(8.0, "R3-01", || true)
+        .expect("dry run notice");
+    assert!(dry_notice.body.contains("custom shutdown command (60s)"));
+    assert!(!dry_notice.body.contains("topsecret"));
+
+    let mut real_cfg = custom_cfg;
+    real_cfg.dry_run = false;
+    let mut exec = ShutdownExecutor::new(state_file.clone(), real_cfg, runner.clone());
+    let real_notice = exec
+        .schedule_shutdown(8.0, "R3-01", || true)
+        .expect("real shutdown notice");
+    assert!(real_notice.body.contains("custom shutdown command (60s)"));
+    assert!(!real_notice.body.contains("topsecret"));
+    assert!(!real_notice.body.contains("hooks.local"));
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].use_shell);
+    assert!(calls[0].command.contains("https://hooks.local/60"));
+
+    // #5: corrupt/unreadable lease during cancel retains ownership and attempts OS cancel
+    let lpath = lease_path_for(&state_file);
+    std::fs::write(&lpath, "{corrupt-lease").unwrap();
+
+    let fail_cancel = exec
+        .cancel_pending("市电已恢复", "R3-01")
+        .expect("failed cancel notice");
+    assert!(fail_cancel.urgent);
+    assert!(exec.is_latched());
+    assert_eq!(runner.calls().len(), 2);
+
+    let ok_cancel = exec
+        .cancel_pending("市电已恢复", "R3-01")
+        .expect("ok cancel notice");
+    assert!(!ok_cancel.urgent);
+    assert!(!exec.is_latched());
+    assert!(!lpath.exists());
+    assert_eq!(runner.calls().len(), 3);
+    assert_eq!(
+        runner.calls()[2].command,
+        "curl -X DELETE https://hooks.local/cancel"
+    );
+}
+
 struct TestRpcHandler;
 
 impl RpcHandler for TestRpcHandler {
@@ -492,9 +594,10 @@ impl RpcHandler for TestRpcHandler {
                     pid: 42,
                     uptime_secs: 10,
                 }),
-                IpcRequest::GetStatus => {
-                    Ok(IpcPayload::Status(sample_daemon_status(Some(88.0), Some(32.0))))
-                }
+                IpcRequest::GetStatus => Ok(IpcPayload::Status(sample_daemon_status(
+                    Some(88.0),
+                    Some(32.0),
+                ))),
                 IpcRequest::Subscribe => Ok(IpcPayload::Subscribed(sample_daemon_status(
                     Some(88.0),
                     Some(32.0),
@@ -531,7 +634,10 @@ async fn ipc_serve_connection_handles_rpc_and_subscribe_push() {
     let ping_reply: RpcReply = decode_ndjson(&ping_line).unwrap();
     assert_eq!(ping_reply.id, 1);
     assert!(ping_reply.ok);
-    assert!(matches!(ping_reply.payload, IpcPayload::Pong { pid: 42, .. }));
+    assert!(matches!(
+        ping_reply.payload,
+        IpcPayload::Pong { pid: 42, .. }
+    ));
 
     // 2. GetStatus
     let status_req = encode_ndjson(&RpcEnvelope {
@@ -596,6 +702,106 @@ async fn ipc_serve_connection_handles_rpc_and_subscribe_push() {
         .expect("server task should shut down cleanly");
 }
 
+#[tokio::test]
+async fn ipc_stop_daemon_flushes_ack_before_disconnect() {
+    struct StoppingRpcHandler {
+        stop_tx: watch::Sender<bool>,
+    }
+
+    impl RpcHandler for StoppingRpcHandler {
+        fn handle(
+            &self,
+            req: IpcRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<IpcPayload, String>> + Send + '_>> {
+            Box::pin(async move {
+                match req {
+                    IpcRequest::StopDaemon => {
+                        let _ = self.stop_tx.send(true);
+                        Ok(IpcPayload::Ack {
+                            message: "daemon stopping".to_string(),
+                        })
+                    }
+                    other => Err(format!("unexpected: {other:?}")),
+                }
+            })
+        }
+    }
+
+    let (client_stream, server_stream) = tokio::io::duplex(4096);
+    let (_push_tx, push_rx) = broadcast::channel(8);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handler: Arc<dyn RpcHandler> = Arc::new(StoppingRpcHandler { stop_tx });
+
+    let server_task = tokio::spawn(async move {
+        serve_connection(server_stream, handler, push_rx, stop_rx).await;
+    });
+
+    let (reader, mut writer) = tokio::io::split(client_stream);
+    let mut lines = BufReader::new(reader).lines();
+
+    let stop_req = encode_ndjson(&RpcEnvelope {
+        id: 7,
+        request: IpcRequest::StopDaemon,
+    })
+    .unwrap();
+    writer.write_all(stop_req.as_bytes()).await.unwrap();
+    writer.flush().await.unwrap();
+
+    let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+        .await
+        .expect("should receive StopDaemon ack promptly")
+        .unwrap()
+        .expect("ack line must be flushed before disconnect");
+    let reply: RpcReply = decode_ndjson(&line).unwrap();
+    assert_eq!(reply.id, 7);
+    assert!(reply.ok);
+    assert!(matches!(reply.payload, IpcPayload::Ack { .. }));
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task)
+        .await
+        .expect("server task should exit after sending StopDaemon ack");
+}
+
+#[tokio::test]
+async fn ipc_serve_connection_rejects_oversized_frame() {
+    let (client_stream, server_stream) = tokio::io::duplex(2 * 1024 * 1024);
+    let (_push_tx, push_rx) = broadcast::channel(16);
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let handler: Arc<dyn RpcHandler> = Arc::new(TestRpcHandler);
+
+    let server_task = tokio::spawn(async move {
+        serve_connection(server_stream, handler, push_rx, stop_rx).await;
+    });
+
+    let (reader, mut writer) = tokio::io::split(client_stream);
+    let mut lines = BufReader::new(reader).lines();
+
+    let mut oversized = vec![b'a'; 1024 * 1024 + 128];
+    oversized.push(b'\n');
+    writer.write_all(&oversized).await.unwrap();
+    writer.flush().await.unwrap();
+
+    let reply_line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+        .await
+        .expect("should receive oversized error reply promptly")
+        .unwrap()
+        .expect("reply line should be present");
+    let reply: RpcReply = decode_ndjson(&reply_line).unwrap();
+    assert_eq!(reply.id, 0);
+    assert!(!reply.ok);
+    assert!(reply.error.as_deref().unwrap_or("").contains("1 MiB"));
+
+    let eof = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+        .await
+        .expect("connection should close after oversized frame")
+        .unwrap();
+    assert!(eof.is_none());
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task)
+        .await
+        .expect("server task should exit after oversized frame");
+}
+
 struct HttpResp {
     status: u16,
     headers: Vec<(String, String)>,
@@ -626,9 +832,7 @@ async fn send_http(addr: std::net::SocketAddr, raw_req: &str) -> HttpResp {
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.unwrap();
     let text = String::from_utf8_lossy(&raw).into_owned();
-    let (head, body) = text
-        .split_once("\r\n\r\n")
-        .unwrap_or((text.as_str(), ""));
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
     let mut lines = head.split("\r\n");
     let status_line = lines.next().unwrap_or("");
     let status: u16 = status_line
@@ -655,31 +859,24 @@ async fn spawn_web(
     std::net::SocketAddr,
     broadcast::Sender<PushEvent>,
     watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
 ) {
     let status_rw = Arc::new(RwLock::new(status));
     let (push_tx, _) = broadcast::channel(16);
-    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let (stop_tx, stop_rx) = watch::channel(false);
     let state = WebState::new(
         status_rw,
         push_tx.clone(),
         Arc::new(Mutex::new(store)),
         token,
-    );
-    let router = build_router(state);
+    )
+    .with_stop(stop_rx.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                while !*stop_rx.borrow() {
-                    if stop_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            })
-            .await;
+    let task = tokio::spawn(async move {
+        let _ = serve_web(listener, state, stop_rx).await;
     });
-    (addr, push_tx, stop_tx)
+    (addr, push_tx, stop_tx, task)
 }
 
 #[tokio::test]
@@ -711,7 +908,8 @@ async fn web_auth_security_headers_and_endpoints() {
     let mut daemon_status = sample_daemon_status(Some(91.0), Some(0.0));
     daemon_status.primary.temp_c = Some(f64::NAN);
 
-    let (addr, _push_tx, stop_tx) = spawn_web("secret-tok-123", daemon_status, store).await;
+    let (addr, _push_tx, stop_tx, web_task) =
+        spawn_web("secret-tok-123", daemon_status, store).await;
 
     // Missing token -> 403 BEFORE routing (both `/` and `/unknown`)
     let r_missing = send_http(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
@@ -801,12 +999,15 @@ async fn web_auth_security_headers_and_endpoints() {
     assert_eq!(r_404.status, 404);
 
     let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), web_task)
+        .await
+        .expect("web task should shut down cleanly");
 }
 
 #[tokio::test]
 async fn web_empty_token_allows_unauthenticated_and_sse_streams_events() {
     let store = HistoryStore::open_in_memory().unwrap();
-    let (addr, push_tx, stop_tx) =
+    let (addr, push_tx, stop_tx, web_task) =
         spawn_web("", sample_daemon_status(Some(65.0), Some(15.0)), store).await;
 
     let r_ok = send_http(addr, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
@@ -850,11 +1051,66 @@ async fn web_empty_token_allows_unauthenticated_and_sse_streams_events() {
         }
     })
     .await;
-    assert!(read_res.is_ok(), "timed out waiting for SSE frame: {collected}");
+    assert!(
+        read_res.is_ok(),
+        "timed out waiting for SSE frame: {collected}"
+    );
     assert!(collected.contains("event: status"));
     assert!(collected.contains("\"soc\":54.0"));
 
     let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), web_task)
+        .await
+        .expect("web task should shut down cleanly");
+}
+
+#[tokio::test]
+async fn web_sse_closes_when_stop_signal_fires() {
+    let store = HistoryStore::open_in_memory().unwrap();
+    let (addr, _push_tx, stop_tx, web_task) =
+        spawn_web("", sample_daemon_status(Some(75.0), Some(10.0)), store).await;
+
+    let mut sse_stream = TcpStream::connect(addr).await.unwrap();
+    sse_stream
+        .write_all(b"GET /api/events/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+
+    let mut reader = BufReader::new(sse_stream);
+    let mut header_buf = String::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        header_buf.push_str(&line);
+        if header_buf.ends_with("\r\n\r\n") {
+            break;
+        }
+    }
+    assert!(header_buf.starts_with("HTTP/1.1 200"));
+
+    // Firing stop_tx must terminate the SSE stream and web server immediately (without waiting for keepalive)
+    let _ = stop_tx.send(true);
+
+    let eof_res = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.unwrap();
+            if n == 0 {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        eof_res.is_ok(),
+        "SSE stream should close immediately on stop signal"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), web_task)
+        .await
+        .expect("serve_web should exit promptly after stop signal")
+        .expect("web task should not panic");
 }
 
 #[test]

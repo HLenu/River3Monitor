@@ -73,7 +73,9 @@ fn millis(duration: Duration) -> u64 {
 }
 
 fn unix_time() -> Duration {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
 }
 
 fn http_client() -> Result<reqwest::Client, TransportError> {
@@ -90,7 +92,9 @@ fn io_error(operation: &'static str, error: impl std::fmt::Display) -> Transport
 }
 
 fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
-    state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 struct Worker {
@@ -145,7 +149,7 @@ impl Cache {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct LiveHistory {
     samples: VecDeque<Metrics>,
 }

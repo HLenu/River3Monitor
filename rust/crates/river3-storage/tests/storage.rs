@@ -273,9 +273,12 @@ urls = ["dpapi:YWJj", "https://ntfy.sh/topic"]
         !loaded.secret_warnings.is_empty(),
         "corrupt dpapi blob must emit secret warning"
     );
+    assert!(loaded.secret_failed("ecoflow.app_password"));
+    assert!(loaded.secret_failed("push.apprise.urls"));
+    assert!(loaded.secret_failed("push.apprise.urls[0]"));
+    assert!(!loaded.secret_failed("web.token"));
     assert_eq!(
-        loaded.config.ecoflow.app_password,
-        "dpapi:!!!corrupt-base64!!!",
+        loaded.config.ecoflow.app_password, "dpapi:!!!corrupt-base64!!!",
         "corrupt dpapi ciphertext must be preserved instead of wiped to empty"
     );
     assert_eq!(
@@ -642,4 +645,72 @@ fn rotating_file_writer_rolls_over_at_max_bytes() {
     assert!(backup.exists(), "expected .1 rotated log file");
     assert_eq!(fs::read(&backup).unwrap(), b"01234567890123456789");
     assert_eq!(fs::read(&log_path).unwrap(), b"abcdefghijklmnopqrst");
+
+    // Simulate interrupted rotation where active file vanished right before rotation.
+    fs::remove_file(&log_path).unwrap();
+    writer.write_all(b"12345678901234567890").unwrap();
+    writer.flush().unwrap();
+    assert_eq!(fs::read(&log_path).unwrap(), b"12345678901234567890");
+}
+
+#[test]
+fn inline_toml_table_edits_and_reader_connection() {
+    let dir = TempDir::new("inline_table");
+    let cfg_path = dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        r#"# header comment
+web = { enabled = true, port = 8765, token = "inline-secret" }
+monitor = { poll_seconds = 10 }
+"#,
+    )
+    .unwrap();
+
+    let mut loaded = Config::load(&cfg_path).unwrap();
+    assert_eq!(loaded.config.web.token, "inline-secret");
+    assert_eq!(loaded.to_core_policy().unwrap().shutdown_max_age_ms, 30_000);
+
+    loaded.config.web.port = 9001;
+    loaded.config.web.token = "updated-secret".to_string();
+    loaded.config.monitor.poll_seconds = 20;
+    Config::save_atomic(&cfg_path, &loaded.config, false, false).unwrap();
+
+    let reloaded = Config::load(&cfg_path).unwrap();
+    assert_eq!(reloaded.config.web.port, 9001);
+    assert_eq!(reloaded.config.web.token, "updated-secret");
+    assert_eq!(reloaded.config.monitor.poll_seconds, 20);
+    let raw = fs::read_to_string(&cfg_path).unwrap();
+    assert!(raw.contains("# header comment"));
+
+    #[cfg(windows)]
+    {
+        let enc_count = river3_storage::encrypt_config_file(&cfg_path, false).unwrap();
+        assert_eq!(enc_count, 1);
+        let after_enc = Config::load(&cfg_path).unwrap();
+        assert!(after_enc.secret_warnings.is_empty());
+        assert_eq!(after_enc.config.web.token, "updated-secret");
+    }
+
+    // Verify open_reader reads WAL data written by HistoryStore::open.
+    let db_path = dir.join("state/river3.db");
+    let writer = HistoryStore::open(&db_path).unwrap();
+    writer
+        .insert_sample(&make_snapshot(
+            "DEV-R",
+            "RIVER 3",
+            1_700_000_000.0,
+            Grid::Online,
+            Some(88.0),
+            Some(25.0),
+            Some(40.0),
+        ))
+        .unwrap();
+
+    let reader = HistoryStore::open_reader(&db_path).unwrap();
+    let hist = reader
+        .query_history(Some("DEV-R"), 0.0, 10, 1_700_000_100.0)
+        .unwrap();
+    assert_eq!(hist.summary.rows, 1);
+    assert_eq!(hist.points.len(), 1);
+    assert_eq!(hist.points[0].soc, Some(88.0));
 }

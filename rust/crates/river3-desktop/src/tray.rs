@@ -26,9 +26,9 @@ struct Indicator {
 impl Indicator {
     fn new(soc: Option<f64>, grid: Grid, shutdown: bool, connected: bool) -> Self {
         Self {
-            fill: soc.filter(|n| n.is_finite()).map_or(0, |n| {
-                (n.clamp(0.0, 100.0) * 0.18).round() as u8
-            }),
+            fill: soc
+                .filter(|n| n.is_finite())
+                .map_or(0, |n| (n.clamp(0.0, 100.0) * 0.18).round() as u8),
             grid,
             shutdown,
             connected,
@@ -66,9 +66,7 @@ pub fn render_tray_icon_rgba(
             let corner = (dx - 14).max(0).pow(2) + (dy - 14).max(0).pow(2);
             let pixel = if corner > 15_i32.pow(2) {
                 [0, 0, 0, 0]
-            } else if corner > 11_i32.pow(2)
-                || ((13..19).contains(&y) && (25..27).contains(&x))
-            {
+            } else if corner > 11_i32.pow(2) || ((13..19).contains(&y) && (25..27).contains(&x)) {
                 color
             } else if (10..22).contains(&y) && (5..25).contains(&x) {
                 if x == 5 || x == 24 || y == 10 || y == 21 {
@@ -128,11 +126,25 @@ mod native {
             let exit = MenuItem::new("退出界面（后台持续守护）", true, None);
             let exit_all = MenuItem::new("退出全部（含后台服务）", true, None);
             menu.append_items(&[
-                &show, &summary, &mini, &PredefinedMenuItem::separator(), &cancel,
-                &start, &stop, &doctor, &PredefinedMenuItem::separator(), &exit, &exit_all,
-            ]).map_err(|error| error.to_string())?;
-            let icon = Icon::from_rgba(render_tray_icon_rgba(None, Grid::Unknown, false, false), 32, 32)
-                .map_err(|error| error.to_string())?;
+                &show,
+                &summary,
+                &mini,
+                &PredefinedMenuItem::separator(),
+                &cancel,
+                &start,
+                &stop,
+                &doctor,
+                &PredefinedMenuItem::separator(),
+                &exit,
+                &exit_all,
+            ])
+            .map_err(|error| error.to_string())?;
+            let icon = Icon::from_rgba(
+                render_tray_icon_rgba(None, Grid::Unknown, false, false),
+                32,
+                32,
+            )
+            .map_err(|error| error.to_string())?;
             let icon = TrayIconBuilder::new()
                 .with_menu(Box::new(menu.clone()))
                 .with_menu_on_left_click(false)
@@ -146,9 +158,14 @@ mod native {
             let (tray_tx, tray_events) = mpsc::channel();
             let wake = ctx.clone();
             TrayIconEvent::set_event_handler(Some(move |event| {
-                if matches!(event, TrayIconEvent::Click {
-                    button: MouseButton::Left, button_state: MouseButtonState::Up, ..
-                }) && tray_tx.send(event).is_ok()
+                if matches!(
+                    event,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                ) && tray_tx.send(event).is_ok()
                 {
                     wake.request_repaint_of(egui::ViewportId::ROOT);
                 }
@@ -166,13 +183,22 @@ mod native {
                 _menu: menu,
                 summary,
                 menu_actions: vec![
-                    (show, TrayAction::Show), (mini.clone(), TrayAction::ToggleMini),
-                    (cancel.clone(), TrayAction::Cancel), (start.clone(), TrayAction::Start),
-                    (stop.clone(), TrayAction::Stop), (doctor.clone(), TrayAction::Doctor),
-                    (exit, TrayAction::Exit), (exit_all, TrayAction::ExitAll),
+                    (show, TrayAction::Show),
+                    (mini.clone(), TrayAction::ToggleMini),
+                    (cancel.clone(), TrayAction::Cancel),
+                    (start.clone(), TrayAction::Start),
+                    (stop.clone(), TrayAction::Stop),
+                    (doctor.clone(), TrayAction::Doctor),
+                    (exit, TrayAction::Exit),
+                    (exit_all, TrayAction::ExitAll),
                 ],
-                mini, cancel, start, stop, doctor,
-                tray_events, menu_events,
+                mini,
+                cancel,
+                start,
+                stop,
+                doctor,
+                tray_events,
+                menu_events,
                 indicator: Indicator::new(None, Grid::Unknown, false, false),
                 tooltip: String::new(),
                 summary_text: String::new(),
@@ -188,7 +214,11 @@ mod native {
                 }
             }
             for event in self.menu_events.try_iter() {
-                if let Some((_, action)) = self.menu_actions.iter().find(|(item, _)| item.id() == event.id()) {
+                if let Some((_, action)) = self
+                    .menu_actions
+                    .iter()
+                    .find(|(item, _)| item.id() == event.id())
+                {
                     actions.push(*action);
                 }
             }
@@ -203,9 +233,13 @@ mod native {
             can_cancel: bool,
             now: f64,
         ) {
-            let (grid, soc, output) = status.map_or((Grid::Unknown, None, None), |status| {
-                (status.primary.grid, status.primary.soc, status.primary.out_w)
-            });
+            let primary = status.map(|status| &status.primary);
+            let offline = primary.is_some_and(|primary| primary.offline);
+            let (grid, soc, output) = primary
+                .filter(|primary| !primary.offline)
+                .map_or((Grid::Unknown, None, None), |primary| {
+                    (primary.grid, primary.soc, primary.out_w)
+                });
             let deadline = status.and_then(|status| active_deadline(&status.shutdown, now));
             let indicator = Indicator::new(soc, grid, deadline.is_some(), connected);
             if self.indicator != indicator {
@@ -215,8 +249,18 @@ mod native {
                 }
                 self.indicator = indicator;
             }
-            let grid_text = if connected { grid.zh_text() } else { "后台已断开" };
-            let summary = format!("供电: {grid_text} · 电量 {} · 负载 {}", value(soc, 0, "%"), value(output, 0, "W"));
+            let grid_text = if offline {
+                "通信中断 / 设备离线"
+            } else if connected {
+                grid.zh_text()
+            } else {
+                "后台已断开"
+            };
+            let summary = format!(
+                "供电: {grid_text} · 电量 {} · 负载 {}",
+                value(soc, 0, "%"),
+                value(output, 0, "W")
+            );
             if self.summary_text != summary {
                 self.summary.set_text(&summary);
                 self.summary_text.clone_from(&summary);
@@ -230,7 +274,11 @@ mod native {
                 self.tooltip = tooltip;
             }
             if self.state != Some((connected, mini, can_cancel)) {
-                self.mini.set_text(if mini { "隐藏悬浮条" } else { "显示悬浮条" });
+                self.mini.set_text(if mini {
+                    "隐藏悬浮条"
+                } else {
+                    "显示悬浮条"
+                });
                 self.cancel.set_enabled(can_cancel);
                 self.start.set_enabled(!connected);
                 self.stop.set_enabled(connected);
@@ -257,5 +305,13 @@ impl TrayController {
         Vec::new()
     }
 
-    pub fn update(&mut self, _status: Option<&DaemonStatus>, _connected: bool, _mini: bool, _can_cancel: bool, _now: f64) {}
+    pub fn update(
+        &mut self,
+        _status: Option<&DaemonStatus>,
+        _connected: bool,
+        _mini: bool,
+        _can_cancel: bool,
+        _now: f64,
+    ) {
+    }
 }

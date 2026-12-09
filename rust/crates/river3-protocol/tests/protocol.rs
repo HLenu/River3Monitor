@@ -5,19 +5,23 @@ use md5::{Digest, Md5};
 use river3_core::grid::Charge;
 use river3_protocol::{
     app_auth::{
-        build_login_body, parse_envelope, parse_mqtt_credentials, resolve_app_host, valid_identifier,
-        AppTopics,
+        build_login_body, parse_envelope, parse_mqtt_credentials, resolve_app_host,
+        valid_identifier, AppTopics,
     },
     ble_crypto::{
-        auth_payload, build_time_sync_payload, decrypt_aes_cbc, derive_session_key, embedded_keydata,
-        encrypt_aes_cbc, BleHandshake, CryptoError, HandshakeAction, OutgoingPacket,
+        auth_payload, build_time_sync_payload, decrypt_aes_cbc, derive_session_key,
+        embedded_keydata, encrypt_aes_cbc, BleHandshake, CryptoError, HandshakeAction,
+        OutgoingPacket,
     },
     frame::{
         build_inner, build_outer, crc16, crc8, parse_inner, parse_inner_no_xor, Frame, FrameBuffer,
         FRAME_TYPE_COMMAND, FRAME_TYPE_PROTOCOL,
     },
     openapi::{flatten_quota, parse_openapi_envelope, sign_request},
-    proto::{decode_ble_payload, decode_json_quota, decode_mqtt, recognized_key, DecodeError, TelemetryCache},
+    proto::{
+        decode_ble_payload, decode_json_quota, decode_mqtt, recognized_key, DecodeError,
+        TelemetryCache,
+    },
     secp160r1::KeyPair,
 };
 use serde_json::json;
@@ -63,7 +67,13 @@ fn float_field(out: &mut Vec<u8>, field: u32, value: f32) {
 fn mqtt_header(func: u8, id: u8, src: u8, enc: u8, seq: u32, pdata: &[u8]) -> Vec<u8> {
     let mut header = Vec::new();
     bytes_field(&mut header, 1, pdata);
-    for (field, value) in [(2, src.into()), (6, enc.into()), (8, func.into()), (9, id.into()), (14, seq.into())] {
+    for (field, value) in [
+        (2, src.into()),
+        (6, enc.into()),
+        (8, func.into()),
+        (9, id.into()),
+        (14, seq.into()),
+    ] {
         varint_field(&mut header, field, value);
     }
     header
@@ -107,9 +117,15 @@ fn rejects_truncated_bad_wire_and_varints() {
     assert!(decode_ble_payload(254, 21, &[0x1d, 1]).is_err());
     assert!(decode_ble_payload(254, 21, &[0xff; 11]).is_err());
     assert!(decode_ble_payload(254, 21, &[0x1b]).is_err());
-    assert_eq!(decode_mqtt(&vec![0; 1024 * 1024 + 1]), Err(DecodeError::TooLarge));
+    assert_eq!(
+        decode_mqtt(&vec![0; 1024 * 1024 + 1]),
+        Err(DecodeError::TooLarge)
+    );
     let too_many_fields = [0x08, 0].repeat(16_385);
-    assert_eq!(decode_ble_payload(254, 21, &too_many_fields), Err(DecodeError::TooManyFields));
+    assert_eq!(
+        decode_ble_payload(254, 21, &too_many_fields),
+        Err(DecodeError::TooManyFields)
+    );
 }
 
 #[test]
@@ -155,7 +171,10 @@ fn routes_cms_bms_and_display_fallback_fields() {
     assert_eq!(raw["bms_max_cell_temp"], -4.0);
 
     let cms = [0x0a, 2, 0x08, 3]; // Nested field 1, zigzag(-2).
-    assert_eq!(decode_ble_payload(32, 2, &cms).unwrap()["msg32_2_1_cms_status_misc1"], -2.0);
+    assert_eq!(
+        decode_ble_payload(32, 2, &cms).unwrap()["msg32_2_1_cms_status_misc1"],
+        -2.0
+    );
 
     let mut packet = Vec::new();
     for (func, ids) in [
@@ -168,18 +187,22 @@ fn routes_cms_bms_and_display_fallback_fields() {
             let header = mqtt_header(func, id, 32, 1, 0x39, &[0x30, 77]);
             bytes_field(&mut packet, 1, &header);
             assert_eq!(decode_mqtt(&packet).unwrap()["soc"], 77.0);
-            assert!(decode_ble_payload(func, id, &[0x30, 77]).unwrap().is_empty());
+            assert!(decode_ble_payload(func, id, &[0x30, 77])
+                .unwrap()
+                .is_empty());
         }
     }
 }
 
 #[test]
 fn json_quota_fallback_has_bounded_known_scalar_keys() {
-    let raw = decode_json_quota(br#"{"data":{"quotaMap":{
+    let raw = decode_json_quota(
+        br#"{"data":{"quotaMap":{
         "bms_batt_soc":"88","pow_get_ac_in":23,"unknown":99,"cms_batt_soc":true,
         "temperature":"NaN","inv_temperature":"inf","remain_min":55,"min_dsg_soc":12,
         "batt_vol":"52.1","cell_temp":[],"bms_batt_vol":" -5 "
-    }}}"#);
+    }}}"#,
+    );
     assert_eq!(raw.len(), 6);
     assert_eq!(raw["bms_batt_soc"], 88.0);
     assert_eq!(raw["pow_get_ac_in"], 23.0);
@@ -187,7 +210,10 @@ fn json_quota_fallback_has_bounded_known_scalar_keys() {
     assert_eq!(raw["min_dsg_soc"], 12.0);
     assert_eq!(raw["batt_vol"], 52.1);
     assert_eq!(raw["bms_batt_vol"], -5.0);
-    assert_eq!(decode_json_quota(br#"{"quotaMap":{"soc":55}}"#)["soc"], 55.0);
+    assert_eq!(
+        decode_json_quota(br#"{"quotaMap":{"soc":55}}"#)["soc"],
+        55.0
+    );
     assert!(decode_json_quota(b"bad bytes").is_empty());
     assert!(recognized_key("plug_in_info_ac_in_flag"));
     assert!(recognized_key("msg32_2_1_cms_min_dsg_soc"));
@@ -211,7 +237,9 @@ fn cache_projects_all_metrics_and_preserves_timestamps() {
             ("bms_max_cell_temp", -1.0),
             ("bms_batt_vol", 52.0),
             ("plug_in_info_ac_charger_flag", 0.0),
-        ].map(|(key, value)| (key.to_owned(), value)).into(),
+        ]
+        .map(|(key, value)| (key.to_owned(), value))
+        .into(),
         10,
     );
     cache.merge([("pow_get_ac_in".into(), 5.0)].into(), 20);
@@ -255,7 +283,10 @@ fn crc_and_frame_encoders_match_v2_vectors() {
     let old = build_inner(0x21, 0x35, 0xfe, 0x15, &[0x55, 0x77], 0x1234_5678, 2);
     assert_eq!(old, hex::<20>("aa0202009f0d7856341200002135fe1555775267"));
     assert_eq!(parse_inner(&old).unwrap().command, (0xfe, 0x15));
-    assert_eq!(build_outer(1, &[0x55, 0x77]), hex::<10>("5a5a1001040055773e50"));
+    assert_eq!(
+        build_outer(1, &[0x55, 0x77]),
+        hex::<10>("5a5a1001040055773e50")
+    );
 }
 
 #[test]
@@ -267,7 +298,11 @@ fn ble_inner_crc_xor_and_raw_payload() {
     let inner = parse_inner(&packet).unwrap();
     assert_eq!(inner.payload, data);
     assert_eq!(parse_inner_no_xor(&packet).unwrap().payload, ciphertext);
-    assert_eq!(decode_ble_payload(inner.command.0, inner.command.1, &inner.payload).unwrap()["pow_in_sum_w"], 123.0);
+    assert_eq!(
+        decode_ble_payload(inner.command.0, inner.command.1, &inner.payload).unwrap()
+            ["pow_in_sum_w"],
+        123.0
+    );
     let mut bad = packet.clone();
     bad[8] ^= 1;
     assert!(parse_inner(&bad).is_none());
@@ -291,7 +326,13 @@ fn frame_buffer_handles_every_split_and_noise() {
         let mut frames = buffer.feed(&both[..split]);
         frames.extend(buffer.feed(&both[split..]));
         assert_eq!(frames.len(), 2, "split {split}");
-        assert_eq!(frames[0], Frame::Encrypted { frame_type: 1, payload: vec![1, 2, 3, 4] });
+        assert_eq!(
+            frames[0],
+            Frame::Encrypted {
+                frame_type: 1,
+                payload: vec![1, 2, 3, 4]
+            }
+        );
         assert_eq!(frames[1], Frame::Inner(parse_inner(&b).unwrap()));
     }
     let mut buffer = FrameBuffer::default();
@@ -304,35 +345,56 @@ fn frame_buffer_handles_every_split_and_noise() {
     let payload = vec![0x5a; 65_533];
     let mut large = vec![0; 66_000];
     large.extend(build_outer(0, &payload));
-    assert_eq!(buffer.feed(&large), vec![Frame::Encrypted { frame_type: 0, payload }]);
+    assert_eq!(
+        buffer.feed(&large),
+        vec![Frame::Encrypted {
+            frame_type: 0,
+            payload
+        }]
+    );
 }
 
 #[test]
 fn secp160r1_matches_python_public_keys_and_shared_secret() {
     let a = KeyPair::from_private_bytes(&hex("123456789abcdef123456789abcdef123456789a")).unwrap();
     let b = KeyPair::from_private_bytes(&hex("fedcba9876543210fedcba9876543210fedcba98")).unwrap();
-    assert_eq!(*a.public_bytes(), hex::<40>(concat!(
-        "7ea734d2e3493b4e1b9f41ca500c742490a0db76",
-        "99bdd6edff8c9dd030d7c793328abb7fa507654b"
-    )));
-    assert_eq!(*b.public_bytes(), hex::<40>(concat!(
-        "59387ed7cb06a8b888459585789e7b8d4435d744",
-        "b339b93ca73f1889f6e206ec067c45f1a30e867e"
-    )));
+    assert_eq!(
+        *a.public_bytes(),
+        hex::<40>(concat!(
+            "7ea734d2e3493b4e1b9f41ca500c742490a0db76",
+            "99bdd6edff8c9dd030d7c793328abb7fa507654b"
+        ))
+    );
+    assert_eq!(
+        *b.public_bytes(),
+        hex::<40>(concat!(
+            "59387ed7cb06a8b888459585789e7b8d4435d744",
+            "b339b93ca73f1889f6e206ec067c45f1a30e867e"
+        ))
+    );
     let expected = hex("3ae025f87861a48026ea8d7343f0d757b0807608");
     assert_eq!(a.shared_secret(b.public_bytes()).unwrap(), expected);
     assert_eq!(b.shared_secret(a.public_bytes()).unwrap(), expected);
     let largest = KeyPair::from_private_bytes(&[0xff; 20]).unwrap();
-    assert_eq!(*largest.public_bytes(), hex::<40>(concat!(
-        "6c3376c8f0775ace58d29e87021f050d40f6dc02",
-        "8ababf06fe9a60f3b2bb5d5b82805de8f198a9e6"
-    )));
+    assert_eq!(
+        *largest.public_bytes(),
+        hex::<40>(concat!(
+            "6c3376c8f0775ace58d29e87021f050d40f6dc02",
+            "8ababf06fe9a60f3b2bb5d5b82805de8f198a9e6"
+        ))
+    );
     assert!(KeyPair::from_private_bytes(&[0; 20]).is_err());
 
     let mut invalid = *b.public_bytes();
     invalid[39] ^= 1;
-    assert_eq!(a.shared_secret(&invalid), Err(CryptoError::InvalidPublicKey));
-    assert_eq!(a.shared_secret(&[0xff; 40]), Err(CryptoError::InvalidPublicKey));
+    assert_eq!(
+        a.shared_secret(&invalid),
+        Err(CryptoError::InvalidPublicKey)
+    );
+    assert_eq!(
+        a.shared_secret(&[0xff; 40]),
+        Err(CryptoError::InvalidPublicKey)
+    );
 }
 
 #[test]
@@ -350,7 +412,10 @@ fn embedded_keydata_and_session_key_match_python() {
         derive_session_key(&keydata[..position + 15], [0x17, 0x32], &srand),
         Err(CryptoError::SeedOutOfBounds)
     );
-    assert_eq!(derive_session_key(keydata, [0, 0], &srand), Err(CryptoError::SeedOutOfBounds));
+    assert_eq!(
+        derive_session_key(keydata, [0, 0], &srand),
+        Err(CryptoError::SeedOutOfBounds)
+    );
 }
 
 #[test]
@@ -358,7 +423,10 @@ fn cbc_matches_python_and_tolerates_partial_blocks_and_invalid_padding() {
     let data: [u8; 16] = std::array::from_fn(|index| index as u8);
     let iv = [0; 16];
     let ciphertext = encrypt_aes_cbc(&data, &data, &iv);
-    assert_eq!(ciphertext, hex::<32>("0a940bb5416ef045f1c39458c653ea5ad172ce43bf147f4dffa206c1d372ddca"));
+    assert_eq!(
+        ciphertext,
+        hex::<32>("0a940bb5416ef045f1c39458c653ea5ad172ce43bf147f4dffa206c1d372ddca")
+    );
     let mut trailing = ciphertext.clone();
     trailing.extend([0xff; 3]);
     assert_eq!(decrypt_aes_cbc(&trailing, &data, &iv), data);
@@ -372,7 +440,11 @@ fn cbc_matches_python_and_tolerates_partial_blocks_and_invalid_padding() {
 
 fn outer(packet: &[u8]) -> (u8, Vec<u8>) {
     let frames = FrameBuffer::default().feed(packet);
-    let [Frame::Encrypted { frame_type, payload }] = frames.as_slice() else {
+    let [Frame::Encrypted {
+        frame_type,
+        payload,
+    }] = frames.as_slice()
+    else {
         panic!("expected exactly one outer frame");
     };
     (*frame_type, payload.clone())
@@ -387,8 +459,10 @@ fn send(action: HandshakeAction) -> OutgoingPacket {
 
 #[test]
 fn simulated_ble_handshake_authenticates_syncs_and_decrypts_telemetry() {
-    let client = KeyPair::from_private_bytes(&hex("123456789abcdef123456789abcdef123456789a")).unwrap();
-    let device = KeyPair::from_private_bytes(&hex("fedcba9876543210fedcba9876543210fedcba98")).unwrap();
+    let client =
+        KeyPair::from_private_bytes(&hex("123456789abcdef123456789abcdef123456789a")).unwrap();
+    let device =
+        KeyPair::from_private_bytes(&hex("fedcba9876543210fedcba9876543210fedcba98")).unwrap();
     let (mut handshake, hello) = BleHandshake::start_with_keypair("123", "TESTSN", client);
     assert!(!hello.write_with_response);
     let (frame_type, hello) = outer(&hello.data);
@@ -428,20 +502,43 @@ fn simulated_ble_handshake_authenticates_syncs_and_decrypts_telemetry() {
     assert_eq!(ty, FRAME_TYPE_PROTOCOL);
     let key = hex("95aa2281720863e16ffc21b781c53ca5");
     let auth = parse_inner_no_xor(&decrypt_aes_cbc(&auth, &key, &iv)).unwrap();
-    assert_eq!((auth.src, auth.dst, auth.command, auth.seq, auth.version), (0x21, 0x35, (0x35, 0x86), 1, 3));
+    assert_eq!(
+        (auth.src, auth.dst, auth.command, auth.seq, auth.version),
+        (0x21, 0x35, (0x35, 0x86), 1, 3)
+    );
     assert_eq!(auth.payload.as_slice(), b"39FDFA66FE60B18B8A31C53315EB0AB8");
     assert_eq!(auth.payload, auth_payload("123", "TESTSN"));
 
-    let response = |code| {
+    let response = |src, dst, cmd_set, cmd_id, code| {
         // Some auth replies use v0x13 without the telemetry XOR.
-        let reply = build_inner(0x35, 0x21, 0x35, 0x86, &[code], 9, 0x13);
-        outer(&build_outer(FRAME_TYPE_PROTOCOL, &encrypt_aes_cbc(&reply, &key, &iv)))
+        let reply = build_inner(src, dst, cmd_set, cmd_id, &[code], 9, 0x13);
+        outer(&build_outer(
+            FRAME_TYPE_PROTOCOL,
+            &encrypt_aes_cbc(&reply, &key, &iv),
+        ))
     };
-    let (ty, denied) = response(7);
-    assert!(matches!(handshake.on_outer_frame(ty, &denied, now), Err(CryptoError::AuthRejected)));
-    let (ty, authorized) = response(0);
-    let HandshakeAction::Authenticated { session, time_sync_packet } =
-        handshake.on_outer_frame(ty, &authorized, now).unwrap()
+    for (src, dst, cmd_set, cmd_id) in [
+        (0x35, 0x21, 0xfe, 0x15),
+        (0x35, 0x21, 0x35, 0x85),
+        (0x21, 0x21, 0x35, 0x86),
+        (0x35, 0x35, 0x35, 0x86),
+    ] {
+        let (ty, unrelated) = response(src, dst, cmd_set, cmd_id, 0);
+        assert!(matches!(
+            handshake.on_outer_frame(ty, &unrelated, now),
+            Err(CryptoError::InvalidAuthReply)
+        ));
+    }
+    let (ty, denied) = response(0x35, 0x21, 0x35, 0x86, 7);
+    assert!(matches!(
+        handshake.on_outer_frame(ty, &denied, now),
+        Err(CryptoError::AuthRejected)
+    ));
+    let (ty, authorized) = response(0x35, 0x21, 0x35, 0x86, 0);
+    let HandshakeAction::Authenticated {
+        session,
+        time_sync_packet,
+    } = handshake.on_outer_frame(ty, &authorized, now).unwrap()
     else {
         panic!("expected successful authentication");
     };
@@ -449,7 +546,10 @@ fn simulated_ble_handshake_authenticates_syncs_and_decrypts_telemetry() {
     let (ty, data) = outer(&time_sync_packet.data);
     assert_eq!(ty, FRAME_TYPE_PROTOCOL);
     let sync = parse_inner_no_xor(&decrypt_aes_cbc(&data, &key, &iv)).unwrap();
-    assert_eq!((sync.src, sync.dst, sync.command, sync.seq, sync.version), (0x21, 0x35, (0x01, 0x52), 2, 3));
+    assert_eq!(
+        (sync.src, sync.dst, sync.command, sync.seq, sync.version),
+        (0x21, 0x35, (0x01, 0x52), 2, 3)
+    );
     assert_eq!(sync.payload, [0x08, 0x80, 0xe2, 0xcf, 0xaa, 0x06]);
     assert_eq!(build_time_sync_payload(0), [8, 0]);
     let mut max_time = vec![8];
@@ -470,7 +570,11 @@ fn simulated_ble_handshake_authenticates_syncs_and_decrypts_telemetry() {
     assert_eq!(session.encrypt_inner(&telemetry), wire);
     let inner = session.decrypt_telemetry_frame(&payload).unwrap();
     assert_eq!(inner.command, (0xfe, 0x15));
-    assert_eq!(decode_ble_payload(inner.command.0, inner.command.1, &inner.payload).unwrap()["bms_batt_soc"], 77.0);
+    assert_eq!(
+        decode_ble_payload(inner.command.0, inner.command.1, &inner.payload).unwrap()
+            ["bms_batt_soc"],
+        77.0
+    );
 }
 
 #[test]
@@ -485,10 +589,22 @@ fn openapi_signature_matches_python() {
     assert_eq!(signed.nonce, "123456");
     assert_eq!(signed.timestamp_ms, "1700000000123");
     assert_eq!(signed.query, "a=x y&sn=TEST&z=+/=");
-    assert_eq!(signed.sign, "909041e8174d4be30b4ecb68b34aa31a9fc171d44900737ef964a3949489582e");
-    let signed = sign_request("access", "secret", &BTreeMap::new(), 123_456, 1_700_000_000_123);
+    assert_eq!(
+        signed.sign,
+        "909041e8174d4be30b4ecb68b34aa31a9fc171d44900737ef964a3949489582e"
+    );
+    let signed = sign_request(
+        "access",
+        "secret",
+        &BTreeMap::new(),
+        123_456,
+        1_700_000_000_123,
+    );
     assert!(signed.query.is_empty());
-    assert_eq!(signed.sign, "f52aa6166ef09d2f128e200488cbd75e4cad557f3315ec4bbdc1fd4700d1251b");
+    assert_eq!(
+        signed.sign,
+        "f52aa6166ef09d2f128e200488cbd75e4cad557f3315ec4bbdc1fd4700d1251b"
+    );
 }
 
 #[test]
@@ -502,11 +618,19 @@ fn openapi_validates_envelopes_and_flattens_quota_paths() {
     ] {
         assert!(parse_openapi_envelope(payload).is_ok());
     }
-    for payload in [br#"[]"#.as_slice(), br#"{"code":200}"#, br#"{"code":false}"#, br#"{"message":"failed"}"#] {
+    for payload in [
+        br#"[]"#.as_slice(),
+        br#"{"code":200}"#,
+        br#"{"code":false}"#,
+        br#"{"message":"failed"}"#,
+    ] {
         assert!(parse_openapi_envelope(payload).is_err());
     }
-    let response = parse_openapi_envelope(br#"{"code":"0","data":{"device":{"pd":{"watts":25,"volts":"220",
-        "flag":true,"bad":"NaN","array":[1]}},"pd.watts":30}}"#).unwrap();
+    let response = parse_openapi_envelope(
+        br#"{"code":"0","data":{"device":{"pd":{"watts":25,"volts":"220",
+        "flag":true,"bad":"NaN","array":[1]}},"pd.watts":30}}"#,
+    )
+    .unwrap();
     let raw = flatten_quota(&response["data"]);
     assert_eq!(raw.len(), 4);
     assert_eq!(raw["device.pd.watts"], 25.0);
@@ -519,7 +643,10 @@ fn openapi_validates_envelopes_and_flattens_quota_paths() {
 #[test]
 fn app_login_envelopes_certification_and_topics() {
     let email = build_login_body(" sample@example.invalid ", "test", "86").unwrap();
-    assert_eq!(email, json!({"email":"sample@example.invalid","password":"dGVzdA==","scene":"IOT_APP","userType":"ECOFLOW"}));
+    assert_eq!(
+        email,
+        json!({"email":"sample@example.invalid","password":"dGVzdA==","scene":"IOT_APP","userType":"ECOFLOW"})
+    );
     let phone = build_login_body("+86 13800000000", "test", "+86").unwrap();
     assert_eq!(phone["phone"], "13800000000");
     assert_eq!(phone["areaCode"], "86");
@@ -529,13 +656,22 @@ fn app_login_envelopes_certification_and_topics() {
 
     assert_eq!(resolve_app_host("86", None).unwrap(), "api-cn.ecoflow.com");
     assert_eq!(resolve_app_host("1", None).unwrap(), "api.ecoflow.com");
-    assert_eq!(resolve_app_host("86", Some("api-e.ecoflow.com")).unwrap(), "api-e.ecoflow.com");
-    assert_eq!(resolve_app_host("86", Some("api-a.ecoflow.com")).unwrap(), "api-a.ecoflow.com");
+    assert_eq!(
+        resolve_app_host("86", Some("api-e.ecoflow.com")).unwrap(),
+        "api-e.ecoflow.com"
+    );
+    assert_eq!(
+        resolve_app_host("86", Some("api-a.ecoflow.com")).unwrap(),
+        "api-a.ecoflow.com"
+    );
     assert!(resolve_app_host("86", Some("example.invalid")).is_err());
     assert!(valid_identifier("TEST-123_abc"));
     assert!(!valid_identifier("device/#"));
 
-    assert_eq!(parse_envelope(br#"{"code":0,"message":"success","data":{"token":"test"}}"#).unwrap(), json!({"token":"test"}));
+    assert_eq!(
+        parse_envelope(br#"{"code":0,"message":"success","data":{"token":"test"}}"#).unwrap(),
+        json!({"token":"test"})
+    );
     assert!(parse_envelope(br#"{"code":200,"message":"","data":{}}"#).is_ok());
     assert!(parse_envelope(br#"{"code":8513,"data":{}}"#).is_err());
     assert!(parse_envelope(br#"{"code":0,"data":null}"#).is_err());
@@ -553,7 +689,13 @@ fn app_login_envelopes_certification_and_topics() {
         assert!(parse_mqtt_credentials(&cert, "123".into()).is_err());
     }
     cert["port"] = json!(8_883);
-    for broker in ["mqtt://example.invalid", "mqtt..example.invalid", "-bad.example.invalid", "broker:8883", ""] {
+    for broker in [
+        "mqtt://example.invalid",
+        "mqtt..example.invalid",
+        "-bad.example.invalid",
+        "broker:8883",
+        "",
+    ] {
         cert["url"] = json!(broker);
         assert!(parse_mqtt_credentials(&cert, "123".into()).is_err());
     }
@@ -566,4 +708,35 @@ fn app_login_envelopes_certification_and_topics() {
     assert!(topics.accepts(&topics.reply));
     assert!(!topics.accepts(&topics.get));
     assert!(!topics.accepts("/app/device/property/OTHER"));
+}
+
+#[test]
+fn openapi_dotted_quota_projects_into_timestamped_metrics() {
+    let raw = flatten_quota(&json!({
+        "bms_bmsStatus": {"soc": 65, "temp": 26, "vol": 13.5},
+        "inv": {"inputWatts": 11, "acInVol": 230},
+        "pd": {"wattsInSum": 20, "chgDsgState": 2, "wattsOutSum": 7, "remainTime": 90},
+        "mppt.inWatts": 9,
+        "bms_emsStatus": {"maxChargeSoc": 95, "minDsgSoc": 5}
+    }));
+    let mut cache = TelemetryCache::default();
+    cache.merge(raw, 100);
+    let m = cache.snapshot(101, 1);
+    for (datum, value) in [
+        (m.soc, 65.0),
+        (m.ac_power, 11.0),
+        (m.total_power, 20.0),
+        (m.output, 7.0),
+        (m.voltage, 230.0),
+        (m.remain_min, 90.0),
+        (m.temp_c, 26.0),
+        (m.batt_vol, 13.5),
+        (m.solar, 9.0),
+        (m.ceiling, 95.0),
+        (m.floor, 5.0),
+    ] {
+        assert_eq!(datum.map(|d| (d.value, d.at_ms)), Some((value, 100)));
+    }
+    assert_eq!(m.charge.unwrap().value, Charge::Charging);
+    assert!(cache.snapshot(102, 1).latest().is_none());
 }

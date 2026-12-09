@@ -9,7 +9,7 @@ use river3_ipc::{
     ChannelDelivery, EventRecord, HistoryPoint, HistoryResponse, HistorySummary, NotifyAuditRecord,
     UptimeSlot,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -57,6 +57,19 @@ impl HistoryStore {
              PRAGMA foreign_keys = ON;",
         )?;
         init_schema(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Opens a read-only SQLite connection (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`)
+    /// so concurrent readers never contend on the writer's schema/write lock.
+    pub fn open_reader(path: &Path) -> Result<Self, StorageError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -179,7 +192,7 @@ impl HistoryStore {
         Ok(conn.last_insert_rowid())
     }
 
-    /// Queries history summary, downsampled points, and 48-slot uptime bar.
+    /// Queries history summary, downsampled points, and 48-slot uptime bar in a single streaming pass.
     pub fn query_history(
         &self,
         device_id: Option<&str>,
@@ -187,11 +200,46 @@ impl HistoryStore {
         max_points: usize,
         now_epoch: f64,
     ) -> Result<HistoryResponse, StorageError> {
-        let rows = self.load_sample_rows(device_id, (hours > 0.0).then_some((hours, now_epoch)))?;
+        let conn = self.lock_conn()?;
+        let dev = device_id.map(str::trim).filter(|s| !s.is_empty());
+        let cutoff_ms = (hours > 0.0 && now_epoch.is_finite())
+            .then(|| ((now_epoch - hours * 3600.0) * 1000.0).round() as i64);
 
-        if rows.is_empty() {
+        let (total_rows_i64, min_ts_ms, max_ts_ms): (i64, Option<i64>, Option<i64>) =
+            match (dev, cutoff_ms) {
+                (Some(dev_id), Some(cut)) => conn.query_row(
+                    "SELECT COUNT(*), MIN(ts_ms), MAX(ts_ms)
+                     FROM samples WHERE device_id = ?1 AND ts_ms >= ?2",
+                    params![dev_id, cut],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?,
+                (Some(dev_id), None) => conn.query_row(
+                    "SELECT COUNT(*), MIN(ts_ms), MAX(ts_ms)
+                     FROM samples WHERE device_id = ?1",
+                    params![dev_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?,
+                (None, Some(cut)) => conn.query_row(
+                    "SELECT COUNT(*), MIN(ts_ms), MAX(ts_ms)
+                     FROM samples WHERE ts_ms >= ?1",
+                    params![cut],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?,
+                (None, None) => conn.query_row(
+                    "SELECT COUNT(*), MIN(ts_ms), MAX(ts_ms) FROM samples",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?,
+            };
+
+        let total_rows = usize::try_from(total_rows_i64.max(0)).unwrap_or(0);
+        if total_rows == 0 {
             let uptime_slots = if hours > 0.0 && now_epoch.is_finite() {
-                build_uptime_slots(&[], now_epoch - hours * 3600.0, now_epoch)
+                finalize_uptime_slots(
+                    &[(false, false, 0); UPTIME_SLOT_COUNT],
+                    now_epoch - hours * 3600.0,
+                    now_epoch,
+                )
             } else {
                 Vec::new()
             };
@@ -215,25 +263,67 @@ impl HistoryStore {
             });
         }
 
-        let summary = compute_summary(&rows, hours);
-        let points = downsample_points(&rows, max_points);
-
         let (win_start, win_end) = if hours > 0.0 && now_epoch.is_finite() {
             (now_epoch - hours * 3600.0, now_epoch)
         } else {
-            let first = rows.first().map(|r| r.ts_ms as f64 / 1000.0).unwrap_or(now_epoch);
-            let last = rows.last().map(|r| r.ts_ms as f64 / 1000.0).unwrap_or(now_epoch);
+            let first = min_ts_ms.map_or(now_epoch, |ms| ms as f64 / 1000.0);
+            let last = max_ts_ms.map_or(now_epoch, |ms| ms as f64 / 1000.0);
             (first, last.max(first + 1.0))
         };
-        let uptime_slots = build_uptime_slots(&rows, win_start, win_end);
-        let uptime_pct = compute_uptime_pct(&rows);
 
-        Ok(HistoryResponse {
-            summary,
-            points,
-            uptime_slots,
-            uptime_pct,
-        })
+        let mut acc = HistoryStreamAcc::new(hours, max_points, total_rows, win_start, win_end);
+
+        match (dev, cutoff_ms) {
+            (Some(dev_id), Some(cut)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT ts_ms, grid, soc, out_w, in_w
+                     FROM samples
+                     WHERE device_id = ?1 AND ts_ms >= ?2
+                     ORDER BY ts_ms ASC, id ASC",
+                )?;
+                let mut rows = stmt.query(params![dev_id, cut])?;
+                while let Some(row) = rows.next()? {
+                    acc.push_row(row)?;
+                }
+            }
+            (Some(dev_id), None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT ts_ms, grid, soc, out_w, in_w
+                     FROM samples
+                     WHERE device_id = ?1
+                     ORDER BY ts_ms ASC, id ASC",
+                )?;
+                let mut rows = stmt.query(params![dev_id])?;
+                while let Some(row) = rows.next()? {
+                    acc.push_row(row)?;
+                }
+            }
+            (None, Some(cut)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT ts_ms, grid, soc, out_w, in_w
+                     FROM samples
+                     WHERE ts_ms >= ?1
+                     ORDER BY ts_ms ASC, id ASC",
+                )?;
+                let mut rows = stmt.query(params![cut])?;
+                while let Some(row) = rows.next()? {
+                    acc.push_row(row)?;
+                }
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT ts_ms, grid, soc, out_w, in_w
+                     FROM samples
+                     ORDER BY ts_ms ASC, id ASC",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    acc.push_row(row)?;
+                }
+            }
+        }
+
+        Ok(acc.finish())
     }
 
     /// Queries most recent events (newest first), optionally scoped by `device_id`.
@@ -345,9 +435,8 @@ impl HistoryStore {
         let mut inserted = 0usize;
 
         {
-            let mut exists_stmt = tx.prepare(
-                "SELECT 1 FROM samples WHERE device_id = ?1 AND ts_ms = ?2 LIMIT 1",
-            )?;
+            let mut exists_stmt =
+                tx.prepare("SELECT 1 FROM samples WHERE device_id = ?1 AND ts_ms = ?2 LIMIT 1")?;
             let mut insert_stmt = tx.prepare(
                 "INSERT INTO samples (
                     ts_ms, device_id, device_name, source, grid, soc, out_w, in_w,
@@ -373,27 +462,18 @@ impl HistoryStore {
                 let remain_min = col_f64(row, &col_idx, "remain_min");
                 let temp_c = col_f64(row, &col_idx, "temp");
 
-                let already_exists = match exists_stmt
-                    .query_row(params![&device, ts_ms], |_| Ok(()))
-                {
-                    Ok(()) => true,
-                    Err(rusqlite::Error::QueryReturnedNoRows) => false,
-                    Err(err) => return Err(StorageError::Sqlite(err)),
-                };
+                let already_exists =
+                    match exists_stmt.query_row(params![&device, ts_ms], |_| Ok(())) {
+                        Ok(()) => true,
+                        Err(rusqlite::Error::QueryReturnedNoRows) => false,
+                        Err(err) => return Err(StorageError::Sqlite(err)),
+                    };
                 if already_exists {
                     continue;
                 }
 
                 insert_stmt.execute(params![
-                    ts_ms,
-                    &device,
-                    &device,
-                    &source,
-                    grid_sql,
-                    soc,
-                    out_w,
-                    in_w,
-                    remain_min,
+                    ts_ms, &device, &device, &source, grid_sql, soc, out_w, in_w, remain_min,
                     temp_c,
                 ])?;
                 inserted += 1;
@@ -472,7 +552,11 @@ impl HistoryStore {
 
     /// Deletes samples, events, and notification audit entries older than `retention_days`.
     /// Returns total deleted rows across all three tables.
-    pub fn prune_older_than(&self, retention_days: u32, now_ms: i64) -> Result<usize, StorageError> {
+    pub fn prune_older_than(
+        &self,
+        retention_days: u32,
+        now_ms: i64,
+    ) -> Result<usize, StorageError> {
         let cutoff_ms = now_ms.saturating_sub(i64::from(retention_days) * 86_400_000);
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
@@ -522,10 +606,7 @@ impl HistoryStore {
                 s.last_time.as_deref().unwrap_or(""),
                 s.rows
             ),
-            format!(
-                "市电中断：{} 次，合计 {} 分钟",
-                s.outages, s.outage_minutes
-            ),
+            format!("市电中断：{} 次，合计 {} 分钟", s.outages, s.outage_minutes),
             format!("最低电量：{soc_min}　当前电量：{soc_last}"),
             format!("输出功率：平均 {out_avg} W，峰值 {out_max} W"),
         ];
@@ -558,9 +639,8 @@ impl HistoryStore {
     ) -> Result<Vec<SampleRow>, StorageError> {
         let conn = self.lock_conn()?;
         let dev = device_id.map(str::trim).filter(|s| !s.is_empty());
-        let cutoff_ms = window.map(|(hours, now_epoch)| {
-            ((now_epoch - hours * 3600.0) * 1000.0).round() as i64
-        });
+        let cutoff_ms =
+            window.map(|(hours, now_epoch)| ((now_epoch - hours * 3600.0) * 1000.0).round() as i64);
 
         let mut out = Vec::new();
         match (dev, cutoff_ms) {
@@ -737,128 +817,209 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-fn compute_summary(rows: &[SampleRow], hours: f64) -> HistorySummary {
-    let mut outages: u64 = 0;
-    let mut outage_seconds: f64 = 0.0;
-    let mut prev_grid = Grid::Unknown;
-    let mut outage_start: Option<f64> = None;
+struct HistoryStreamAcc {
+    hours: f64,
+    max_points: usize,
+    total_rows: usize,
+    row_idx: usize,
+    sample_k: usize,
+    points: Vec<HistoryPoint>,
+    outages: u64,
+    outage_seconds: f64,
+    prev_grid: Grid,
+    outage_start: Option<f64>,
+    soc_min: Option<f64>,
+    soc_last: Option<f64>,
+    out_w_sum: f64,
+    out_w_cnt: u64,
+    out_w_max: Option<f64>,
+    est_wh: Option<f64>,
+    prev_power: Option<(f64, f64)>,
+    first_ts_ms: Option<i64>,
+    last_ts_ms: Option<i64>,
+    win_start: f64,
+    win_end: f64,
+    slot_dur: f64,
+    slots: [(bool, bool, u32); UPTIME_SLOT_COUNT],
+    online_count: u64,
+    known_count: u64,
+}
 
-    let mut soc_min: Option<f64> = None;
-    let mut soc_last: Option<f64> = None;
-    let mut out_w_sum: f64 = 0.0;
-    let mut out_w_cnt: u64 = 0;
-    let mut out_w_max: Option<f64> = None;
+impl HistoryStreamAcc {
+    fn new(hours: f64, max_points: usize, total_rows: usize, win_start: f64, win_end: f64) -> Self {
+        let span = (win_end - win_start).max(1.0);
+        Self {
+            hours,
+            max_points,
+            total_rows,
+            row_idx: 0,
+            sample_k: 0,
+            points: Vec::with_capacity(max_points.min(total_rows)),
+            outages: 0,
+            outage_seconds: 0.0,
+            prev_grid: Grid::Unknown,
+            outage_start: None,
+            soc_min: None,
+            soc_last: None,
+            out_w_sum: 0.0,
+            out_w_cnt: 0,
+            out_w_max: None,
+            est_wh: None,
+            prev_power: None,
+            first_ts_ms: None,
+            last_ts_ms: None,
+            win_start,
+            win_end,
+            slot_dur: span / UPTIME_SLOT_COUNT as f64,
+            slots: [(false, false, 0); UPTIME_SLOT_COUNT],
+            online_count: 0,
+            known_count: 0,
+        }
+    }
 
-    let mut est_wh: Option<f64> = None;
-    let mut prev_power: Option<(f64, f64)> = None;
+    fn push_row(&mut self, row: &rusqlite::Row<'_>) -> Result<(), rusqlite::Error> {
+        let ts_ms: i64 = row.get(0)?;
+        let grid = sql_to_grid(row.get(1)?);
+        let soc: Option<f64> = row.get(2)?;
+        let out_w: Option<f64> = row.get(3)?;
+        let in_w: Option<f64> = row.get(4)?;
 
-    for row in rows {
-        let ts = row.ts_ms as f64 / 1000.0;
-        if row.grid == Grid::Offline {
-            if prev_grid != Grid::Offline {
-                outages += 1;
-                outage_start = Some(ts);
+        if self.first_ts_ms.is_none() {
+            self.first_ts_ms = Some(ts_ms);
+        }
+        self.last_ts_ms = Some(ts_ms);
+
+        let ts = ts_ms as f64 / 1000.0;
+        if grid == Grid::Offline {
+            if self.prev_grid != Grid::Offline {
+                self.outages += 1;
+                self.outage_start = Some(ts);
             }
-        } else if prev_grid == Grid::Offline {
-            if let Some(start) = outage_start.take() {
-                outage_seconds += (ts - start).max(0.0);
+        } else if self.prev_grid == Grid::Offline {
+            if let Some(start) = self.outage_start.take() {
+                self.outage_seconds += (ts - start).max(0.0);
             }
         }
-        prev_grid = row.grid;
+        self.prev_grid = grid;
 
-        if let Some(soc) = row.soc.filter(|v| v.is_finite()) {
-            soc_min = Some(soc_min.map_or(soc, |m| m.min(soc)));
-            soc_last = Some(soc);
+        if let Some(s) = soc.filter(|v| v.is_finite()) {
+            self.soc_min = Some(self.soc_min.map_or(s, |m| m.min(s)));
+            self.soc_last = Some(s);
         }
-        if let Some(watts) = row.out_w.filter(|v| v.is_finite()) {
-            out_w_sum += watts;
-            out_w_cnt += 1;
-            out_w_max = Some(out_w_max.map_or(watts, |m| m.max(watts)));
-
+        if let Some(watts) = out_w.filter(|v| v.is_finite()) {
+            self.out_w_sum += watts;
+            self.out_w_cnt += 1;
+            self.out_w_max = Some(self.out_w_max.map_or(watts, |m| m.max(watts)));
             if ts.is_finite() {
-                if let Some((prev_ts, prev_watts)) = prev_power {
-                    let acc = est_wh.get_or_insert(0.0);
+                if let Some((prev_ts, prev_watts)) = self.prev_power {
+                    let acc = self.est_wh.get_or_insert(0.0);
                     let dt = ts - prev_ts;
                     if dt > 0.0 && dt <= 3600.0 {
                         *acc += prev_watts * dt / 3600.0;
                     }
                 }
-                prev_power = Some((ts, watts));
+                self.prev_power = Some((ts, watts));
             }
         }
-    }
 
-    if let (Some(start), Some(last)) = (outage_start, rows.last()) {
-        let last_ts = last.ts_ms as f64 / 1000.0;
-        outage_seconds += (last_ts - start).max(0.0);
-    }
-
-    HistorySummary {
-        rows: rows.len() as u64,
-        hours,
-        outages,
-        outage_minutes: round1(outage_seconds / 60.0),
-        soc_min,
-        soc_last,
-        out_w_avg: (out_w_cnt > 0).then(|| round1(out_w_sum / out_w_cnt as f64)),
-        out_w_max,
-        est_wh: est_wh.map(round1),
-        first_time: rows.first().map(|r| format_local_ms(r.ts_ms)),
-        last_time: rows.last().map(|r| format_local_ms(r.ts_ms)),
-    }
-}
-
-fn to_history_point(row: &SampleRow) -> HistoryPoint {
-    HistoryPoint {
-        ts_epoch: row.ts_ms as f64 / 1000.0,
-        soc: row.soc,
-        out_w: row.out_w,
-        in_w: row.in_w,
-        grid: row.grid,
-    }
-}
-
-fn downsample_points(rows: &[SampleRow], max_points: usize) -> Vec<HistoryPoint> {
-    if max_points == 0 || rows.is_empty() {
-        return Vec::new();
-    }
-    if rows.len() <= max_points {
-        return rows.iter().map(to_history_point).collect();
-    }
-    if max_points == 1 {
-        return vec![to_history_point(&rows[rows.len() - 1])];
-    }
-    let last_idx = rows.len() - 1;
-    let denom = max_points - 1;
-    (0..max_points)
-        .map(|i| {
-            let idx = i * last_idx / denom;
-            to_history_point(&rows[idx])
-        })
-        .collect()
-}
-
-fn build_uptime_slots(rows: &[SampleRow], start_epoch: f64, end_epoch: f64) -> Vec<UptimeSlot> {
-    let span = (end_epoch - start_epoch).max(1.0);
-    let slot_dur = span / UPTIME_SLOT_COUNT as f64;
-    let mut slots: Vec<(bool, bool, u32)> = vec![(false, false, 0); UPTIME_SLOT_COUNT];
-
-    for row in rows {
-        let ts = row.ts_ms as f64 / 1000.0;
-        if ts < start_epoch || ts > end_epoch {
-            continue;
+        if ts >= self.win_start && ts <= self.win_end {
+            let raw_idx = ((ts - self.win_start) / self.slot_dur).floor() as isize;
+            let idx = raw_idx.clamp(0, (UPTIME_SLOT_COUNT - 1) as isize) as usize;
+            let entry = &mut self.slots[idx];
+            entry.2 += 1;
+            match grid {
+                Grid::Online => entry.0 = true,
+                Grid::Offline => entry.1 = true,
+                Grid::Unknown => {}
+            }
         }
-        let raw_idx = ((ts - start_epoch) / slot_dur).floor() as isize;
-        let idx = raw_idx.clamp(0, (UPTIME_SLOT_COUNT - 1) as isize) as usize;
-        let entry = &mut slots[idx];
-        entry.2 += 1;
-        match row.grid {
-            Grid::Online => entry.0 = true,
-            Grid::Offline => entry.1 = true,
+
+        match grid {
+            Grid::Online => {
+                self.online_count += 1;
+                self.known_count += 1;
+            }
+            Grid::Offline => {
+                self.known_count += 1;
+            }
             Grid::Unknown => {}
         }
+
+        let take_point = if self.max_points == 0 {
+            false
+        } else if self.total_rows <= self.max_points {
+            true
+        } else if self.max_points == 1 {
+            self.row_idx + 1 == self.total_rows
+        } else {
+            let last_idx = self.total_rows - 1;
+            let denom = self.max_points - 1;
+            let mut matched = false;
+            while self.sample_k < self.max_points {
+                let target = self.sample_k * last_idx / denom;
+                if self.row_idx == target {
+                    self.sample_k += 1;
+                    matched = true;
+                } else {
+                    break;
+                }
+            }
+            matched
+        };
+
+        if take_point {
+            self.points.push(HistoryPoint {
+                ts_epoch: ts,
+                soc,
+                out_w,
+                in_w,
+                grid,
+            });
+        }
+
+        self.row_idx += 1;
+        Ok(())
     }
 
+    fn finish(mut self) -> HistoryResponse {
+        if let (Some(start), Some(last_ms)) = (self.outage_start, self.last_ts_ms) {
+            let last_ts = last_ms as f64 / 1000.0;
+            self.outage_seconds += (last_ts - start).max(0.0);
+        }
+
+        let summary = HistorySummary {
+            rows: self.row_idx as u64,
+            hours: self.hours,
+            outages: self.outages,
+            outage_minutes: round1(self.outage_seconds / 60.0),
+            soc_min: self.soc_min,
+            soc_last: self.soc_last,
+            out_w_avg: (self.out_w_cnt > 0).then(|| round1(self.out_w_sum / self.out_w_cnt as f64)),
+            out_w_max: self.out_w_max,
+            est_wh: self.est_wh.map(round1),
+            first_time: self.first_ts_ms.map(format_local_ms),
+            last_time: self.last_ts_ms.map(format_local_ms),
+        };
+        let uptime_slots = finalize_uptime_slots(&self.slots, self.win_start, self.win_end);
+        let uptime_pct = (self.known_count > 0)
+            .then(|| round2((self.online_count as f64 / self.known_count as f64) * 100.0));
+
+        HistoryResponse {
+            summary,
+            points: self.points,
+            uptime_slots,
+            uptime_pct,
+        }
+    }
+}
+
+fn finalize_uptime_slots(
+    slots: &[(bool, bool, u32); UPTIME_SLOT_COUNT],
+    start_epoch: f64,
+    end_epoch: f64,
+) -> Vec<UptimeSlot> {
+    let span = (end_epoch - start_epoch).max(1.0);
+    let slot_dur = span / UPTIME_SLOT_COUNT as f64;
     (0..UPTIME_SLOT_COUNT)
         .map(|i| {
             let (has_online, has_offline, sample_count) = slots[i];
@@ -877,28 +1038,6 @@ fn build_uptime_slots(rows: &[SampleRow], start_epoch: f64, end_epoch: f64) -> V
             }
         })
         .collect()
-}
-
-fn compute_uptime_pct(rows: &[SampleRow]) -> Option<f64> {
-    let mut online = 0u64;
-    let mut known = 0u64;
-    for row in rows {
-        match row.grid {
-            Grid::Online => {
-                online += 1;
-                known += 1;
-            }
-            Grid::Offline => {
-                known += 1;
-            }
-            Grid::Unknown => {}
-        }
-    }
-    if known == 0 {
-        None
-    } else {
-        Some(round2((online as f64 / known as f64) * 100.0))
-    }
 }
 
 fn parse_v2_grid_str(raw: &str) -> Option<i64> {

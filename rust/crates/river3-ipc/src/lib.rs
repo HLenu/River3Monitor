@@ -49,7 +49,9 @@ pub fn encode_ndjson<T: Serialize>(value: &T) -> Result<String, IpcError> {
 
 /// Decodes a single NDJSON line into an IPC message.
 pub fn decode_ndjson<T: for<'de> Deserialize<'de>>(line: &str) -> Result<T, IpcError> {
-    Ok(serde_json::from_str(line.trim_end_matches(&['\r', '\n'][..]))?)
+    Ok(serde_json::from_str(
+        line.trim_end_matches(&['\r', '\n'][..]),
+    )?)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

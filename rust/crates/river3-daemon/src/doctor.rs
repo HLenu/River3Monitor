@@ -67,7 +67,9 @@ fn check_config(loaded: &LoadedConfig) -> DoctorCheck {
             format!("DPAPI 密钥解密失败: {}", loaded.secret_warnings.join("; ")),
         );
     }
-    if cfg!(windows) && dpapi_available() && has_plaintext_secret_on_disk(&loaded.path, &loaded.config)
+    if cfg!(windows)
+        && dpapi_available()
+        && has_plaintext_secret_on_disk(&loaded.path, &loaded.config)
     {
         return mk_check(
             "config",
@@ -151,9 +153,17 @@ fn check_source(
         }
         Source::App => {
             if !has_app_creds {
-                mk_check("source", "FAIL", "App MQTT 模式缺少 app_email 或 app_password")
+                mk_check(
+                    "source",
+                    "FAIL",
+                    "App MQTT 模式缺少 app_email 或 app_password",
+                )
             } else if sn_missing {
-                mk_check("source", "FAIL", "App MQTT 模式缺少必需的 ecoflow.device_sn")
+                mk_check(
+                    "source",
+                    "FAIL",
+                    "App MQTT 模式缺少必需的 ecoflow.device_sn",
+                )
             } else {
                 mk_check(
                     "source",
@@ -164,7 +174,11 @@ fn check_source(
         }
         Source::Public => {
             if !has_pub_creds {
-                mk_check("source", "FAIL", "OpenAPI 模式缺少 access_key 或 secret_key")
+                mk_check(
+                    "source",
+                    "FAIL",
+                    "OpenAPI 模式缺少 access_key 或 secret_key",
+                )
             } else if sn_missing {
                 mk_check(
                     "source",
@@ -203,7 +217,10 @@ fn check_source(
                 mk_check(
                     "source",
                     "OK",
-                    format!("已选择源: heartbeat（UDP 端口 {}）", loaded.config.heartbeat.port),
+                    format!(
+                        "已选择源: heartbeat（UDP 端口 {}）",
+                        loaded.config.heartbeat.port
+                    ),
                 )
             }
         }
@@ -256,7 +273,10 @@ fn check_storage(loaded: &LoadedConfig, fix: bool) -> DoctorCheck {
         return mk_check(
             "storage",
             "OK",
-            format!("SQLite 正常（{}，共 {rows} 条采样），状态目录可写", db_path.display()),
+            format!(
+                "SQLite 正常（{}，共 {rows} 条采样），状态目录可写",
+                db_path.display()
+            ),
         );
     }
 
@@ -421,7 +441,10 @@ fn check_autostart() -> DoctorCheck {
         mk_check(
             "autostart",
             "WARN",
-            format!("计划任务 [{DEFAULT_TASK_NAME}] 状态: {}（{}）", st.state, st.detail),
+            format!(
+                "计划任务 [{DEFAULT_TASK_NAME}] 状态: {}（{}）",
+                st.state, st.detail
+            ),
         )
     }
 }

@@ -69,6 +69,8 @@ pub struct Policy {
     pub confirm_samples: u32,
     pub low_confirm_samples: u32,
     pub max_age_ms: u64,
+    #[serde(default = "default_shutdown_max_age_ms")]
+    pub shutdown_max_age_ms: u64,
     pub capacity_wh: f64,
     pub low_battery_thresholds: Vec<f64>,
     pub auto_safe_threshold: bool,
@@ -90,6 +92,10 @@ pub struct Policy {
     pub scope: String,
 }
 
+const fn default_shutdown_max_age_ms() -> u64 {
+    30_000
+}
+
 impl Default for Policy {
     fn default() -> Self {
         Self {
@@ -99,6 +105,7 @@ impl Default for Policy {
             confirm_samples: 2,
             low_confirm_samples: 2,
             max_age_ms: 30_000,
+            shutdown_max_age_ms: default_shutdown_max_age_ms(),
             capacity_wh: 245.0,
             low_battery_thresholds: DEFAULT_TIERS.to_vec(),
             auto_safe_threshold: true,
@@ -133,10 +140,20 @@ impl Policy {
             ("confirm_samples", self.confirm_samples > 0),
             ("low_confirm_samples", self.low_confirm_samples > 0),
             ("max_age_ms", self.max_age_ms > 0),
+            ("shutdown_max_age_ms", self.shutdown_max_age_ms > 0),
             ("capacity_wh", nonnegative(self.capacity_wh)),
-            ("low_battery_thresholds", self.low_battery_thresholds.iter().copied().all(percent)),
-            ("low_battery_hysteresis", nonnegative(self.low_battery_hysteresis)),
-            ("quiet_hours", self.quiet_hours.map_or(true, QuietHours::valid)),
+            (
+                "low_battery_thresholds",
+                self.low_battery_thresholds.iter().copied().all(percent),
+            ),
+            (
+                "low_battery_hysteresis",
+                nonnegative(self.low_battery_hysteresis),
+            ),
+            (
+                "quiet_hours",
+                self.quiet_hours.map_or(true, QuietHours::valid),
+            ),
             ("quiet_hours_min_soc", percent(self.quiet_hours_min_soc)),
             ("shutdown_soc", percent(self.shutdown_soc)),
         ];
@@ -258,6 +275,7 @@ pub struct MonitorEngine {
     outage_streak: u32,
     low_streak: u32,
     shutdown_latched: bool,
+    manual_shutdown_suppressed: bool,
     cancel_on_disarm: bool,
     outage: Option<Outage>,
     device_floor: Option<f64>,
@@ -292,6 +310,7 @@ impl MonitorEngine {
             outage_streak: 0,
             low_streak: 0,
             shutdown_latched: false,
+            manual_shutdown_suppressed: false,
             cancel_on_disarm: false,
             outage: None,
             device_floor: None,
@@ -322,6 +341,7 @@ impl MonitorEngine {
             self.cancel_on_disarm = true;
         }
         if grid_changed
+            || policy.shutdown_max_age_ms != previous.shutdown_max_age_ms
             || policy.shutdown_soc != previous.shutdown_soc
             || policy.low_confirm_samples != previous.low_confirm_samples
             || policy.auto_shutdown != previous.auto_shutdown
@@ -351,6 +371,14 @@ impl MonitorEngine {
         self.shutdown_latched
     }
 
+    pub fn set_manual_shutdown_suppressed(&mut self, suppressed: bool) {
+        self.manual_shutdown_suppressed = suppressed;
+    }
+
+    pub fn is_manual_shutdown_suppressed(&self) -> bool {
+        self.manual_shutdown_suppressed
+    }
+
     pub fn current_confirmed_grid(&self) -> Grid {
         self.confirmed
     }
@@ -361,6 +389,13 @@ impl MonitorEngine {
 
     fn reset_evidence(&mut self) {
         self.pending = None;
+        self.reset_outage_evidence();
+    }
+
+    fn reset_outage_evidence(&mut self) {
+        if matches!(self.pending, Some((Grid::Offline, _))) {
+            self.pending = None;
+        }
         self.outage_streak = 0;
         self.low_streak = 0;
         if let Some(outage) = &mut self.outage {
@@ -368,7 +403,11 @@ impl MonitorEngine {
         }
     }
 
-    fn enter_channel(&mut self, channel: Channel, now_ms: u64) -> Result<Option<u64>, MonitorError> {
+    fn enter_channel(
+        &mut self,
+        channel: Channel,
+        now_ms: u64,
+    ) -> Result<Option<u64>, MonitorError> {
         if self.last_now.is_some_and(|last| now_ms < last) {
             return Err(MonitorError::BackwardClock);
         }
@@ -390,7 +429,10 @@ impl MonitorEngine {
     fn observe(&self, raw: Metrics, now_ms: u64) -> (Metrics, Verdict) {
         let metrics = raw.current(now_ms, self.policy.max_age_ms);
         let observed = evaluate(
-            &metrics, self.policy.rule, self.policy.voltage_threshold, self.policy.power_threshold,
+            &metrics,
+            self.policy.rule,
+            self.policy.voltage_threshold,
+            self.policy.power_threshold,
         );
         (metrics, observed)
     }
@@ -405,9 +447,15 @@ impl MonitorEngine {
         let watermark = self.enter_channel(channel, now_ms)?;
         let (metrics, observed) = self.observe(raw, now_ms);
         let online = observed.grid == Grid::Online;
-        let above_threshold = metrics.soc.is_some_and(|d| d.value > self.policy.shutdown_soc);
+        let above_threshold = metrics
+            .soc
+            .is_some_and(|d| d.value > self.policy.shutdown_soc);
         if online || above_threshold || heartbeat_online {
-            self.reset_evidence();
+            if online {
+                self.reset_outage_evidence();
+            } else {
+                self.reset_evidence();
+            }
             let latest = metrics.latest();
             if newer(latest, watermark) {
                 self.receipts[channel.source as usize].latest = latest;
@@ -425,7 +473,9 @@ impl MonitorEngine {
             return None;
         }
         self.outage_streak = if grid == Grid::Offline {
-            self.outage_streak.saturating_add(1).min(self.policy.confirm_samples)
+            self.outage_streak
+                .saturating_add(1)
+                .min(self.policy.confirm_samples)
         } else {
             0
         };
@@ -436,7 +486,9 @@ impl MonitorEngine {
             self.pending = None;
             return None;
         }
-        let count = self.pending.filter(|(value, _)| *value == grid)
+        let count = self
+            .pending
+            .filter(|(value, _)| *value == grid)
             .map_or(1, |(_, count)| count.saturating_add(1));
         if count < self.policy.confirm_samples {
             self.pending = Some((grid, count));
@@ -444,26 +496,49 @@ impl MonitorEngine {
         }
         self.confirmed = grid;
         self.pending = None;
-        Some(if grid == Grid::Offline { Event::Outage } else { Event::Recovery })
+        Some(if grid == Grid::Offline {
+            Event::Outage
+        } else {
+            Event::Recovery
+        })
     }
 
-    fn shutdown_intent(&mut self, tick: &TickOutput, heartbeat_online: bool) -> Option<ShutdownIntent> {
+    fn shutdown_intent(
+        &mut self,
+        tick: &TickOutput,
+        heartbeat_online: bool,
+        now_ms: u64,
+    ) -> Option<ShutdownIntent> {
+        let oldest_allowed = now_ms.saturating_sub(self.policy.shutdown_max_age_ms);
         let eligible = self.policy.auto_shutdown
+            && !self.manual_shutdown_suppressed
             && tick.source.can_authorize_shutdown()
             && !heartbeat_online
             && tick.observed.grid == Grid::Offline
-            && tick.metrics.soc.is_some_and(|d| d.value <= self.policy.shutdown_soc);
+            && tick
+                .observed
+                .oldest(&tick.metrics)
+                .is_some_and(|at| at >= oldest_allowed)
+            && tick
+                .metrics
+                .soc
+                .is_some_and(|d| d.at_ms >= oldest_allowed && d.value <= self.policy.shutdown_soc);
         if !eligible {
             self.low_streak = 0;
         } else if tick.soc_fresh {
-            self.low_streak = self.low_streak.saturating_add(1).min(self.policy.low_confirm_samples);
+            self.low_streak = self
+                .low_streak
+                .saturating_add(1)
+                .min(self.policy.low_confirm_samples);
         }
 
         if self.shutdown_latched {
-            let recovered = tick.grid_fresh
+            let recovered = tick.source.can_authorize_shutdown()
+                && tick.grid_fresh
                 && tick.confirmed == Grid::Online
                 && tick.observed.grid == Grid::Online;
-            if !self.policy.auto_shutdown || self.cancel_on_disarm
+            if !self.policy.auto_shutdown
+                || self.cancel_on_disarm
                 || (self.policy.cancel_on_power_restored && (heartbeat_online || recovered))
             {
                 return Some(ShutdownIntent::Cancel);
@@ -499,11 +574,22 @@ impl MonitorEngine {
             self.offline_alerted = false;
         }
         if heartbeat_online && channel.source != Source::Heartbeat {
-            self.reset_evidence();
-            grid_fresh = false;
-            observed = Verdict { grid: Grid::Online, fields: Vec::new() };
+            self.reset_outage_evidence();
+            if observed.grid != Grid::Online || !grid_fresh {
+                observed = Verdict {
+                    grid: Grid::Online,
+                    fields: Vec::new(),
+                };
+                grid_fresh = false;
+                if self.confirmed == Grid::Unknown {
+                    self.confirmed = Grid::Online;
+                }
+            }
         }
         let event = self.confirm(observed.grid, grid_fresh);
+        if event == Some(Event::Recovery) {
+            self.manual_shutdown_suppressed = false;
+        }
         let mut output = TickOutput {
             source: channel.source,
             generation: channel.generation,
@@ -541,8 +627,10 @@ impl MonitorEngine {
                 self.check_reminders(&mut output, now_ms);
             }
         }
-        output.shutdown_intent = self.shutdown_intent(&output, heartbeat_online);
-        output.notices.retain(|notice| self.allows_notice(notice, soc, local_hm));
+        output.shutdown_intent = self.shutdown_intent(&output, heartbeat_online, now_ms);
+        output
+            .notices
+            .retain(|notice| self.allows_notice(notice, soc, local_hm));
         Ok(output)
     }
 
@@ -584,7 +672,10 @@ impl MonitorEngine {
             }
             if let (Some(start), Some(end)) = (outage.start_soc, soc) {
                 if start > end {
-                    body.push_str(&format!("\n电量变化：{start:.0}% → {end:.0}%（-{:.0}%）", start - end));
+                    body.push_str(&format!(
+                        "\n电量变化：{start:.0}% → {end:.0}%（-{:.0}%）",
+                        start - end
+                    ));
                 }
             }
         }
@@ -605,15 +696,27 @@ impl MonitorEngine {
             return;
         }
         let tiers = effective_tiers(
-            &self.policy.low_battery_thresholds, self.device_floor, self.policy.auto_safe_threshold,
+            &self.policy.low_battery_thresholds,
+            self.device_floor,
+            self.policy.auto_safe_threshold,
         );
-        if let Some(tier) = tiers.into_iter().find(|t| soc <= *t && !self.notified_tiers.contains(t)) {
+        if let Some(tier) = tiers
+            .into_iter()
+            .find(|t| soc <= *t && !self.notified_tiers.contains(t))
+        {
             self.notified_tiers.push(tier);
             self.low_reminder = Some((tier, now_ms));
-            let label = if tier <= 10.0 { "🔴 电量严重不足" } else { "🔋 电量不足" };
+            let label = if tier <= 10.0 {
+                "🔴 电量严重不足"
+            } else {
+                "🔋 电量不足"
+            };
             tick.notices.push(self.notice(
                 NoticeKind::LowBattery,
-                format!("{label}：{} 剩余 {soc:.0}%（阈值 {tier}%）", self.policy.device_name),
+                format!(
+                    "{label}：{} 剩余 {soc:.0}%（阈值 {tier}%）",
+                    self.policy.device_name
+                ),
                 self.battery_summary(tick),
                 tier <= 20.0,
             ));
@@ -622,7 +725,12 @@ impl MonitorEngine {
 
     fn check_reminders(&mut self, tick: &mut TickOutput, now_ms: u64) {
         let outage_duration = self.outage.as_mut().and_then(|outage| {
-            reminder_due(now_ms, outage.last_reminder_ms, self.policy.repeat_outage_minutes).then(|| {
+            reminder_due(
+                now_ms,
+                outage.last_reminder_ms,
+                self.policy.repeat_outage_minutes,
+            )
+            .then(|| {
                 outage.last_reminder_ms = now_ms;
                 outage.duration(now_ms)
             })
@@ -631,7 +739,11 @@ impl MonitorEngine {
             tick.notices.push(self.notice(
                 NoticeKind::Outage,
                 "⏳ 停电仍在持续".into(),
-                format!("停电已持续：{}\n{}", fmt_duration_secs(duration), self.battery_summary(tick)),
+                format!(
+                    "停电已持续：{}\n{}",
+                    fmt_duration_secs(duration),
+                    self.battery_summary(tick)
+                ),
                 false,
             ));
         }
@@ -652,7 +764,11 @@ impl MonitorEngine {
 
     fn battery_summary(&self, tick: &TickOutput) -> String {
         let remain = tick.estimated_remain_min.or(value(tick.metrics.remain_min));
-        format!("剩余电量：{}\n预计可支撑：{}", soc_text(value(tick.metrics.soc)), fmt_minutes(remain))
+        format!(
+            "剩余电量：{}\n预计可支撑：{}",
+            soc_text(value(tick.metrics.soc)),
+            fmt_minutes(remain)
+        )
     }
 
     fn notice(&self, kind: NoticeKind, title: String, body: String, urgent: bool) -> Notice {
@@ -662,7 +778,14 @@ impl MonitorEngine {
             NoticeKind::Recovery => NoticeLevel::Success,
             _ => NoticeLevel::Info,
         };
-        Notice { scope: self.policy.scope.clone(), kind, level, title, body, urgent }
+        Notice {
+            scope: self.policy.scope.clone(),
+            kind,
+            level,
+            title,
+            body,
+            urgent,
+        }
     }
 
     fn allows_notice(&self, notice: &Notice, soc: Option<f64>, local_hm: Option<(u8, u8)>) -> bool {
@@ -674,7 +797,11 @@ impl MonitorEngine {
         }
     }
 
-    pub fn record_read_failure(&mut self, now_ms: u64, local_hm: Option<(u8, u8)>) -> Option<Notice> {
+    pub fn record_read_failure(
+        &mut self,
+        now_ms: u64,
+        local_hm: Option<(u8, u8)>,
+    ) -> Option<Notice> {
         if self.last_now.is_some_and(|last| now_ms < last) {
             return None;
         }
@@ -692,7 +819,8 @@ impl MonitorEngine {
             format!("已连续 {} 次读取不到设备数据", self.consecutive_failures),
             false,
         );
-        self.allows_notice(&notice, None, local_hm).then_some(notice)
+        self.allows_notice(&notice, None, local_hm)
+            .then_some(notice)
     }
 }
 

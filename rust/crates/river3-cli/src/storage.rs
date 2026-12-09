@@ -23,7 +23,9 @@ fn import_history(store: &HistoryStore, loaded: &LoadedConfig) -> Result<usize> 
         loaded.resolve_path("logs/history.csv")
     };
     if csv.try_exists()? {
-        store.import_v2_csv(&csv).with_context(|| format!("importing {}", csv.display()))
+        store
+            .import_v2_csv(&csv)
+            .with_context(|| format!("importing {}", csv.display()))
     } else {
         Ok(0)
     }
@@ -33,7 +35,10 @@ pub(crate) fn offline_status(loaded: &LoadedConfig, json: bool) -> Result<()> {
     let current = now_epoch();
     let db = loaded.resolve_path(&loaded.config.monitor.db_file);
     let sample = if db.try_exists()? {
-        HistoryStore::open(&db)?.query_history(None, 0.0, 1, current)?.points.pop()
+        HistoryStore::open(&db)?
+            .query_history(None, 0.0, 1, current)?
+            .points
+            .pop()
     } else {
         None
     };
@@ -50,10 +55,19 @@ pub(crate) fn offline_status(loaded: &LoadedConfig, json: bool) -> Result<()> {
     }
     println!("Offline history  [daemon stopped]");
     if let Some(point) = sample {
-        let time = chrono::DateTime::from_timestamp_millis((point.ts_epoch * 1000.0).round() as i64)
-            .map_or_else(|| "—".into(), |time| time.with_timezone(&Local).format("%F %T").to_string());
-        println!("{time}  Grid {}  SOC {}  In {}  Out {}", point.grid.as_str(),
-            quantity(point.soc, "%"), quantity(point.in_w, " W"), quantity(point.out_w, " W"));
+        let time =
+            chrono::DateTime::from_timestamp_millis((point.ts_epoch * 1000.0).round() as i64)
+                .map_or_else(
+                    || "—".into(),
+                    |time| time.with_timezone(&Local).format("%F %T").to_string(),
+                );
+        println!(
+            "{time}  Grid {}  SOC {}  In {}  Out {}",
+            point.grid.as_str(),
+            quantity(point.soc, "%"),
+            quantity(point.in_w, " W"),
+            quantity(point.out_w, " W")
+        );
     } else {
         println!("No recorded samples");
     }
@@ -70,7 +84,10 @@ pub(crate) fn history(
     export: Option<&Path>,
     json: bool,
 ) -> Result<()> {
-    ensure!(hours.is_finite() && hours >= 0.0, "--hours must be finite and nonnegative");
+    ensure!(
+        hours.is_finite() && hours >= 0.0,
+        "--hours must be finite and nonnegative"
+    );
     let store = HistoryStore::open(&loaded.resolve_path(&loaded.config.monitor.db_file))?;
     if store.get_meta("v2_csv_imported")?.is_none() {
         import_history(&store, loaded)?;
@@ -88,11 +105,21 @@ pub(crate) fn history(
         output["uptime_pct"] = json!(history.uptime_pct);
         return print_json(&output);
     }
-    println!("Samples {:>8}   Outages {:>5}   Outage time {:.1} min",
-        summary.rows, summary.outages, summary.outage_minutes);
-    println!("SOC min {:>8}   Uptime {:>6}", quantity(summary.soc_min, "%"), quantity(history.uptime_pct, "%"));
-    println!("Output avg {:>8}   Max {:>8}   Energy {:>8}",
-        quantity(summary.out_w_avg, " W"), quantity(summary.out_w_max, " W"), quantity(summary.est_wh, " Wh"));
+    println!(
+        "Samples {:>8}   Outages {:>5}   Outage time {:.1} min",
+        summary.rows, summary.outages, summary.outage_minutes
+    );
+    println!(
+        "SOC min {:>8}   Uptime {:>6}",
+        quantity(summary.soc_min, "%"),
+        quantity(history.uptime_pct, "%")
+    );
+    println!(
+        "Output avg {:>8}   Max {:>8}   Energy {:>8}",
+        quantity(summary.out_w_avg, " W"),
+        quantity(summary.out_w_max, " W"),
+        quantity(summary.est_wh, " Wh")
+    );
     Ok(())
 }
 
@@ -105,12 +132,19 @@ pub(crate) fn migrate(loaded: &LoadedConfig) -> Result<()> {
         ("quiet_hours.time_range", "monitor.quiet_hours"),
         ("quiet_hours.min_soc", "monitor.quiet_hours_min_soc"),
     ];
-    let migrated = keys.iter().filter(|(old, new)| {
-        config_item(&before, old).is_some() && config_item(&before, new).is_none()
-    }).map(|(_, new)| *new).collect::<Vec<_>>();
+    let migrated = keys
+        .iter()
+        .filter(|(old, new)| {
+            config_item(&before, old).is_some() && config_item(&before, new).is_none()
+        })
+        .map(|(_, new)| *new)
+        .collect::<Vec<_>>();
     let encrypt = dpapi_available();
     if encrypt {
-        ensure!(loaded.secret_warnings.is_empty(), "configuration has unreadable protected secrets");
+        ensure!(
+            loaded.secret_warnings.is_empty(),
+            "configuration has unreadable protected secrets"
+        );
     }
     Config::save_atomic(path, &loaded.config, encrypt, false)?;
     let after: DocumentMut = fs::read_to_string(path)?.parse()?;
@@ -142,7 +176,10 @@ fn protected_count(doc: &DocumentMut) -> usize {
                     .filter(|secret| secret.starts_with(DPAPI_PREFIX))
                     .count()
             } else {
-                usize::from(item.as_str().is_some_and(|secret| secret.starts_with(DPAPI_PREFIX)))
+                usize::from(
+                    item.as_str()
+                        .is_some_and(|secret| secret.starts_with(DPAPI_PREFIX)),
+                )
             }
         })
         .sum()

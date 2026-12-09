@@ -6,8 +6,8 @@ use hmac::{Hmac, Mac};
 use serde_json::Value;
 use sha2::Sha256;
 
-use crate::{json_envelope, successful_message, RawMetrics};
 pub use crate::ProtocolError;
+use crate::{json_envelope, successful_message, RawMetrics};
 
 pub struct SignedHeaders {
     pub access_key: String,
@@ -42,7 +42,13 @@ pub fn sign_request(
     for byte in mac.finalize().into_bytes() {
         write!(sign, "{byte:02x}").expect("writing to a String succeeds");
     }
-    SignedHeaders { access_key: access_key.to_owned(), nonce, timestamp_ms, sign, query }
+    SignedHeaders {
+        access_key: access_key.to_owned(),
+        nonce,
+        timestamp_ms,
+        sign,
+        query,
+    }
 }
 
 /// Validates and returns the complete OpenAPI response.
@@ -63,7 +69,11 @@ pub fn parse_openapi_envelope(body: &[u8]) -> Result<Value, ProtocolError> {
 fn flatten_object(data: &Value, prefix: &str, out: &mut RawMetrics) {
     if let Some(object) = data.as_object() {
         for (key, value) in object {
-            let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
+            let path = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
             if value.is_object() {
                 flatten_object(value, &path, out);
             } else if let Some(number) = crate::proto::finite_number(value) {

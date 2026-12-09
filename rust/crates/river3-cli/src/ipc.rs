@@ -54,36 +54,63 @@ async fn connect(path: &Path) -> io::Result<Pipe> {
 
 #[cfg(not(windows))]
 async fn connect(_path: &Path) -> io::Result<Pipe> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "Windows Named Pipes require Windows"))
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Windows Named Pipes require Windows",
+    ))
 }
 
-async fn exchange(path: &Path, request: IpcRequest) -> Result<(IpcPayload, Lines<BufReader<Pipe>>)> {
+async fn exchange(
+    path: &Path,
+    request: IpcRequest,
+) -> Result<(IpcPayload, Lines<BufReader<Pipe>>)> {
     let mut pipe = match connect(path).await {
-        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::Unsupported) => {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+            ) =>
+        {
             return Err(Unavailable(error).into());
         }
         result => result.context("opening daemon pipe")?,
     };
-    let line = encode_ndjson(&RpcEnvelope { id: REQUEST_ID, request })?;
+    let line = encode_ndjson(&RpcEnvelope {
+        id: REQUEST_ID,
+        request,
+    })?;
     pipe.write_all(line.as_bytes()).await?;
 
     let mut lines = BufReader::new(pipe).lines();
-    let line = lines.next_line().await?.context("daemon disconnected before replying")?;
+    let line = lines
+        .next_line()
+        .await?
+        .context("daemon disconnected before replying")?;
     let reply: RpcReply = decode_ndjson(&line)?;
-    ensure!(reply.id == REQUEST_ID, "unexpected daemon reply ID {}", reply.id);
-    ensure!(reply.ok, "{}", reply.error.as_deref().unwrap_or("daemon request failed"));
+    ensure!(
+        reply.id == REQUEST_ID,
+        "unexpected daemon reply ID {}",
+        reply.id
+    );
+    ensure!(
+        reply.ok,
+        "{}",
+        reply.error.as_deref().unwrap_or("daemon request failed")
+    );
     Ok((reply.payload, lines))
 }
 
 pub(crate) async fn ipc_call(path: &Path, request: IpcRequest) -> Result<IpcPayload> {
     let (payload, _) = time::timeout(RPC_TIMEOUT, exchange(path, request))
-        .await.context("daemon RPC timed out")??;
+        .await
+        .context("daemon RPC timed out")??;
     Ok(payload)
 }
 
 async fn ipc_subscribe(path: &Path) -> Result<(river3_ipc::DaemonStatus, Lines<BufReader<Pipe>>)> {
     let (payload, lines) = time::timeout(RPC_TIMEOUT, exchange(path, IpcRequest::Subscribe))
-        .await.context("daemon subscription timed out")??;
+        .await
+        .context("daemon subscription timed out")??;
     let IpcPayload::Subscribed(status) = payload else {
         bail!("unexpected response to Subscribe");
     };

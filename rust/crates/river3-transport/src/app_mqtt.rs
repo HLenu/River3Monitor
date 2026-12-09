@@ -10,7 +10,7 @@ use river3_protocol::{
         build_login_body, parse_envelope, parse_mqtt_credentials, resolve_app_host,
         valid_identifier, AppTopics, MqttCredentials,
     },
-    decode_json_quota, decode_mqtt,
+    decode_json_quota, decode_mqtt, RawMetrics,
 };
 use river3_storage::config::EcoflowConfig;
 use rumqttc::{
@@ -33,7 +33,8 @@ const RETRY_MAX: Duration = Duration::from_secs(60);
 const RENEW_INTERVAL: Duration = Duration::from_secs(60);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_PACKET_SIZE: usize = 1024 * 1024;
-const QUOTA_REQUEST: &[u8] = br#"{"version":"1.1","moduleType":0,"operateType":"latestQuotas","params":{}}"#;
+const QUOTA_REQUEST: &[u8] =
+    br#"{"version":"1.1","moduleType":0,"operateType":"latestQuotas","params":{}}"#;
 
 async fn request(
     make_request: impl Fn() -> RequestBuilder,
@@ -125,8 +126,7 @@ pub async fn acquire_credentials(
         APP_CERTIFICATION,
     )
     .await?;
-    parse_mqtt_credentials(&cert, user_id)
-        .map_err(|_| TransportError::Protocol(APP_CERTIFICATION))
+    parse_mqtt_credentials(&cert, user_id).map_err(|_| TransportError::Protocol(APP_CERTIFICATION))
 }
 
 pub async fn fetch_user_id(
@@ -139,6 +139,7 @@ pub async fn fetch_user_id(
 
 #[derive(Default)]
 struct State {
+    extra_latest: Option<Arc<Mutex<Option<SourceReading>>>>,
     general: Cache,
     live: Cache,
     history: LiveHistory,
@@ -147,7 +148,12 @@ struct State {
 
 impl State {
     fn reset(&mut self, connected: bool) {
+        let extra_latest = self.extra_latest.take();
+        if let Some(latest) = &extra_latest {
+            *lock(latest) = None;
+        }
         *self = Self {
+            extra_latest,
             generation: self.generation.saturating_add(u64::from(connected)),
             ..Self::default()
         };
@@ -165,13 +171,25 @@ impl AppMqttSource {
         timeout: Duration,
         origin: Instant,
     ) -> Result<Self, TransportError> {
+        Self::start_with_cache(cfg, timeout, origin, None).await
+    }
+
+    pub(crate) async fn start_with_cache(
+        cfg: &EcoflowConfig,
+        timeout: Duration,
+        origin: Instant,
+        extra_latest: Option<Arc<Mutex<Option<SourceReading>>>>,
+    ) -> Result<Self, TransportError> {
         if !valid_identifier(cfg.device_sn.trim()) {
             return Err(TransportError::Config("invalid App device serial"));
         }
         let http = http_client()?;
         let login_at = time::Instant::now();
         let credentials = acquire_credentials(&http, cfg, timeout).await?;
-        let state = Arc::new(Mutex::new(State::default()));
+        let state = Arc::new(Mutex::new(State {
+            extra_latest,
+            ..State::default()
+        }));
         let worker_state = Arc::clone(&state);
         let cfg = cfg.clone();
         let (stop, mut stopping) = watch::channel(false);
@@ -204,7 +222,11 @@ impl AppMqttSource {
     ) -> Option<SourceReading> {
         let mut state = lock(&self.state);
         let generation = state.generation;
-        let cache = if live_only { &mut state.live } else { &mut state.general };
+        let cache = if live_only {
+            &mut state.live
+        } else {
+            &mut state.general
+        };
         let mut reading = cache.reading(Source::App, generation, now_ms, max_age_ms)?;
         state.history.drain_into(&mut reading, now_ms, max_age_ms);
         Some(reading)
@@ -326,36 +348,31 @@ impl AppWorker {
                     subscribed = true;
                     refresh_at = time::Instant::now() + REFRESH_INTERVAL;
                 }
-                Ok(Event::Incoming(Packet::Publish(packet)))
-                    if subscribed && !packet.retain && topics.accepts(&packet.topic) =>
-                {
-                    let is_live = packet.topic == topics.property;
-                    let raw = if is_live {
-                        decode_mqtt(&packet.payload).unwrap_or_default()
-                    } else {
-                        let quota = decode_json_quota(&packet.payload);
-                        if quota.is_empty() {
-                            decode_mqtt(&packet.payload).unwrap_or_default()
-                        } else {
-                            quota
-                        }
-                    };
-                    if raw.is_empty() {
+                Ok(Event::Incoming(Packet::Publish(packet))) if subscribed && !packet.retain => {
+                    let Some((raw, provenance)) =
+                        decode_app_publish(&topics, &packet.topic, &packet.payload)
+                    else {
                         continue;
-                    }
-                    let at_ms = monotonic_ms(self.origin);
-                    let provenance = if is_live {
-                        Provenance::LiveDevice
-                    } else {
-                        Provenance::QuotaReply
                     };
+                    let at_ms = monotonic_ms(self.origin);
                     let mut state = lock(&self.state);
-                    if is_live {
+                    if provenance == Provenance::LiveDevice {
                         state.live.merge(raw.clone(), at_ms, provenance);
                         let sample = state.live.telemetry.snapshot(at_ms, 0);
                         state.history.push(sample);
                     }
                     state.general.merge(raw, at_ms, provenance);
+                    if let Some(latest) = state.extra_latest.clone() {
+                        let generation = state.generation;
+                        let mut reading =
+                            state
+                                .general
+                                .reading(Source::App, generation, at_ms, u64::MAX);
+                        if let Some(reading) = &mut reading {
+                            state.history.clone().drain_into(reading, at_ms, u64::MAX);
+                        }
+                        *lock(&latest) = reading;
+                    }
                     refresh_at = time::Instant::now() + REFRESH_INTERVAL;
                 }
                 Ok(_) => {}
@@ -366,6 +383,34 @@ impl AppWorker {
             }
         }
     }
+}
+
+/// Decodes an App publish and identifies which cache it can update.
+pub fn decode_app_publish(
+    topics: &AppTopics,
+    topic: &str,
+    payload: &[u8],
+) -> Option<(RawMetrics, Provenance)> {
+    let (raw, provenance) = if topic == topics.property {
+        let binary = decode_mqtt(payload).unwrap_or_default();
+        let raw = if binary.is_empty() {
+            decode_json_quota(payload)
+        } else {
+            binary
+        };
+        (raw, Provenance::LiveDevice)
+    } else if topic == topics.reply {
+        let quota = decode_json_quota(payload);
+        let raw = if quota.is_empty() {
+            decode_mqtt(payload).unwrap_or_default()
+        } else {
+            quota
+        };
+        (raw, Provenance::QuotaReply)
+    } else {
+        return None;
+    };
+    (!raw.is_empty()).then_some((raw, provenance))
 }
 
 fn refresh_quotas(client: &AsyncClient, topics: &AppTopics) -> bool {

@@ -86,7 +86,9 @@ pub fn decrypt_aes_cbc(data: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Vec<u8> {
         .expect("complete AES blocks");
     let pad = usize::from(buffer[aligned - 1]);
     if (1..=16).contains(&pad)
-        && buffer[aligned - pad..].iter().all(|&byte| usize::from(byte) == pad)
+        && buffer[aligned - pad..]
+            .iter()
+            .all(|&byte| usize::from(byte) == pad)
     {
         buffer.truncate(aligned - pad);
     }
@@ -178,7 +180,11 @@ impl BleHandshake {
         user_id: impl AsRef<str>,
         serial: impl AsRef<str>,
     ) -> Result<(Self, OutgoingPacket), CryptoError> {
-        Ok(Self::start_with_keypair(user_id, serial, KeyPair::generate()?))
+        Ok(Self::start_with_keypair(
+            user_id,
+            serial,
+            KeyPair::generate()?,
+        ))
     }
 
     pub fn start_with_keypair(
@@ -231,7 +237,9 @@ impl BleHandshake {
                     .ok_or(CryptoError::InvalidSessionReply)?;
                 let plain = decrypt_aes_cbc(ciphertext, &provisional.key, &provisional.iv);
                 let details = plain.get(..18).ok_or(CryptoError::InvalidSessionReply)?;
-                let srand = details[..16].try_into().expect("16-byte session random value");
+                let srand = details[..16]
+                    .try_into()
+                    .expect("16-byte session random value");
                 let seed = [details[16], details[17]];
                 let key = derive_session_key(embedded_keydata()?, seed, srand)?;
                 let session = BleSession {
@@ -250,6 +258,9 @@ impl BleHandshake {
                 require_frame_type(frame_type, FRAME_TYPE_PROTOCOL)?;
                 let plain = decrypt_aes_cbc(payload, &session.key, &session.iv);
                 let inner = parse_inner_no_xor(&plain).ok_or(CryptoError::InvalidAuthReply)?;
+                if (inner.src, inner.dst, inner.command) != (0x35, 0x21, (0x35, 0x86)) {
+                    return Err(CryptoError::InvalidAuthReply);
+                }
                 match inner.payload.first() {
                     Some(0) => {}
                     Some(_) => return Err(CryptoError::AuthRejected),

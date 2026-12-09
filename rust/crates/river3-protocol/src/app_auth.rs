@@ -3,8 +3,8 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 
-use crate::{json_envelope, successful_message};
 pub use crate::ProtocolError;
+use crate::{json_envelope, successful_message};
 
 pub fn resolve_app_host(area: &str, explicit: Option<&str>) -> Result<&'static str, ProtocolError> {
     match explicit.map(str::trim).filter(|host| !host.is_empty()) {
@@ -21,7 +21,8 @@ pub fn resolve_app_host(area: &str, explicit: Option<&str>) -> Result<&'static s
 pub fn valid_identifier(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 pub fn build_login_body(account: &str, password: &str, area: &str) -> Result<Value, ProtocolError> {
@@ -94,13 +95,16 @@ fn string(value: &Value) -> Option<String> {
 }
 
 fn valid_broker(host: &str) -> bool {
-    host.len() <= 253 && host.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 pub fn parse_mqtt_credentials(

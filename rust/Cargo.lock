@@ -3294,6 +3294,7 @@ name = "river3-cli"
 version = "3.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "river3-core",
@@ -3305,6 +3306,7 @@ dependencies = [
  "river3-transport",
  "serde_json",
  "tokio",
+ "toml_edit 0.22.27",
  "tracing",
 ]
 
@@ -3334,6 +3336,7 @@ dependencies = [
  "river3-transport",
  "serde",
  "serde_json",
+ "sha2",
  "subtle",
  "thiserror 2.0.21",
  "tokio",

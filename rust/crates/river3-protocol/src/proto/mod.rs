@@ -1,9 +1,12 @@
 //! Native River 3 wire decoder shared by cloud and BLE transports.
 //! Projects scalar numeric telemetry for the policy engine.
+#[rustfmt::skip]
 mod schema;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use river3_core::grid::{nonnegative, normalize_device_remain_min, percent, Charge, Datum, Metrics};
+use river3_core::grid::{
+    nonnegative, normalize_device_remain_min, percent, Charge, Datum, Metrics,
+};
 use serde_json::Value;
 use std::{collections::BTreeMap, fmt};
 
@@ -66,7 +69,10 @@ impl<'a> Reader<'a> {
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
         let end = self.pos.checked_add(n).ok_or(DecodeError::TooLarge)?;
-        let out = self.bytes.get(self.pos..end).ok_or(DecodeError::Truncated)?;
+        let out = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or(DecodeError::Truncated)?;
         self.pos = end;
         Ok(out)
     }
@@ -219,7 +225,15 @@ pub fn decode_ble_payload(func: u8, id: u8, payload: &[u8]) -> Result<RawMetrics
     let mut out = RawMetrics::new();
     if let Some(name) = command_name(func, id, false) {
         let mut budget = MAX_FIELDS;
-        project(name, payload, "", 0, &mut budget, &mut out, (func, id) == (254, 21))?;
+        project(
+            name,
+            payload,
+            "",
+            0,
+            &mut budget,
+            &mut out,
+            (func, id) == (254, 21),
+        )?;
     }
     Ok(out)
 }
@@ -319,7 +333,10 @@ fn decode_header(header: &[u8], budget: &mut usize) -> Result<RawMetrics, Decode
         if let Some(name) = command_name(func, id, true).filter(|_| !pdata.is_empty()) {
             let xor;
             let data = if enc == 1 && src != 32 {
-                xor = pdata.iter().map(|byte| byte ^ seq as u8).collect::<Vec<_>>();
+                xor = pdata
+                    .iter()
+                    .map(|byte| byte ^ seq as u8)
+                    .collect::<Vec<_>>();
                 &xor
             } else {
                 pdata
@@ -334,34 +351,87 @@ fn maybe_base64(raw: &[u8]) -> Result<Option<Vec<u8>>, DecodeError> {
     if !raw.is_ascii() {
         return Ok(None);
     }
-    let text: Vec<_> = raw.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect();
-    if text.is_empty() || text.len() % 4 != 0
-        || !text.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    let text: Vec<_> = raw
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if text.is_empty()
+        || text.len() % 4 != 0
+        || !text
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
     {
         return Ok(None);
     }
-    STANDARD.decode(text).map(Some).map_err(|_| DecodeError::InvalidBase64)
+    STANDARD
+        .decode(text)
+        .map(Some)
+        .map_err(|_| DecodeError::InvalidBase64)
 }
 
 const METRIC_NAMES: &[&str] = &[
-    "soc", "ac_in_vol", "ac_in_w", "in_sum_w", "pv_w", "chg_state", "remain_min",
-    "out_w", "min_dsg_soc", "local_battery_minutes", "local_ac_line", "max_chg_soc",
+    "soc",
+    "ac_in_vol",
+    "ac_in_w",
+    "in_sum_w",
+    "pv_w",
+    "chg_state",
+    "remain_min",
+    "out_w",
+    "min_dsg_soc",
+    "local_battery_minutes",
+    "local_ac_line",
+    "max_chg_soc",
 ];
 const PLUG_FLAGS: &[&str] = &[
-    "plug_in_info_ac_charger_flag", "ac_charger_flag", "plug_in_info_ac_in_flag",
+    "plug_in_info_ac_charger_flag",
+    "ac_charger_flag",
+    "plug_in_info_ac_in_flag",
 ];
-const TEMPERATURES: &[&str] = &["bms_max_cell_temp", "temperature", "inv_temperature", "cell_temp"];
-const BATTERY_VOLTAGES: &[&str] = &["bms_batt_vol", "batt_vol"];
+const TEMPERATURES: &[&str] = &[
+    "bms_max_cell_temp",
+    "temperature",
+    "inv_temperature",
+    "cell_temp",
+    "bms_bmsStatus.temp",
+    "bms_bmsStatus.maxCellTemp",
+    "inv.outTemp",
+];
+const BATTERY_VOLTAGES: &[&str] = &["bms_batt_vol", "batt_vol", "bms_bmsStatus.vol"];
+
+fn quota_aliases(name: &str) -> &'static [&'static str] {
+    match name {
+        "soc" => &[
+            "bms_bmsStatus.soc",
+            "pd.soc",
+            "bms_bmsStatus.f32ShowSoc",
+            "cmsBattSoc",
+        ],
+        "ac_in_vol" => &["inv.acInVol", "inv.inputVol"],
+        "ac_in_w" => &["inv.inputWatts"],
+        "in_sum_w" => &["pd.wattsInSum", "inv.inputWatts"],
+        "pv_w" => &["mppt.inWatts", "mppt.pv2InWatts"],
+        "chg_state" => &["pd.chgDsgState", "bms_emsStatus.chgState"],
+        "out_w" => &["pd.wattsOutSum", "inv.outputWatts"],
+        "remain_min" => &["pd.remainTime", "bms_emsStatus.dsgRemainTime"],
+        "max_chg_soc" => &["bms_emsStatus.maxChargeSoc"],
+        "min_dsg_soc" => &["bms_emsStatus.minDsgSoc"],
+        _ => &[],
+    }
+}
 
 pub fn recognized_key(key: &str) -> bool {
-    METRIC_NAMES.iter().any(|&name| name == key || schema::aliases(name).contains(&key))
-        || PLUG_FLAGS.contains(&key)
+    METRIC_NAMES.iter().any(|&name| {
+        name == key || schema::aliases(name).contains(&key) || quota_aliases(name).contains(&key)
+    }) || PLUG_FLAGS.contains(&key)
         || TEMPERATURES.contains(&key)
         || BATTERY_VOLTAGES.contains(&key)
 }
 
 pub(crate) fn finite_number(value: &Value) -> Option<f64> {
-    value.as_f64()
+    value
+        .as_f64()
         .or_else(|| value.as_str()?.trim().parse().ok())
         .filter(|number| number.is_finite())
 }
@@ -373,12 +443,15 @@ pub fn decode_json_quota(payload: &[u8]) -> RawMetrics {
     let Ok(body) = serde_json::from_slice::<Value>(payload) else {
         return RawMetrics::new();
     };
-    let quota = body["quotaMap"].as_object().filter(|q| !q.is_empty())
+    let quota = body["quotaMap"]
+        .as_object()
+        .filter(|q| !q.is_empty())
         .or_else(|| body["data"]["quotaMap"].as_object());
     let Some(quota) = quota else {
         return RawMetrics::new();
     };
-    quota.iter()
+    quota
+        .iter()
         .filter(|(key, _)| recognized_key(key))
         .filter_map(|(key, value)| Some((key.clone(), finite_number(value)?)))
         .collect()
@@ -407,29 +480,40 @@ impl TelemetryCache {
         // still prevent late updates from replacing newer data.
         let get = |key: &str| {
             self.values.get(key).copied().filter(|datum| {
-                now_ms.checked_sub(datum.at_ms).is_some_and(|age| age <= max_age_ms)
+                now_ms
+                    .checked_sub(datum.at_ms)
+                    .is_some_and(|age| age <= max_age_ms)
             })
         };
         let pick = |keys: &[&str], valid: fn(f64) -> bool| {
-            keys.iter().find_map(|key| get(key).filter(|datum| valid(datum.value)))
+            keys.iter()
+                .find_map(|key| get(key).filter(|datum| valid(datum.value)))
         };
         let metric = |name, valid: fn(f64) -> bool| {
-            pick(schema::aliases(name), valid).or_else(|| get(name).filter(|datum| valid(datum.value)))
+            pick(schema::aliases(name), valid)
+                .or_else(|| get(name).filter(|datum| valid(datum.value)))
+                .or_else(|| pick(quota_aliases(name), valid))
         };
-        let plug_zero = pick(PLUG_FLAGS, |value| value == 0.0)
-            .map(|datum| Datum { value: true, at_ms: datum.at_ms });
-        let charge = metric("chg_state", |value| value == 0.0 || value == 1.0 || value == 2.0)
-            .map(|datum| Datum {
-                value: match datum.value as u8 {
-                    0 => Charge::Idle,
-                    1 => Charge::Discharging,
-                    _ => Charge::Charging,
-                },
-                at_ms: datum.at_ms,
-            });
+        let plug_zero = pick(PLUG_FLAGS, |value| value == 0.0).map(|datum| Datum {
+            value: true,
+            at_ms: datum.at_ms,
+        });
+        let charge = metric("chg_state", |value| {
+            value == 0.0 || value == 1.0 || value == 2.0
+        })
+        .map(|datum| Datum {
+            value: match datum.value as u8 {
+                0 => Charge::Idle,
+                1 => Charge::Discharging,
+                _ => Charge::Charging,
+            },
+            at_ms: datum.at_ms,
+        });
         let remain_min = metric("remain_min", nonnegative).and_then(|datum| {
-            normalize_device_remain_min(datum.value, false)
-                .map(|value| Datum { value, at_ms: datum.at_ms })
+            normalize_device_remain_min(datum.value, false).map(|value| Datum {
+                value,
+                at_ms: datum.at_ms,
+            })
         });
 
         Metrics {

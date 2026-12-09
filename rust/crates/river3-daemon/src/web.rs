@@ -55,6 +55,12 @@ pub struct WebState {
     pub push_tx: broadcast::Sender<PushEvent>,
     pub history: Arc<Mutex<HistoryStore>>,
     pub token: String,
+    pub stop_rx: watch::Receiver<bool>,
+}
+
+fn never_stop_rx() -> watch::Receiver<bool> {
+    static TX: std::sync::OnceLock<watch::Sender<bool>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| watch::channel(false).0).subscribe()
 }
 
 impl WebState {
@@ -69,7 +75,13 @@ impl WebState {
             push_tx,
             history,
             token: token.into(),
+            stop_rx: never_stop_rx(),
         }
+    }
+
+    pub fn with_stop(mut self, stop_rx: watch::Receiver<bool>) -> Self {
+        self.stop_rx = stop_rx;
+        self
     }
 }
 
@@ -84,7 +96,10 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/history", get(api_history_handler))
         .route("/api/events", get(api_events_handler))
         .route("/api/events/stream", get(api_events_stream_handler))
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
@@ -92,9 +107,10 @@ pub fn build_router(state: WebState) -> Router {
 /// Serves the web dashboard until `stop_rx` transitions to `true`.
 pub async fn serve_web(
     listener: tokio::net::TcpListener,
-    state: WebState,
+    mut state: WebState,
     mut stop_rx: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+    state.stop_rx = stop_rx.clone();
     let app = build_router(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -128,10 +144,7 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
         HeaderValue::from_static(CSP_HEADER),
     );
     if is_api {
-        headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     resp
 }
@@ -166,7 +179,10 @@ fn request_authorized(req: &Request, expected_token: &str) -> bool {
         }
     }
 
-    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
         if let Some((scheme, bearer)) = auth.split_once(' ') {
             if scheme.eq_ignore_ascii_case("bearer")
                 && constant_time_token_eq(bearer.trim(), expected_token)
@@ -413,21 +429,34 @@ async fn api_events_stream_handler(
     State(state): State<WebState>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let rx = state.push_tx.subscribe();
-    let stream = stream::unfold(rx, |mut rx| async move {
+    let stop_rx = state.stop_rx.clone();
+    let stream = stream::unfold((rx, stop_rx), |(mut rx, mut stop_rx)| async move {
         loop {
-            match rx.recv().await {
+            if *stop_rx.borrow() {
+                return None;
+            }
+            let msg = tokio::select! {
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        return None;
+                    }
+                    continue;
+                }
+                res = rx.recv() => res,
+            };
+            match msg {
                 Ok(PushEvent::StatusUpdate(status)) => {
                     let payload = build_status_payload(&status, None);
                     if let Ok(json) = serde_json::to_string(&payload) {
                         let ev = Event::default().event("status").data(json);
-                        return Some((Ok::<Event, Infallible>(ev), rx));
+                        return Some((Ok::<Event, Infallible>(ev), (rx, stop_rx)));
                     }
                 }
                 Ok(PushEvent::DeviceEvent(mut ev_rec)) => {
                     ev_rec.ts_epoch = finite_or_zero(ev_rec.ts_epoch);
                     if let Ok(json) = serde_json::to_string(&ev_rec) {
                         let ev = Event::default().event("event").data(json);
-                        return Some((Ok::<Event, Infallible>(ev), rx));
+                        return Some((Ok::<Event, Infallible>(ev), (rx, stop_rx)));
                     }
                 }
                 Ok(_) => continue,
@@ -500,7 +529,11 @@ fn build_status_payload(
         ac_in_w: if offline { None } else { finite_opt(p.ac_in_w) },
         pv_w: if offline { None } else { finite_opt(p.pv_w) },
         voltage: if offline { None } else { finite_opt(p.voltage) },
-        remain_min: if offline { None } else { finite_opt(p.remain_min) },
+        remain_min: if offline {
+            None
+        } else {
+            finite_opt(p.remain_min)
+        },
         temp: if offline { None } else { finite_opt(p.temp_c) },
         updated: p.updated_local.clone(),
         offline,

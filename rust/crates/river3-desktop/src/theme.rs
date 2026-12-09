@@ -110,7 +110,11 @@ impl Palette {
 
 pub fn apply_theme(ctx: &egui::Context, palette: &Palette) {
     let dark = palette.canvas == Palette::DARK.canvas;
-    let mut visuals = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    let mut visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
     visuals.override_text_color = None;
     visuals.panel_fill = palette.canvas;
     visuals.window_fill = palette.panel;
@@ -126,11 +130,31 @@ pub fn apply_theme(ctx: &egui::Context, palette: &Palette) {
     visuals.selection.bg_fill = palette.hover;
     visuals.selection.stroke = Stroke::new(1.0_f32, palette.blue);
     for (widget, fill, text) in [
-        (&mut visuals.widgets.noninteractive, palette.panel, palette.text_primary),
-        (&mut visuals.widgets.inactive, palette.elevated, palette.text_primary),
-        (&mut visuals.widgets.hovered, palette.hover, palette.text_primary),
-        (&mut visuals.widgets.active, palette.hover, palette.text_primary),
-        (&mut visuals.widgets.open, palette.elevated, palette.text_primary),
+        (
+            &mut visuals.widgets.noninteractive,
+            palette.panel,
+            palette.text_primary,
+        ),
+        (
+            &mut visuals.widgets.inactive,
+            palette.elevated,
+            palette.text_primary,
+        ),
+        (
+            &mut visuals.widgets.hovered,
+            palette.hover,
+            palette.text_primary,
+        ),
+        (
+            &mut visuals.widgets.active,
+            palette.hover,
+            palette.text_primary,
+        ),
+        (
+            &mut visuals.widgets.open,
+            palette.elevated,
+            palette.text_primary,
+        ),
     ] {
         widget.bg_fill = fill;
         widget.weak_bg_fill = fill;
@@ -150,7 +174,11 @@ pub fn apply_theme(ctx: &egui::Context, palette: &Palette) {
         },
         ..Default::default()
     };
-    let theme = if dark { egui::Theme::Dark } else { egui::Theme::Light };
+    let theme = if dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
     ctx.set_theme(theme);
     ctx.set_style(style);
 }
@@ -159,29 +187,68 @@ pub fn install_system_fonts(ctx: &egui::Context) {
     #[cfg(windows)]
     {
         use egui::{FontData, FontDefinitions, FontFamily};
-        use std::{path::PathBuf, sync::Arc};
+        use std::{
+            path::PathBuf,
+            sync::{Arc, OnceLock},
+        };
+
+        static CJK_FONT: OnceLock<Option<&'static [u8]>> = OnceLock::new();
 
         let directory = std::env::var_os("WINDIR")
             .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
             .join("Fonts");
+        let read_font = |name: &str| {
+            let bytes = std::fs::read(directory.join(name)).ok()?;
+            let valid_header = bytes.starts_with(b"ttcf")
+                || bytes.starts_with(b"\0\x01\0\0")
+                || bytes.starts_with(b"OTTO");
+            (bytes.len() >= 32 && valid_header).then_some(bytes)
+        };
+
         let mut fonts = FontDefinitions::default();
-        for (family, names) in [
-            (FontFamily::Proportional, &["msyh.ttc", "msyhl.ttc", "simhei.ttf", "segoeui.ttf"][..]),
-            (FontFamily::Monospace, &["CascadiaMono.ttf", "consola.ttf"][..]),
-        ] {
-            if let Some((name, bytes)) = names.iter().find_map(|&name| {
-                let bytes = std::fs::read(directory.join(name)).ok()?;
-                let valid_header = bytes.starts_with(b"ttcf")
-                    || bytes.starts_with(b"\0\x01\0\0")
-                    || bytes.starts_with(b"OTTO");
-                (bytes.len() >= 32 && valid_header).then_some((name, bytes))
-            }) {
-                fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
-                if family == FontFamily::Proportional {
-                    fonts.families.entry(FontFamily::Monospace).or_default().push(name.into());
-                }
-                fonts.families.entry(family).or_default().insert(0, name.into());
-            }
+        // Keep one process-wide buffer so epaint can parse it without copying it.
+        let cjk = CJK_FONT.get_or_init(|| {
+            ["msyhl.ttc", "msyh.ttc", "simhei.ttf"]
+                .into_iter()
+                .find_map(read_font)
+                .map(|bytes| &*bytes.leak())
+        });
+        if let Some(bytes) = *cjk {
+            fonts
+                .font_data
+                .insert("cjk".into(), Arc::new(FontData::from_static(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, "cjk".into());
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .push("cjk".into());
+        } else if let Some(bytes) = read_font("segoeui.ttf") {
+            fonts
+                .font_data
+                .insert("segoeui".into(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, "segoeui".into());
+        }
+        if let Some(bytes) = ["CascadiaMono.ttf", "consola.ttf"]
+            .into_iter()
+            .find_map(read_font)
+        {
+            fonts
+                .font_data
+                .insert("system_mono".into(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .insert(0, "system_mono".into());
         }
         ctx.set_fonts(fonts);
     }

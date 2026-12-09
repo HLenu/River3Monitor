@@ -48,7 +48,11 @@ impl SmoothedRuntime {
         if !positive(alpha) || alpha > 1.0 {
             return None;
         }
-        Some(Self { alpha, context: None, load: None })
+        Some(Self {
+            alpha,
+            context: None,
+            load: None,
+        })
     }
 
     pub fn reset(&mut self) {

@@ -10,11 +10,29 @@ type Scalar = [u32; 6];
 
 const P: Field = Field([0x7fff_ffff, u32::MAX, u32::MAX, u32::MAX, u32::MAX]);
 const A: Field = Field([0x7fff_fffc, u32::MAX, u32::MAX, u32::MAX, u32::MAX]);
-const B: Field = Field([0xc565_fa45, 0x81d4_d4ad, 0x65ac_f89f, 0x54bd_7a8b, 0x1c97_befc]);
+const B: Field = Field([
+    0xc565_fa45,
+    0x81d4_d4ad,
+    0x65ac_f89f,
+    0x54bd_7a8b,
+    0x1c97_befc,
+]);
 const N: Scalar = [0xca75_2257, 0xf927_aed3, 0x0001_f4c8, 0, 0, 1];
 const GENERATOR: Affine = Affine {
-    x: Field([0x13cb_fc82, 0x68c3_8bb9, 0x4664_6989, 0x8ef5_7328, 0x4a96_b568]),
-    y: Field([0x7ac5_fb32, 0x0423_5137, 0x59dc_c912, 0x3168_947d, 0x23a6_2855]),
+    x: Field([
+        0x13cb_fc82,
+        0x68c3_8bb9,
+        0x4664_6989,
+        0x8ef5_7328,
+        0x4a96_b568,
+    ]),
+    y: Field([
+        0x7ac5_fb32,
+        0x0423_5137,
+        0x59dc_c912,
+        0x3168_947d,
+        0x23a6_2855,
+    ]),
 };
 
 // 2^160 == 2^31 + 1 (mod P).
@@ -72,7 +90,11 @@ impl Field {
             high = carry;
         }
         let (difference, borrow) = subtract_limbs(low, P.0);
-        if borrow { Self(low) } else { Self(difference) }
+        if borrow {
+            Self(low)
+        } else {
+            Self(difference)
+        }
     }
 
     fn add(self, right: Self) -> Self {
@@ -178,7 +200,11 @@ struct Jacobian {
 }
 
 impl Jacobian {
-    const INFINITY: Self = Self { x: Field::ZERO, y: Field::ONE, z: Field::ZERO };
+    const INFINITY: Self = Self {
+        x: Field::ZERO,
+        y: Field::ONE,
+        z: Field::ZERO,
+    };
 
     fn double(self) -> Self {
         if self.z == Field::ZERO || self.y == Field::ZERO {
@@ -192,21 +218,31 @@ impl Jacobian {
         let y2 = self.y.square();
         let side = self.x.mul(y2).double().double();
         let x = slope.square().sub(side.double());
-        let y = slope.mul(side.sub(x)).sub(y2.square().double().double().double());
+        let y = slope
+            .mul(side.sub(x))
+            .sub(y2.square().double().double().double());
         let z = self.y.mul(self.z).double();
         Self { x, y, z }
     }
 
     fn add_affine(self, other: Affine) -> Self {
         if self.z == Field::ZERO {
-            return Self { x: other.x, y: other.y, z: Field::ONE };
+            return Self {
+                x: other.x,
+                y: other.y,
+                z: Field::ONE,
+            };
         }
 
         let z2 = self.z.square();
         let dx = other.x.mul(z2).sub(self.x);
         let dy = other.y.mul(z2).mul(self.z).sub(self.y);
         if dx == Field::ZERO {
-            return if dy == Field::ZERO { self.double() } else { Self::INFINITY };
+            return if dy == Field::ZERO {
+                self.double()
+            } else {
+                Self::INFINITY
+            };
         }
 
         let dx2 = dx.square();
@@ -224,7 +260,10 @@ impl Jacobian {
         }
         let inverse = self.z.invert();
         let inverse2 = inverse.square();
-        Some(Affine { x: self.x.mul(inverse2), y: self.y.mul(inverse2).mul(inverse) })
+        Some(Affine {
+            x: self.x.mul(inverse2),
+            y: self.y.mul(inverse2).mul(inverse),
+        })
     }
 }
 
@@ -250,7 +289,9 @@ impl KeyPair {
         if private == [0; 6] || !less_than(&private, &N) {
             return Err(CryptoError::InvalidPrivateKey);
         }
-        let point = GENERATOR.multiply(&private).ok_or(CryptoError::PointAtInfinity)?;
+        let point = GENERATOR
+            .multiply(&private)
+            .ok_or(CryptoError::PointAtInfinity)?;
         let mut public = [0; 40];
         public[..20].copy_from_slice(&point.x.to_bytes());
         public[20..].copy_from_slice(&point.y.to_bytes());
@@ -262,7 +303,9 @@ impl KeyPair {
     }
 
     pub fn shared_secret(&self, peer_pub: &[u8]) -> Result<[u8; 20], CryptoError> {
-        let peer: &[u8; 40] = peer_pub.try_into().map_err(|_| CryptoError::InvalidPublicKey)?;
+        let peer: &[u8; 40] = peer_pub
+            .try_into()
+            .map_err(|_| CryptoError::InvalidPublicKey)?;
         let (x, y) = peer.split_at(20);
         let peer = Affine {
             x: Field::from_bytes(x.try_into().expect("20-byte X coordinate")),
@@ -271,7 +314,9 @@ impl KeyPair {
         if !peer.is_on_curve() {
             return Err(CryptoError::InvalidPublicKey);
         }
-        let point = peer.multiply(&self.private).ok_or(CryptoError::PointAtInfinity)?;
+        let point = peer
+            .multiply(&self.private)
+            .ok_or(CryptoError::PointAtInfinity)?;
         Ok(point.x.to_bytes())
     }
 }
@@ -296,7 +341,10 @@ mod tests {
     fn key_agreement_is_commutative() {
         let a = keypair(37);
         let b = keypair(111);
-        assert_eq!(a.shared_secret(b.public_bytes()).unwrap(), b.shared_secret(a.public_bytes()).unwrap());
+        assert_eq!(
+            a.shared_secret(b.public_bytes()).unwrap(),
+            b.shared_secret(a.public_bytes()).unwrap()
+        );
     }
 
     #[test]

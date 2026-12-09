@@ -55,7 +55,10 @@ fn parse_time(s: &str) -> Option<u16> {
 impl QuietHours {
     pub fn parse(spec: &str) -> Option<Self> {
         let (start, end) = spec.split_once('-')?;
-        Some(Self { start_min: parse_time(start)?, end_min: parse_time(end)? })
+        Some(Self {
+            start_min: parse_time(start)?,
+            end_min: parse_time(end)?,
+        })
     }
 
     pub(crate) fn valid(self) -> bool {
@@ -63,12 +66,15 @@ impl QuietHours {
     }
 
     pub fn is_quiet(&self, local_hour: u8, local_minute: u8) -> bool {
-        let Some(now) = minute_of_day(local_hour, local_minute) else { return false; };
-        self.valid() && if self.start_min <= self.end_min {
-            (self.start_min..self.end_min).contains(&now)
-        } else {
-            now >= self.start_min || now < self.end_min
-        }
+        let Some(now) = minute_of_day(local_hour, local_minute) else {
+            return false;
+        };
+        self.valid()
+            && if self.start_min <= self.end_min {
+                (self.start_min..self.end_min).contains(&now)
+            } else {
+                now >= self.start_min || now < self.end_min
+            }
     }
 
     pub fn allows_notice(
@@ -88,8 +94,16 @@ impl QuietHours {
 }
 
 pub fn effective_tiers(configured: &[f64], floor: Option<f64>, auto_safe: bool) -> Vec<f64> {
-    let configured = if configured.is_empty() { &DEFAULT_TIERS } else { configured };
-    let mut tiers: Vec<_> = configured.iter().copied().filter(|v| v.is_finite() && *v > 0.0).collect();
+    let configured = if configured.is_empty() {
+        &DEFAULT_TIERS
+    } else {
+        configured
+    };
+    let mut tiers: Vec<_> = configured
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
     if auto_safe {
         if let Some(floor) = floor.filter(|f| percent(*f)) {
             if tiers.iter().any(|v| *v <= floor) {

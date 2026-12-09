@@ -11,7 +11,7 @@ pub use config::{
     encrypt_config_file, AppriseConfig, BarkConfig, BleConfig, Config, DingtalkConfig,
     EcoflowConfig, ExtraDeviceConfig, FeishuConfig, HeartbeatConfig, LoadedConfig, MonitorConfig,
     NtfyConfig, PushConfig, PushplusConfig, SafetyConfig, ServerchanConfig, SmtpConfig,
-    TelegramConfig, UiConfig, WebhookConfig, WebConfig, WecomConfig, WindowsToastConfig,
+    TelegramConfig, UiConfig, WebConfig, WebhookConfig, WecomConfig, WindowsToastConfig,
 };
 pub use error::StorageError;
 pub use lease::{
@@ -22,5 +22,7 @@ pub use logging::{
     init_logging, init_logging_with_stream, LogEvent, LogHook, LogStream, RotatingFileWriter,
     DEFAULT_MAX_BYTES,
 };
-pub use secrets::{available as dpapi_available, protect, unprotect, SecretError, DPAPI_PREFIX, SECRET_PATHS};
+pub use secrets::{
+    available as dpapi_available, protect, unprotect, SecretError, DPAPI_PREFIX, SECRET_PATHS,
+};
 pub use sqlite::{HistoryStore, SampleRow};

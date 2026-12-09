@@ -8,7 +8,9 @@ use crate::web::{serve_web, WebState};
 use chrono::{Local, NaiveDate, Timelike};
 use river3_core::alerts::{Notice, NoticeKind, NoticeLevel};
 use river3_core::grid::Grid;
-use river3_core::monitor::{LiveSnapshot, MonitorEngine, Policy, ShutdownIntent, Source, TickOutput};
+use river3_core::monitor::{
+    LiveSnapshot, MonitorEngine, Policy, ShutdownIntent, Source, TickOutput,
+};
 use river3_core::replay;
 use river3_core::runtime::fmt_minutes;
 use river3_ipc::{
@@ -70,6 +72,27 @@ struct ExtraDeviceState {
     cfg: ExtraDeviceConfig,
     engine: MonitorEngine,
     snapshot: LiveSnapshot,
+    last_sample_ms: Option<u64>,
+}
+
+struct RuntimeCtx {
+    loaded: LoadedConfig,
+    dry_run_override: bool,
+    state_file: PathBuf,
+    policy: Policy,
+    engine: MonitorEngine,
+    extra_states: Vec<ExtraDeviceState>,
+    executor: ShutdownExecutor,
+    dispatcher: Arc<NotificationDispatcher>,
+    history: Arc<Mutex<HistoryStore>>,
+    read_history: Arc<Mutex<HistoryStore>>,
+    push_tx: broadcast::Sender<PushEvent>,
+    shared_status: Arc<RwLock<DaemonStatus>>,
+    current_config: Arc<RwLock<LoadedConfig>>,
+    web_handle: Option<WebHandle>,
+    primary_snapshot: LiveSnapshot,
+    last_grid_observed_epoch: Option<f64>,
+    origin: Instant,
 }
 
 /// Runs the full headless `river3d` daemon until stopped via IPC or Ctrl+C.
@@ -97,23 +120,28 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
     }));
     init_logging_with_stream(Some(&log_path), opts.verbose, log_stream)?;
 
-    for warn in &loaded.secret_warnings {
-        tracing::warn!(warning = %warn, "DPAPI secret warning during config load");
-    }
+    log_secret_issues(&loaded);
 
     let db_path = loaded.resolve_path(&loaded.config.monitor.db_file);
     let history = Arc::new(Mutex::new(HistoryStore::open(&db_path)?));
     import_v2_csv_if_needed(&loaded, &history);
+    let read_history = match HistoryStore::open_reader(&db_path) {
+        Ok(reader) => Arc::new(Mutex::new(reader)),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to open dedicated SQLite reader; falling back to write store");
+            Arc::clone(&history)
+        }
+    };
 
     let origin = Instant::now();
-    let mut policy = loaded.to_core_policy()?;
+    let policy = loaded.to_core_policy()?;
     let mut engine = MonitorEngine::new(policy.clone())?;
     let state_file = loaded.resolve_path(&loaded.config.monitor.state_file);
-    restore_initial_display_grid(&loaded, &state_file, &mut engine);
+    let last_grid_observed_epoch = restore_initial_display_grid(&loaded, &state_file, &mut engine);
 
-    let mut extra_states = build_extra_states(&policy, &loaded.config.devices);
+    let extra_states = build_extra_states(&policy, &loaded.config.devices);
 
-    let mut executor = ShutdownExecutor::new(
+    let executor = ShutdownExecutor::new(
         state_file.clone(),
         loaded.config.safety.clone(),
         Arc::new(OsCommandRunner),
@@ -158,13 +186,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
         emit_notice(&dispatcher, &history, &push_tx, start_notice);
     }
 
-    let Some(mut supervisor) = start_supervisor_with_retry(&loaded, origin, &mut stop_rx).await?
-    else {
-        dispatcher.shutdown(Duration::from_secs(5)).await;
-        return Ok(());
-    };
-
-    let initial_source = supervisor.primary_source();
+    let initial_source = resolve_source(&loaded.config).unwrap_or(Source::Ble);
     let initial_primary = empty_snapshot(
         &loaded,
         initial_source,
@@ -176,7 +198,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
         pid: std::process::id(),
         uptime_secs: 0,
         config_path: loaded.path.to_string_lossy().into_owned(),
-        primary: initial_primary,
+        primary: initial_primary.clone(),
         extras: extra_states.iter().map(|e| e.snapshot.clone()).collect(),
         shutdown: executor.status(unix_epoch_secs()),
         active_source: initial_source.label().to_string(),
@@ -186,17 +208,13 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
     let shared_status = Arc::new(RwLock::new(initial_status));
     let current_config = Arc::new(RwLock::new(loaded.clone()));
 
-    let mut web_handle = if loaded.config.web.enabled {
-        start_web_server(
-            &loaded.config.web,
-            Arc::clone(&shared_status),
-            push_tx.clone(),
-            Arc::clone(&history),
-        )
-        .await
-    } else {
-        None
-    };
+    let web_handle = maybe_start_web_server(
+        &loaded,
+        Arc::clone(&shared_status),
+        push_tx.clone(),
+        Arc::clone(&read_history),
+    )
+    .await;
 
     {
         let mut st = shared_status.write().await;
@@ -214,6 +232,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
             status: Arc::clone(&shared_status),
             config: Arc::clone(&current_config),
             history: Arc::clone(&history),
+            read_history: Arc::clone(&read_history),
             push_tx: push_tx.clone(),
             stop_tx: stop_tx.clone(),
             cmd_tx,
@@ -229,14 +248,65 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
         None
     };
 
+    let mut ctx = RuntimeCtx {
+        loaded,
+        dry_run_override: opts.dry_run_override,
+        state_file,
+        policy,
+        engine,
+        extra_states,
+        executor,
+        dispatcher,
+        history,
+        read_history,
+        push_tx,
+        shared_status,
+        current_config,
+        web_handle,
+        primary_snapshot: initial_primary,
+        last_grid_observed_epoch,
+        origin,
+    };
+
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
+
+    let supervisor_res = match start_supervisor_with_retry(
+        &mut ctx,
+        &mut stop_rx,
+        &stop_tx,
+        &mut cmd_rx,
+        &mut ctrl_c,
+    )
+    .await
+    {
+        Ok(Some(sup)) => Ok(sup),
+        Ok(None) => Err(None),
+        Err(err) => Err(Some(err)),
+    };
+
+    let mut supervisor = match supervisor_res {
+        Ok(sup) => sup,
+        Err(maybe_err) => {
+            let _ = stop_tx.send(true);
+            if let Some(wh) = ctx.web_handle.take() {
+                wh.stop().await;
+            }
+            if let Some(handle) = ipc_task {
+                let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            }
+            ctx.dispatcher.shutdown(Duration::from_secs(5)).await;
+            return match maybe_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
+        }
+    };
 
     let mut next_tick = tokio::time::Instant::now();
     let mut last_prune = Instant::now();
     let mut last_digest_date: Option<NaiveDate> = None;
     let mut stdout_broken = false;
-    let mut primary_snapshot = shared_status.read().await.primary.clone();
 
     loop {
         if *stop_rx.borrow() {
@@ -255,42 +325,34 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
                 }
             }
             Some(cmd) = cmd_rx.recv() => {
-                let outcome = handle_runtime_command(
-                    cmd.request,
-                    &mut loaded,
-                    opts.dry_run_override,
-                    &state_file,
-                    &mut policy,
-                    &mut engine,
-                    &mut extra_states,
-                    &mut executor,
-                    &mut supervisor,
-                    &dispatcher,
-                    &history,
-                    &push_tx,
-                    &shared_status,
-                    &current_config,
-                    &mut web_handle,
-                    &mut primary_snapshot,
-                    origin,
-                )
-                .await;
+                let outcome = handle_runtime_command(cmd.request, &mut ctx, Some(&mut supervisor)).await;
                 let _ = cmd.reply.send(outcome);
             }
             _ = tokio::time::sleep_until(next_tick) => {
-                let now_ms = monotonic_ms(origin);
+                let now_ms = monotonic_ms(ctx.origin);
                 let now_epoch = unix_epoch_secs();
                 let local_now = Local::now();
                 let local_hm = (local_now.hour() as u8, local_now.minute() as u8);
-                let shutdown_armed = loaded.config.safety.auto_shutdown || executor.is_latched();
+
+                if !ctx.executor.apply_error().is_empty()
+                    && ctx.executor.status(now_epoch).active_deadline_epoch.is_some()
+                {
+                    if let Some(notice) = ctx.executor.reconcile_config() {
+                        emit_notice(&ctx.dispatcher, &ctx.history, &ctx.push_tx, notice);
+                    }
+                    ctx.engine.set_shutdown_latched(ctx.executor.is_latched());
+                }
+
+                let shutdown_armed =
+                    ctx.loaded.config.safety.auto_shutdown || ctx.executor.is_latched();
 
                 match supervisor
-                    .read_primary(now_ms, policy.max_age_ms, shutdown_armed)
+                    .read_primary(now_ms, ctx.policy.max_age_ms, shutdown_armed)
                     .await
                 {
                     Ok((Some(reading), heartbeat_online)) => {
                         for frame in &reading.intervening {
-                            if let Err(err) = engine.observe_intervening(
+                            if let Err(err) = ctx.engine.observe_intervening(
                                 reading.channel,
                                 *frame,
                                 now_ms,
@@ -300,7 +362,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
                             }
                         }
 
-                        match engine.tick(
+                        match ctx.engine.tick(
                             reading.channel,
                             reading.metrics,
                             now_ms,
@@ -309,42 +371,42 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
                         ) {
                             Ok(tick) => {
                                 for notice in &tick.notices {
-                                    emit_notice(&dispatcher, &history, &push_tx, notice.clone());
+                                    emit_notice(&ctx.dispatcher, &ctx.history, &ctx.push_tx, notice.clone());
                                 }
 
                                 handle_shutdown_intent(
                                     &tick,
                                     heartbeat_online,
-                                    &policy,
-                                    &mut engine,
-                                    &mut executor,
-                                    &dispatcher,
-                                    &history,
-                                    &push_tx,
+                                    &supervisor,
+                                    &mut ctx,
                                     &stop_rx,
                                 );
 
-                                primary_snapshot = snapshot_from_tick(
-                                    &loaded,
+                                ctx.primary_snapshot = snapshot_from_tick(
+                                    &ctx.loaded,
                                     &tick,
-                                    &engine,
-                                    &executor,
+                                    &ctx.engine,
+                                    &ctx.executor,
                                     now_epoch,
                                     &local_now,
                                 );
 
                                 if tick.fresh {
-                                    if let Ok(store) = history.lock() {
-                                        if let Err(err) = store.insert_sample(&primary_snapshot) {
+                                    if tick.grid_fresh {
+                                        ctx.last_grid_observed_epoch = Some(now_epoch);
+                                    }
+                                    if let Ok(store) = ctx.history.lock() {
+                                        if let Err(err) = store.insert_sample(&ctx.primary_snapshot) {
                                             tracing::warn!(error = %err, "failed to insert primary sample");
                                         }
                                     }
                                     persist_monitor_state(
-                                        &state_file,
-                                        &loaded,
-                                        &primary_snapshot,
+                                        &ctx.state_file,
+                                        &ctx.loaded,
+                                        &ctx.primary_snapshot,
                                         &tick,
                                         now_epoch,
+                                        ctx.last_grid_observed_epoch,
                                     );
                                 }
 
@@ -360,65 +422,25 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
                             }
                         }
                     }
-                    Ok((None, _)) => {
-                        record_primary_failure(
-                            &mut engine,
-                            &mut primary_snapshot,
-                            now_ms,
-                            now_epoch,
-                            local_hm,
-                            &executor,
-                            &dispatcher,
-                            &history,
-                            &push_tx,
-                        );
+                    Ok((None, heartbeat_online)) => {
+                        cancel_on_heartbeat_if_needed(heartbeat_online, &supervisor, &mut ctx);
+                        record_primary_failure(&mut ctx, now_ms, now_epoch, local_hm);
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "primary telemetry read error");
-                        record_primary_failure(
-                            &mut engine,
-                            &mut primary_snapshot,
-                            now_ms,
-                            now_epoch,
-                            local_hm,
-                            &executor,
-                            &dispatcher,
-                            &history,
-                            &push_tx,
-                        );
+                        cancel_on_heartbeat_if_needed(false, &supervisor, &mut ctx);
+                        record_primary_failure(&mut ctx, now_ms, now_epoch, local_hm);
                     }
                 }
 
-                poll_extra_devices(
-                    &mut supervisor,
-                    &mut extra_states,
-                    &policy,
-                    &executor,
-                    &dispatcher,
-                    &history,
-                    &push_tx,
-                    now_ms,
-                    now_epoch,
-                    local_hm,
-                    &local_now,
-                )
-                .await;
+                poll_extra_devices(&mut supervisor, &mut ctx, now_ms, now_epoch, local_hm, &local_now);
 
-                maybe_send_daily_digest(
-                    &loaded,
-                    &primary_snapshot,
-                    &history,
-                    &dispatcher,
-                    &push_tx,
-                    &local_now,
-                    &mut last_digest_date,
-                    now_epoch,
-                );
+                maybe_send_daily_digest(&ctx, &local_now, &mut last_digest_date, now_epoch);
 
                 if last_prune.elapsed() >= PRUNE_INTERVAL {
                     let now_ms_i64 = (now_epoch * 1000.0).round() as i64;
-                    if let Ok(store) = history.lock() {
-                        match store.prune_older_than(loaded.config.monitor.retention_days, now_ms_i64)
+                    if let Ok(store) = ctx.history.lock() {
+                        match store.prune_older_than(ctx.loaded.config.monitor.retention_days, now_ms_i64)
                         {
                             Ok(pruned) if pruned > 0 => {
                                 tracing::info!(pruned, "pruned expired SQLite history rows");
@@ -430,27 +452,15 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
                     last_prune = Instant::now();
                 }
 
-                publish_status(
-                    &shared_status,
-                    &push_tx,
-                    &loaded,
-                    &primary_snapshot,
-                    &extra_states,
-                    &executor,
-                    supervisor.primary_source(),
-                    web_handle.as_ref().map(|w| w.url.clone()),
-                    origin,
-                    now_epoch,
-                )
-                .await;
+                publish_status(&ctx, supervisor.primary_source(), now_epoch).await;
 
                 let fast_tick = supervisor.heartbeat_online(Instant::now())
-                    || loaded.config.safety.auto_shutdown
-                    || executor.is_latched();
+                    || ctx.loaded.config.safety.auto_shutdown
+                    || ctx.executor.is_latched();
                 let interval = if fast_tick {
                     Duration::from_secs(1)
                 } else {
-                    Duration::from_secs(loaded.config.monitor.poll_seconds.max(3))
+                    Duration::from_secs(ctx.loaded.config.monitor.poll_seconds.max(3))
                 };
                 next_tick = tokio::time::Instant::now() + interval;
             }
@@ -458,14 +468,14 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
     }
 
     let _ = stop_tx.send(true);
-    if let Some(wh) = web_handle.take() {
+    if let Some(wh) = ctx.web_handle.take() {
         wh.stop().await;
     }
     if let Some(handle) = ipc_task {
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
     supervisor.stop_all().await;
-    dispatcher.shutdown(Duration::from_secs(5)).await;
+    ctx.dispatcher.shutdown(Duration::from_secs(5)).await;
     Ok(())
 }
 
@@ -474,6 +484,7 @@ struct DaemonRpcHandler {
     status: Arc<RwLock<DaemonStatus>>,
     config: Arc<RwLock<LoadedConfig>>,
     history: Arc<Mutex<HistoryStore>>,
+    read_history: Arc<Mutex<HistoryStore>>,
     push_tx: broadcast::Sender<PushEvent>,
     stop_tx: watch::Sender<bool>,
     cmd_tx: mpsc::Sender<RuntimeCommand>,
@@ -550,7 +561,7 @@ impl RpcHandler for DaemonRpcHandler {
                     hours,
                     max_points,
                 } => {
-                    let history = Arc::clone(&self.history);
+                    let history = Arc::clone(&self.read_history);
                     let now_epoch = unix_epoch_secs();
                     let resp = tokio::task::spawn_blocking(move || {
                         let store = history
@@ -564,7 +575,7 @@ impl RpcHandler for DaemonRpcHandler {
                     Ok(IpcPayload::History(resp))
                 }
                 IpcRequest::QueryEvents { device_id, limit } => {
-                    let history = Arc::clone(&self.history);
+                    let history = Arc::clone(&self.read_history);
                     let events = tokio::task::spawn_blocking(move || {
                         let store = history
                             .lock()
@@ -577,7 +588,7 @@ impl RpcHandler for DaemonRpcHandler {
                     Ok(IpcPayload::Events(events))
                 }
                 IpcRequest::QueryNotifyAudit { limit } => {
-                    let history = Arc::clone(&self.history);
+                    let history = Arc::clone(&self.read_history);
                     let audits = tokio::task::spawn_blocking(move || {
                         let store = history
                             .lock()
@@ -605,124 +616,142 @@ impl RpcHandler for DaemonRpcHandler {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn log_secret_issues(loaded: &LoadedConfig) {
+    for warn in &loaded.secret_warnings {
+        tracing::warn!(warning = %warn, "DPAPI secret warning during config load");
+    }
+    if loaded.secret_failed("heartbeat.token") {
+        tracing::error!("heartbeat.token DPAPI decryption failed; refusing to accept encrypted ciphertext as valid token");
+    }
+}
+
 async fn handle_runtime_command(
     req: IpcRequest,
-    loaded: &mut LoadedConfig,
-    dry_run_override: bool,
-    state_file: &Path,
-    policy: &mut Policy,
-    engine: &mut MonitorEngine,
-    extra_states: &mut [ExtraDeviceState],
-    executor: &mut ShutdownExecutor,
-    supervisor: &mut SourceSupervisor,
-    dispatcher: &Arc<NotificationDispatcher>,
-    history: &Arc<Mutex<HistoryStore>>,
-    push_tx: &broadcast::Sender<PushEvent>,
-    shared_status: &Arc<RwLock<DaemonStatus>>,
-    current_config: &Arc<RwLock<LoadedConfig>>,
-    web_handle: &mut Option<WebHandle>,
-    primary_snapshot: &mut LiveSnapshot,
-    origin: Instant,
+    ctx: &mut RuntimeCtx,
+    mut supervisor: Option<&mut SourceSupervisor>,
 ) -> Result<IpcPayload, String> {
     let now_epoch = unix_epoch_secs();
     match req {
         IpcRequest::ReloadConfig => {
-            let mut new_loaded = match Config::load(&loaded.path) {
+            let mut new_loaded = match Config::load(&ctx.loaded.path) {
                 Ok(cfg) => cfg,
                 Err(err) => {
-                    let _ = push_tx.send(PushEvent::ConfigReloaded {
+                    let _ = ctx.push_tx.send(PushEvent::ConfigReloaded {
                         ok: false,
                         error: Some(err.to_string()),
                     });
                     return Err(format!("reload config failed: {err}"));
                 }
             };
-            if dry_run_override {
+            if ctx.dry_run_override {
                 new_loaded.config.safety.dry_run = true;
             }
             let new_policy = match new_loaded.to_core_policy() {
                 Ok(p) => p,
                 Err(err) => {
-                    let _ = push_tx.send(PushEvent::ConfigReloaded {
+                    let _ = ctx.push_tx.send(PushEvent::ConfigReloaded {
                         ok: false,
                         error: Some(err.to_string()),
                     });
                     return Err(format!("invalid policy: {err}"));
                 }
             };
-            if let Err(err) = engine.update_policy(new_policy.clone()) {
-                let _ = push_tx.send(PushEvent::ConfigReloaded {
+
+            log_secret_issues(&new_loaded);
+
+            let transport_restarted = if let Some(sup) = supervisor.as_deref_mut() {
+                match sup.reconfigure(&new_loaded.config).await {
+                    Ok(restarted) => restarted,
+                    Err(err) => {
+                        let _ = ctx.push_tx.send(PushEvent::ConfigReloaded {
+                            ok: false,
+                            error: Some(err.to_string()),
+                        });
+                        return Err(format!("reconfigure telemetry source failed: {err}"));
+                    }
+                }
+            } else {
+                false
+            };
+
+            if let Err(err) = ctx.engine.update_policy(new_policy.clone()) {
+                let _ = ctx.push_tx.send(PushEvent::ConfigReloaded {
                     ok: false,
                     error: Some(err.to_string()),
                 });
                 return Err(format!("update policy failed: {err}"));
             }
-            for extra in extra_states.iter_mut() {
-                let ep = extra_policy(&new_policy, &extra.cfg);
-                if let Err(err) = extra.engine.update_policy(ep) {
-                    tracing::warn!(device = %extra.cfg.name, error = %err, "failed to update extra device policy");
+            if transport_restarted {
+                ctx.engine
+                    .restore_display_grid(ctx.engine.current_confirmed_grid());
+            }
+            if new_loaded.config.ecoflow.device_sn.trim()
+                != ctx.loaded.config.ecoflow.device_sn.trim()
+            {
+                ctx.last_grid_observed_epoch = None;
+                ctx.engine.set_manual_shutdown_suppressed(false);
+            }
+
+            if new_loaded.config.devices != ctx.loaded.config.devices {
+                ctx.extra_states = build_extra_states(&new_policy, &new_loaded.config.devices);
+            } else {
+                for extra in &mut ctx.extra_states {
+                    let ep = extra_policy(&new_policy, &extra.cfg);
+                    if let Err(err) = extra.engine.update_policy(ep) {
+                        tracing::warn!(device = %extra.cfg.name, error = %err, "failed to update extra device policy");
+                    }
                 }
             }
 
-            if let Some(notice) = executor.update_config(new_loaded.config.safety.clone()) {
-                emit_notice(dispatcher, history, push_tx, notice);
+            if let Some(notice) = ctx.executor.update_config(new_loaded.config.safety.clone()) {
+                emit_notice(&ctx.dispatcher, &ctx.history, &ctx.push_tx, notice);
             }
-            engine.set_shutdown_latched(executor.is_latched());
+            ctx.engine.set_shutdown_latched(ctx.executor.is_latched());
 
-            dispatcher.update_config(
+            ctx.dispatcher.update_config(
                 new_loaded.config.push.clone(),
                 new_loaded.effective_channels(),
             );
 
-            if new_loaded.config.web != loaded.config.web {
-                if let Some(old_web) = web_handle.take() {
+            let web_secret_failed = new_loaded.secret_failed("web.token");
+            let web_needs_restart = new_loaded.config.web != ctx.loaded.config.web
+                || (new_loaded.config.web.enabled && web_secret_failed && ctx.web_handle.is_some())
+                || (new_loaded.config.web.enabled
+                    && !web_secret_failed
+                    && ctx.web_handle.is_none());
+            if web_needs_restart {
+                if let Some(old_web) = ctx.web_handle.take() {
                     old_web.stop().await;
                 }
-                if new_loaded.config.web.enabled {
-                    *web_handle = start_web_server(
-                        &new_loaded.config.web,
-                        Arc::clone(shared_status),
-                        push_tx.clone(),
-                        Arc::clone(history),
-                    )
-                    .await;
-                }
+                ctx.web_handle = maybe_start_web_server(
+                    &new_loaded,
+                    Arc::clone(&ctx.shared_status),
+                    ctx.push_tx.clone(),
+                    Arc::clone(&ctx.read_history),
+                )
+                .await;
             }
 
-            if !new_loaded
-                .config
-                .ecoflow
-                .source
-                .eq_ignore_ascii_case(&loaded.config.ecoflow.source)
-            {
-                if let Err(err) = supervisor
-                    .switch_source(&new_loaded.config.ecoflow.source)
-                    .await
-                {
-                    tracing::warn!(error = %err, "source switch during config reload failed");
-                }
+            ctx.policy = new_policy;
+            ctx.loaded = new_loaded.clone();
+            *ctx.current_config.write().await = new_loaded;
+
+            let active_source = supervisor.as_deref().map_or_else(
+                || resolve_source(&ctx.loaded.config).unwrap_or(Source::Ble),
+                SourceSupervisor::primary_source,
+            );
+            publish_status(ctx, active_source, now_epoch).await;
+
+            let apply_err = ctx.executor.apply_error().to_string();
+            if !apply_err.is_empty() {
+                let _ = ctx.push_tx.send(PushEvent::ConfigReloaded {
+                    ok: false,
+                    error: Some(apply_err.clone()),
+                });
+                return Err(apply_err);
             }
 
-            *policy = new_policy;
-            *loaded = new_loaded.clone();
-            *current_config.write().await = new_loaded;
-
-            publish_status(
-                shared_status,
-                push_tx,
-                loaded,
-                primary_snapshot,
-                extra_states,
-                executor,
-                supervisor.primary_source(),
-                web_handle.as_ref().map(|w| w.url.clone()),
-                origin,
-                now_epoch,
-            )
-            .await;
-
-            let _ = push_tx.send(PushEvent::ConfigReloaded {
+            let _ = ctx.push_tx.send(PushEvent::ConfigReloaded {
                 ok: true,
                 error: None,
             });
@@ -731,10 +760,11 @@ async fn handle_runtime_command(
             })
         }
         IpcRequest::CancelShutdown => {
-            let scope = policy.scope.clone();
-            let result_msg = if executor.status(now_epoch).active_deadline_epoch.is_some() {
-                let notice = executor.cancel_pending("用户手动取消", &scope);
-                engine.set_shutdown_latched(executor.is_latched());
+            let scope = ctx.policy.scope.clone();
+            let active_dl = ctx.executor.status(now_epoch).active_deadline_epoch;
+            let result_msg = if active_dl.is_some() {
+                let notice = ctx.executor.cancel_pending("用户手动取消", &scope);
+                ctx.engine.set_shutdown_latched(ctx.executor.is_latched());
                 if let Some(n) = notice {
                     let failed = n.level == NoticeLevel::Error;
                     let detail = if n.body.is_empty() {
@@ -742,67 +772,85 @@ async fn handle_runtime_command(
                     } else {
                         n.body.clone()
                     };
-                    emit_notice(dispatcher, history, push_tx, n);
+                    emit_notice(&ctx.dispatcher, &ctx.history, &ctx.push_tx, n);
                     if failed {
-                        return Err(detail);
+                        Err(detail)
+                    } else {
+                        Ok("shutdown countdown cancelled".to_string())
                     }
-                    Ok("shutdown countdown cancelled".to_string())
                 } else {
                     Ok("no active owned shutdown countdown".to_string())
                 }
+            } else if ctx.loaded.config.safety.dry_run && ctx.executor.is_latched() {
+                let _ = ctx.executor.cancel_pending("用户手动取消", &scope);
+                ctx.engine.set_shutdown_latched(ctx.executor.is_latched());
+                Ok("shutdown drill cancelled".to_string())
             } else {
-                let res = cancel_shutdown_manual(state_file, &loaded.config.safety, &OsCommandRunner);
-                engine.set_shutdown_latched(false);
+                let res = cancel_shutdown_manual(
+                    &ctx.state_file,
+                    &ctx.loaded.config.safety,
+                    &OsCommandRunner,
+                );
+                ctx.engine.set_shutdown_latched(ctx.executor.is_latched());
                 res
             };
 
-            publish_status(
-                shared_status,
-                push_tx,
-                loaded,
-                primary_snapshot,
-                extra_states,
-                executor,
-                supervisor.primary_source(),
-                web_handle.as_ref().map(|w| w.url.clone()),
-                origin,
-                now_epoch,
-            )
-            .await;
+            if result_msg.is_ok() && ctx.engine.current_confirmed_grid() == Grid::Offline {
+                ctx.engine.set_manual_shutdown_suppressed(true);
+            }
+
+            ctx.primary_snapshot.shutdown_deadline_epoch =
+                ctx.executor.status(now_epoch).active_deadline_epoch;
+
+            let active_source = supervisor.as_deref().map_or_else(
+                || resolve_source(&ctx.loaded.config).unwrap_or(Source::Ble),
+                SourceSupervisor::primary_source,
+            );
+            publish_status(ctx, active_source, now_epoch).await;
 
             result_msg.map(|message| IpcPayload::Ack { message })
         }
         IpcRequest::TriggerDrill => {
-            let notice = executor.trigger_manual_drill(primary_snapshot.soc, &policy.scope);
-            emit_notice(dispatcher, history, push_tx, notice);
+            let notice = ctx
+                .executor
+                .trigger_manual_drill(ctx.primary_snapshot.soc, &ctx.policy.scope);
+            emit_notice(&ctx.dispatcher, &ctx.history, &ctx.push_tx, notice);
             Ok(IpcPayload::Ack {
                 message: "shutdown drill triggered".to_string(),
             })
         }
         IpcRequest::SwitchSource { source } => {
-            supervisor
-                .switch_source(&source)
-                .await
-                .map_err(|e| format!("switch source failed: {e}"))?;
-            loaded.config.ecoflow.source = source.trim().to_ascii_lowercase();
-            *current_config.write().await = loaded.clone();
+            let normalized = source.trim().to_ascii_lowercase();
+            let source_changed = !ctx
+                .loaded
+                .config
+                .ecoflow
+                .source
+                .eq_ignore_ascii_case(&normalized);
+            if let Some(sup) = supervisor.as_deref_mut() {
+                sup.switch_source(&normalized)
+                    .await
+                    .map_err(|e| format!("switch source failed: {e}"))?;
+                if source_changed {
+                    ctx.engine
+                        .restore_display_grid(ctx.engine.current_confirmed_grid());
+                }
+            } else {
+                let mut candidate = ctx.loaded.config.clone();
+                candidate.ecoflow.source = normalized.clone();
+                resolve_source(&candidate).map_err(|e| format!("switch source failed: {e}"))?;
+            }
+            ctx.loaded.config.ecoflow.source = normalized;
+            *ctx.current_config.write().await = ctx.loaded.clone();
 
-            publish_status(
-                shared_status,
-                push_tx,
-                loaded,
-                primary_snapshot,
-                extra_states,
-                executor,
-                supervisor.primary_source(),
-                web_handle.as_ref().map(|w| w.url.clone()),
-                origin,
-                now_epoch,
-            )
-            .await;
+            let active_source = supervisor.as_deref().map_or_else(
+                || resolve_source(&ctx.loaded.config).unwrap_or(Source::Ble),
+                SourceSupervisor::primary_source,
+            );
+            publish_status(ctx, active_source, now_epoch).await;
 
             Ok(IpcPayload::Ack {
-                message: format!("switched source to {}", supervisor.primary_source().label()),
+                message: format!("switched source to {}", active_source.label()),
             })
         }
         other => Err(format!("unsupported runtime command: {other:?}")),
@@ -834,14 +882,14 @@ fn restore_initial_display_grid(
     loaded: &LoadedConfig,
     state_file: &Path,
     engine: &mut MonitorEngine,
-) {
+) -> Option<f64> {
     let Ok(Some(st)) = load_monitor_state(state_file) else {
-        return;
+        return None;
     };
     let expected_sn = loaded.config.ecoflow.device_sn.trim();
     let recorded_sn = st.sn.as_deref().map(str::trim).unwrap_or("");
     if recorded_sn != expected_sn {
-        return;
+        return None;
     }
 
     let expected_src = resolve_source(&loaded.config)
@@ -852,23 +900,22 @@ fn restore_initial_display_grid(
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case(&expected_src));
     if !src_matches || st.offline == Some(true) {
-        return;
+        return None;
     }
 
     let now_epoch = unix_epoch_secs();
-    let fresh = st
-        .updated_ts
+    let grid_observed_ts = st.grid_observed_at.or(st.updated_ts);
+    let fresh = grid_observed_ts
         .is_some_and(|ts| ts.is_finite() && (now_epoch - ts).abs() < RESTORE_MAX_AGE_SECS);
     if !fresh {
-        return;
+        return None;
     }
 
     if let Some(grid_on) = st.grid_on {
-        engine.restore_display_grid(if grid_on {
-            Grid::Online
-        } else {
-            Grid::Offline
-        });
+        engine.restore_display_grid(if grid_on { Grid::Online } else { Grid::Offline });
+        grid_observed_ts
+    } else {
+        None
     }
 }
 
@@ -926,6 +973,7 @@ fn build_extra_states(base: &Policy, devices: &[ExtraDeviceConfig]) -> Vec<Extra
                         cfg: dev.clone(),
                         engine,
                         snapshot,
+                        last_sample_ms: None,
                     })
                 }
                 Err(err) => {
@@ -937,39 +985,132 @@ fn build_extra_states(base: &Policy, devices: &[ExtraDeviceConfig]) -> Vec<Extra
         .collect()
 }
 
-async fn start_supervisor_with_retry(
-    loaded: &LoadedConfig,
-    origin: Instant,
+fn transport_config_changed(a: &Config, b: &Config) -> bool {
+    a.ecoflow != b.ecoflow
+        || a.ble != b.ble
+        || a.heartbeat != b.heartbeat
+        || a.monitor.http_timeout != b.monitor.http_timeout
+        || a.devices != b.devices
+        || a.monitor.poll_seconds != b.monitor.poll_seconds
+}
+
+async fn start_supervisor_with_retry<F>(
+    ctx: &mut RuntimeCtx,
     stop_rx: &mut watch::Receiver<bool>,
-) -> anyhow::Result<Option<SourceSupervisor>> {
+    stop_tx: &watch::Sender<bool>,
+    cmd_rx: &mut mpsc::Receiver<RuntimeCommand>,
+    ctrl_c: &mut F,
+) -> anyhow::Result<Option<SourceSupervisor>>
+where
+    F: Future<Output = std::io::Result<()>> + Unpin,
+{
     let mut backoff = Duration::from_secs(5);
     loop {
-        match SourceSupervisor::start(&loaded.config, origin).await {
-            Ok(sup) => return Ok(Some(sup)),
-            Err(err @ TransportError::Config(_)) | Err(err @ TransportError::Unsupported(_)) => {
+        if *stop_rx.borrow() {
+            return Ok(None);
+        }
+
+        let cfg_snapshot = ctx.loaded.config.clone();
+        let start_fut = SourceSupervisor::start(&cfg_snapshot, ctx.origin);
+        tokio::pin!(start_fut);
+
+        let mut restart_now = false;
+        let start_res = loop {
+            tokio::select! {
+                res = &mut start_fut => break Some(res),
+                _ = &mut *ctrl_c => {
+                    tracing::info!("received Ctrl+C during startup; shutting down daemon");
+                    let _ = stop_tx.send(true);
+                    return Ok(None);
+                }
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        return Ok(None);
+                    }
+                }
+                Some(cmd) = cmd_rx.recv() => {
+                    let prev_cfg = ctx.loaded.config.clone();
+                    let outcome = handle_runtime_command(cmd.request, ctx, None).await;
+                    let ok = outcome.is_ok();
+                    let _ = cmd.reply.send(outcome);
+                    if ok && transport_config_changed(&prev_cfg, &ctx.loaded.config) {
+                        restart_now = true;
+                        break None;
+                    }
+                }
+            }
+        };
+
+        if restart_now {
+            backoff = Duration::from_secs(5);
+            continue;
+        }
+
+        match start_res {
+            Some(Ok(sup)) => return Ok(Some(sup)),
+            Some(Err(err @ TransportError::Config(_)))
+            | Some(Err(err @ TransportError::Unsupported(_))) => {
                 return Err(err.into());
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 tracing::warn!(
                     error = %err,
                     retry_secs = backoff.as_secs(),
                     "initial telemetry source startup failed; retrying"
                 );
-                tokio::select! {
-                    _ = tokio::time::sleep(backoff) => {}
-                    changed = stop_rx.changed() => {
-                        if changed.is_err() || *stop_rx.borrow() {
-                            return Ok(None);
-                        }
-                    }
-                    _ = tokio::signal::ctrl_c() => {
+            }
+            None => continue,
+        }
+
+        let sleep_fut = tokio::time::sleep(backoff);
+        tokio::pin!(sleep_fut);
+        loop {
+            tokio::select! {
+                _ = &mut sleep_fut => {
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    break;
+                }
+                _ = &mut *ctrl_c => {
+                    tracing::info!("received Ctrl+C during startup retry; shutting down daemon");
+                    let _ = stop_tx.send(true);
+                    return Ok(None);
+                }
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
                         return Ok(None);
                     }
                 }
-                backoff = (backoff * 2).min(Duration::from_secs(30));
+                Some(cmd) = cmd_rx.recv() => {
+                    let prev_cfg = ctx.loaded.config.clone();
+                    let outcome = handle_runtime_command(cmd.request, ctx, None).await;
+                    let ok = outcome.is_ok();
+                    let _ = cmd.reply.send(outcome);
+                    if ok && transport_config_changed(&prev_cfg, &ctx.loaded.config) {
+                        backoff = Duration::from_secs(5);
+                        break;
+                    }
+                }
             }
         }
     }
+}
+
+async fn maybe_start_web_server(
+    loaded: &LoadedConfig,
+    status: Arc<RwLock<DaemonStatus>>,
+    push_tx: broadcast::Sender<PushEvent>,
+    read_history: Arc<Mutex<HistoryStore>>,
+) -> Option<WebHandle> {
+    if !loaded.config.web.enabled {
+        return None;
+    }
+    if loaded.secret_failed("web.token") {
+        tracing::error!(
+            "web.token DPAPI decryption failed; refusing to start web server with raw ciphertext"
+        );
+        return None;
+    }
+    start_web_server(&loaded.config.web, status, push_tx, read_history).await
 }
 
 async fn start_web_server(
@@ -1000,93 +1141,116 @@ async fn start_web_server(
     let url = format!("http://{host}:{port}/");
     tracing::info!(url = %url, protected = !cfg.token.is_empty(), "web dashboard started");
 
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let state = WebState::new(status, push_tx, history, cfg.token.clone());
+    let (web_stop_tx, web_stop_rx) = watch::channel(false);
+    let state =
+        WebState::new(status, push_tx, history, cfg.token.clone()).with_stop(web_stop_rx.clone());
     let task = tokio::spawn(async move {
-        if let Err(err) = serve_web(listener, state, stop_rx).await {
+        if let Err(err) = serve_web(listener, state, web_stop_rx).await {
             tracing::error!(error = %err, "web server terminated with error");
         }
     });
 
     Some(WebHandle {
         url,
-        stop_tx,
+        stop_tx: web_stop_tx,
         task,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_shutdown_intent(
     tick: &TickOutput,
     heartbeat_online: bool,
-    policy: &Policy,
-    engine: &mut MonitorEngine,
-    executor: &mut ShutdownExecutor,
-    dispatcher: &Arc<NotificationDispatcher>,
-    history: &Arc<Mutex<HistoryStore>>,
-    push_tx: &broadcast::Sender<PushEvent>,
+    supervisor: &SourceSupervisor,
+    ctx: &mut RuntimeCtx,
     stop_rx: &watch::Receiver<bool>,
 ) {
     match tick.shutdown_intent {
         Some(ShutdownIntent::Start) => {
             let soc = tick.metrics.soc.map_or(0.0, |d| d.value);
-            let notice = executor.schedule_shutdown(soc, &policy.scope, || {
-                !*stop_rx.borrow()
+            let mut preflight_rejected = false;
+            let origin = ctx.origin;
+            let policy = &ctx.policy;
+            let engine = &ctx.engine;
+            let notice = ctx.executor.schedule_shutdown(soc, &policy.scope, || {
+                let check_ms = monotonic_ms(origin);
+                let max_age = policy.shutdown_max_age_ms.min(30_000);
+                let soc_fresh_ok = tick.metrics.soc.is_some_and(|d| {
+                    check_ms
+                        .checked_sub(d.at_ms)
+                        .is_some_and(|age| age <= max_age)
+                        && d.value <= policy.shutdown_soc
+                });
+                let grid_fresh_ok = tick
+                    .observed
+                    .oldest(&tick.metrics)
+                    .is_some_and(|at| check_ms.checked_sub(at).is_some_and(|age| age <= max_age));
+                let ok = !*stop_rx.borrow()
+                    && !engine.is_manual_shutdown_suppressed()
                     && tick.source.can_authorize_shutdown()
                     && !heartbeat_online
+                    && !supervisor.heartbeat_online(Instant::now())
                     && tick.observed.grid == Grid::Offline
-                    && (tick.grid_fresh || tick.soc_fresh)
-                    && soc <= policy.shutdown_soc
-                    && (!policy.only_on_outage || tick.outage_confirmed)
+                    && grid_fresh_ok
+                    && soc_fresh_ok
+                    && (!policy.only_on_outage || tick.outage_confirmed);
+                if !ok {
+                    preflight_rejected = true;
+                }
+                ok
             });
-            engine.set_shutdown_latched(executor.is_latched());
+            if preflight_rejected {
+                ctx.engine
+                    .restore_display_grid(ctx.engine.current_confirmed_grid());
+            }
+            ctx.engine.set_shutdown_latched(ctx.executor.is_latched());
             if let Some(n) = notice {
-                emit_notice(dispatcher, history, push_tx, n);
+                emit_notice(&ctx.dispatcher, &ctx.history, &ctx.push_tx, n);
             }
         }
         Some(ShutdownIntent::Cancel) => {
-            let notice = executor.cancel_pending("市电已恢复", &policy.scope);
-            engine.set_shutdown_latched(executor.is_latched());
+            let notice = ctx.executor.cancel_pending("市电已恢复", &ctx.policy.scope);
+            ctx.engine.set_shutdown_latched(ctx.executor.is_latched());
             if let Some(n) = notice {
-                emit_notice(dispatcher, history, push_tx, n);
+                emit_notice(&ctx.dispatcher, &ctx.history, &ctx.push_tx, n);
             }
         }
         None => {}
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_primary_failure(
-    engine: &mut MonitorEngine,
-    primary_snapshot: &mut LiveSnapshot,
-    now_ms: u64,
-    now_epoch: f64,
-    local_hm: (u8, u8),
-    executor: &ShutdownExecutor,
-    dispatcher: &Arc<NotificationDispatcher>,
-    history: &Arc<Mutex<HistoryStore>>,
-    push_tx: &broadcast::Sender<PushEvent>,
+fn cancel_on_heartbeat_if_needed(
+    heartbeat_online: bool,
+    supervisor: &SourceSupervisor,
+    ctx: &mut RuntimeCtx,
 ) {
-    if let Some(notice) = engine.record_read_failure(now_ms, Some(local_hm)) {
-        emit_notice(dispatcher, history, push_tx, notice);
+    let hb_online = heartbeat_online || supervisor.heartbeat_online(Instant::now());
+    if hb_online && ctx.executor.is_latched() && ctx.policy.cancel_on_power_restored {
+        if let Some(notice) = ctx
+            .executor
+            .cancel_pending("市电心跳已恢复", &ctx.policy.scope)
+        {
+            emit_notice(&ctx.dispatcher, &ctx.history, &ctx.push_tx, notice);
+        }
+        ctx.engine.set_shutdown_latched(ctx.executor.is_latched());
     }
-    primary_snapshot.offline = engine.is_offline_display();
-    primary_snapshot.fresh = false;
-    if primary_snapshot.offline {
-        primary_snapshot.grid_text = "通信中断".to_string();
-    }
-    primary_snapshot.shutdown_deadline_epoch = executor.status(now_epoch).active_deadline_epoch;
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn poll_extra_devices(
+fn record_primary_failure(ctx: &mut RuntimeCtx, now_ms: u64, now_epoch: f64, local_hm: (u8, u8)) {
+    if let Some(notice) = ctx.engine.record_read_failure(now_ms, Some(local_hm)) {
+        emit_notice(&ctx.dispatcher, &ctx.history, &ctx.push_tx, notice);
+    }
+    ctx.primary_snapshot.offline = ctx.engine.is_offline_display();
+    ctx.primary_snapshot.fresh = false;
+    if ctx.primary_snapshot.offline {
+        ctx.primary_snapshot.grid_text = "通信中断".to_string();
+    }
+    ctx.primary_snapshot.shutdown_deadline_epoch =
+        ctx.executor.status(now_epoch).active_deadline_epoch;
+}
+
+fn poll_extra_devices(
     supervisor: &mut SourceSupervisor,
-    extra_states: &mut [ExtraDeviceState],
-    base_policy: &Policy,
-    executor: &ShutdownExecutor,
-    dispatcher: &Arc<NotificationDispatcher>,
-    history: &Arc<Mutex<HistoryStore>>,
-    push_tx: &broadcast::Sender<PushEvent>,
+    ctx: &mut RuntimeCtx,
     now_ms: u64,
     now_epoch: f64,
     local_hm: (u8, u8),
@@ -1094,43 +1258,55 @@ async fn poll_extra_devices(
 ) {
     for worker in supervisor.extra_devices() {
         let wname = worker.name().to_string();
-        let Some(state) = extra_states.iter_mut().find(|s| s.cfg.name == wname) else {
+        let Some(state) = ctx.extra_states.iter_mut().find(|s| s.cfg.name == wname) else {
             continue;
         };
-        match worker.poll(now_ms, base_policy.max_age_ms).await {
-            Ok(Some(reading)) => {
+        match worker.read_cached(now_ms, ctx.policy.max_age_ms) {
+            Some(reading) => {
                 for frame in &reading.intervening {
-                    let _ = state
-                        .engine
-                        .observe_intervening(reading.channel, *frame, now_ms, false);
+                    let is_new = frame.latest().is_some_and(|at| match state.last_sample_ms {
+                        None => true,
+                        Some(prev) => at > prev,
+                    });
+                    if is_new {
+                        let _ = state.engine.observe_intervening(
+                            reading.channel,
+                            *frame,
+                            now_ms,
+                            false,
+                        );
+                    }
                 }
-                if let Ok(tick) =
-                    state
-                        .engine
-                        .tick(reading.channel, reading.metrics, now_ms, false, Some(local_hm))
-                {
+                state.last_sample_ms = Some(reading.received_at_ms);
+                if let Ok(tick) = state.engine.tick(
+                    reading.channel,
+                    reading.metrics,
+                    now_ms,
+                    false,
+                    Some(local_hm),
+                ) {
                     for notice in &tick.notices {
-                        emit_notice(dispatcher, history, push_tx, notice.clone());
+                        emit_notice(&ctx.dispatcher, &ctx.history, &ctx.push_tx, notice.clone());
                     }
                     state.snapshot = build_snapshot_fields(
                         state.cfg.sn.trim().to_string(),
                         state.cfg.name.clone(),
                         &tick,
                         &state.engine,
-                        executor.status(now_epoch).active_deadline_epoch,
+                        ctx.executor.status(now_epoch).active_deadline_epoch,
                         now_epoch,
                         local_now,
                     );
                     if tick.fresh {
-                        if let Ok(store) = history.lock() {
+                        if let Ok(store) = ctx.history.lock() {
                             let _ = store.insert_sample(&state.snapshot);
                         }
                     }
                 }
             }
-            Ok(None) | Err(_) => {
+            None => {
                 if let Some(notice) = state.engine.record_read_failure(now_ms, Some(local_hm)) {
-                    emit_notice(dispatcher, history, push_tx, notice);
+                    emit_notice(&ctx.dispatcher, &ctx.history, &ctx.push_tx, notice);
                 }
                 state.snapshot.offline = state.engine.is_offline_display();
                 state.snapshot.fresh = false;
@@ -1142,18 +1318,13 @@ async fn poll_extra_devices(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn maybe_send_daily_digest(
-    loaded: &LoadedConfig,
-    primary_snapshot: &LiveSnapshot,
-    history: &Arc<Mutex<HistoryStore>>,
-    dispatcher: &Arc<NotificationDispatcher>,
-    push_tx: &broadcast::Sender<PushEvent>,
+    ctx: &RuntimeCtx,
     local_now: &chrono::DateTime<Local>,
     last_digest_date: &mut Option<NaiveDate>,
     now_epoch: f64,
 ) {
-    let digest_hour = loaded.config.monitor.digest_hour;
+    let digest_hour = ctx.loaded.config.monitor.digest_hour;
     if digest_hour < 0 || local_now.hour() as i32 != digest_hour {
         return;
     }
@@ -1162,9 +1333,9 @@ fn maybe_send_daily_digest(
         return;
     }
 
-    let dev_filter = (!primary_snapshot.device_id.trim().is_empty())
-        .then_some(primary_snapshot.device_id.as_str());
-    let text = match history.lock() {
+    let dev_filter = (!ctx.primary_snapshot.device_id.trim().is_empty())
+        .then_some(ctx.primary_snapshot.device_id.as_str());
+    let text = match ctx.history.lock() {
         Ok(store) => match store.digest_text(dev_filter, 24.0, now_epoch) {
             Ok(t) => t,
             Err(err) => {
@@ -1177,42 +1348,34 @@ fn maybe_send_daily_digest(
 
     *last_digest_date = Some(today);
     let notice = Notice {
-        scope: loaded.config.ecoflow.device_sn.trim().to_string(),
+        scope: ctx.loaded.config.ecoflow.device_sn.trim().to_string(),
         kind: NoticeKind::Digest,
         level: NoticeLevel::Info,
-        title: format!("📊 {} 每日供电日报", primary_snapshot.device_name),
+        title: format!("📊 {} 每日供电日报", ctx.primary_snapshot.device_name),
         body: text,
         urgent: false,
     };
-    emit_notice(dispatcher, history, push_tx, notice);
+    emit_notice(&ctx.dispatcher, &ctx.history, &ctx.push_tx, notice);
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn publish_status(
-    shared_status: &Arc<RwLock<DaemonStatus>>,
-    push_tx: &broadcast::Sender<PushEvent>,
-    loaded: &LoadedConfig,
-    primary_snapshot: &LiveSnapshot,
-    extra_states: &[ExtraDeviceState],
-    executor: &ShutdownExecutor,
-    active_source: Source,
-    web_url: Option<String>,
-    origin: Instant,
-    now_epoch: f64,
-) {
+async fn publish_status(ctx: &RuntimeCtx, active_source: Source, now_epoch: f64) {
     let status = DaemonStatus {
         version: VERSION.to_string(),
         pid: std::process::id(),
-        uptime_secs: origin.elapsed().as_secs(),
-        config_path: loaded.path.to_string_lossy().into_owned(),
-        primary: primary_snapshot.clone(),
-        extras: extra_states.iter().map(|e| e.snapshot.clone()).collect(),
-        shutdown: executor.status(now_epoch),
+        uptime_secs: ctx.origin.elapsed().as_secs(),
+        config_path: ctx.loaded.path.to_string_lossy().into_owned(),
+        primary: ctx.primary_snapshot.clone(),
+        extras: ctx
+            .extra_states
+            .iter()
+            .map(|e| e.snapshot.clone())
+            .collect(),
+        shutdown: ctx.executor.status(now_epoch),
         active_source: active_source.label().to_string(),
-        web_url,
+        web_url: ctx.web_handle.as_ref().map(|w| w.url.clone()),
     };
-    *shared_status.write().await = status.clone();
-    let _ = push_tx.send(PushEvent::StatusUpdate(Box::new(status)));
+    *ctx.shared_status.write().await = status.clone();
+    let _ = ctx.push_tx.send(PushEvent::StatusUpdate(Box::new(status)));
 }
 
 fn emit_notice(
@@ -1363,13 +1526,14 @@ fn persist_monitor_state(
     snap: &LiveSnapshot,
     tick: &TickOutput,
     now_epoch: f64,
+    last_grid_observed_epoch: Option<f64>,
 ) {
     let st = MonitorStateJson {
         grid_on: tick.confirmed.as_bool(),
         offline: Some(snap.offline),
         updated_at: Some(snap.updated_local.clone()),
         updated_ts: Some(now_epoch),
-        grid_observed_at: Some(now_epoch),
+        grid_observed_at: last_grid_observed_epoch,
         device: Some(snap.device_name.clone()),
         sn: Some(loaded.config.ecoflow.device_sn.trim().to_string()),
         source: Some(tick.source.label().to_string()),

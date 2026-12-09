@@ -92,11 +92,7 @@ pub fn clear_lease(state_file: &Path) -> Result<(), StorageError> {
 
 /// Validates whether a recovered lease deadline is still within the V2 active window:
 /// `0 < remaining <= max(current_grace, lease.grace, 3600) + 60`.
-pub fn active_deadline(
-    lease: &ShutdownLease,
-    current_grace: u64,
-    now_epoch: f64,
-) -> Option<f64> {
+pub fn active_deadline(lease: &ShutdownLease, current_grace: u64, now_epoch: f64) -> Option<f64> {
     if !lease.deadline_epoch.is_finite() || !now_epoch.is_finite() {
         return None;
     }
@@ -141,10 +137,7 @@ pub fn load_monitor_state(state_file: &Path) -> Result<Option<MonitorStateJson>,
 }
 
 /// Atomically writes `monitor_state.json`.
-pub fn save_monitor_state(
-    state_file: &Path,
-    state: &MonitorStateJson,
-) -> Result<(), StorageError> {
+pub fn save_monitor_state(state_file: &Path, state: &MonitorStateJson) -> Result<(), StorageError> {
     let json = serde_json::to_vec_pretty(state)?;
     atomic_write(state_file, &json)
 }
