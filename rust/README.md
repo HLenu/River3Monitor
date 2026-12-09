@@ -1,44 +1,91 @@
-# River3Monitor V3 Rust migration
+# River3Monitor V3 (Rust Native)
 
-基线：V2.2.0 fix/v2.2.0-shutdown-safety @ 761944238b952b1025701c7727187c3c6ce024f8。旧 Python 代码完整保留。
+Native Rust rewrite of River3Monitor (V2 baseline: `fix/v2.2.0-shutdown-safety`), preserving V2 `config.toml`, Windows DPAPI secrets (`dpapi:`), `logs/history.csv`, and shutdown lease interoperability with zero Python runtime dependency.
 
-## 当前可运行的范围
+## Workspace Architecture (9 Crates)
 
-- Rust 领域核心：带接收时间的遥测字段、V2 市电证据规则、独立市电/SOC 确认、缓存过期、连接代次隔离、关机演练。
-- 原生 Protobuf MQTT 报文及 BLE 解密后的内层报文解码；字段表来自原仓库 JSON，并提供可重复生成脚本。暂不处理 MQTT JSON quotaMap fallback、重复数组/字符串、未知的私有消息。
-- BLE 帧 CRC8/CRC16、分包/粘包、0x13 XOR；尚未实现 BLE 连接、ECDH/AES 或握手。
-- 原生 UDP 心跳监听（兼容 V2 hb 格式、来源地址限制、可选 token），以及 Windows GetSystemPowerStatus 本地 UPS/系统电池读取。不保证 Windows 上的电池是 RIVER3。
-- CLI 状态输出保持 river3_status v1 字段形状；离线回放使用合成时间，真实数据源使用 epoch 时间。
-- 只模拟关机，不执行系统关机，不可替代现有 V2 自动保护。
+| Crate | Responsibility |
+| :--- | :--- |
+| `river3-core` | Pure domain rules (`auto` / `ac_vol` / `ac_power` / `chg_state`), debounce state machine, SOC tiers, quiet hours, runtime estimator, shutdown policy, CSV replay |
+| `river3-protocol` | Native River 3 Protobuf decoder (`proto::schema` generated from `river3_fieldmap.json`), BLE framing (`0x5A 0x5A` / `0xAA`, CRC8/CRC16), SECP160r1 ECDH, AES-128-CBC, App auth, OpenAPI HMAC-SHA256 |
+| `river3-ipc` | Shared typed NDJSON RPC/event contracts and deterministic Named Pipe naming (`\\.\pipe\river3-monitor-v3-*`) |
+| `river3-storage` | V2-compatible TOML config + legacy key migration + comment-preserving atomic save, Windows DPAPI (`CryptProtectData`/`CryptUnprotectData`), SQLite WAL history/events/audit, shutdown lease, rotating logs |
+| `river3-notify` | Bounded priority async dispatcher (dedup, cooldown, retry/cancel) + 13 channels (`console`, `windows_toast`, `wecom`, `dingtalk`, `feishu`, `serverchan`, `pushplus`, `bark`, `ntfy`, `telegram`, `webhook`, `smtp`, `apprise`) |
+| `river3-transport` | Async sources: App TLS MQTT (`rumqttc`), WinRT BLE (`btleplug`), OpenAPI HTTPS (`reqwest`), Windows `GetSystemPowerStatus` local UPS, UDP heartbeat listener/sender, multi-source supervisor |
+| `river3-daemon` | Lean headless daemon (`river3d.exe`), Named Pipe IPC server, `axum` Web dashboard + SSE (`/api/events/stream`), OS shutdown executor, Task Scheduler 1.2 XML integration, `doctor` diagnostics |
+| `river3-desktop` | Native `egui`/`eframe` desktop dashboard (`river3-desktop.exe`), 5 pages (Dashboard, History, Power, Notify, Settings), dynamic 32×32 tray icon, floating MiniBar |
+| `river3-cli` | Unified management & diagnostics CLI (`river3.exe`) |
 
-## 构建与使用
+## Binaries
 
-    cargo test --manifest-path rust/Cargo.toml --locked
-    cargo build --release --manifest-path rust/Cargo.toml --locked
+- **`river3d.exe`** (`river3-daemon`): Headless background UPS monitor (`--config <PATH>`, `--verbose`, `--stdout-status`, `--dry-run`, `--no-ipc`).
+- **`river3-desktop.exe`** (`river3-desktop`): Native GUI dashboard and system tray controller (`--config <PATH>`, `--minimized`, `--minibar`). Attaches to an existing `river3d.exe` Named Pipe or launches it detached.
+- **`river3.exe`** (`river3-cli`): Unified CLI for lifecycle, diagnostics, history, migration, and offline verification:
+  - Service & status: `run`, `daemon start|stop|status|install|uninstall|restart`, `status [--json]`, `watch`
+  - Diagnostics & hardware: `probe [--ble]`, `ble scan|read`, `doctor [--fix] [--json]`, `test-notify`, `heartbeat-send`
+  - Safety & storage: `cancel-shutdown`, `drill`, `history [--hours N] [--export PATH] [--json]`, `encrypt-config [--decrypt]`, `migrate`
+  - Offline verification: `selftest`, `bench [--iterations N] [--json]`, `replay [--simulate-shutdown]`, `replay-frames`
 
-    cargo run --manifest-path rust/Cargo.toml -- replay --simulate-shutdown < rust/examples/outage.csv
-    cargo run --manifest-path rust/Cargo.toml -- replay-frames < rust/examples/mqtt.frames
-    cargo run --manifest-path rust/Cargo.toml -- heartbeat 0.0.0.0:9999 3 192.168.1.50
-    cargo run --manifest-path rust/Cargo.toml -- local --once
+## Build, Test & Verification
 
-PowerShell 使用 Get-Content rust/examples/mqtt.frames | cargo run --manifest-path rust/Cargo.toml -- replay-frames。
-心跳 token 可通过 RIVER3_HEARTBEAT_TOKEN 环境变量设置；该 token 是兼容旧协议的明文校验，不是加密认证，不要暴露监听端口到公网。
-local 仅 Windows 支持。heartbeat 无 SOC，不能作为真实关机依据。使用现有 V2 作为生产 UPS 保护。
+Run inside `rust/` (or pass `--manifest-path rust/Cargo.toml`):
 
-## 协议和设计边界
+```powershell
+# Regenerate static Protobuf field schema from river3_fieldmap.json (dev-only)
+python rust/tools/generate_schema.py
 
-replay 每字段 value@receipt_ms，空字段为缺失；replay-frames 每行 now_ms generation encoding payload，encoding 支持 mqtt-base64、mqtt-hex、ble-inner-hex。时间戳为同一单调时钟；连接重建时丢弃缓存。当前字段为标量投影，协议未知字段按 wire type 跳过，截断或不合法 wire 严格拒绝。静态别名按 V2 规则和字段表生成，等长别名采用确定的字典序；不涵盖任意 JSON 原始字段。
-原始抓包如含账号设备 SN 等信息，应保存在本地，不提交个人数据。
-生成表：python rust/tools/generate_schema.py（开发期工具，运行时不依赖 Python）。
+# Format, lint, test, and build release binaries
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --release --locked
 
-## 未完成的 V3 里程碑
+# Offline CLI self-checks, fixture replays, and microbenchmarks
+./target/release/river3.exe selftest
+./target/release/river3.exe replay-frames < examples/mqtt.frames
+./target/release/river3.exe replay --simulate-shutdown < examples/outage.csv
+./target/release/river3.exe bench --iterations 50000
 
-1. 原生 App 登录/TLS MQTT 与重连，BLE 安全握手、OpenAPI、DPAPI 迁移；对真实帧和 V2 进行差分测试。
-2. Daemon 统一异步 I/O、跨进程互斥、权限隔离 IPC、原子配置与关机租约/重启接管。执行真实关机前必须用新鲜的设备证据、配置修订检查和命令锁重新验证。
-3. 迁移告警分级、通知、历史存储、托盘与精密仪表 GUI；Windows 安装/更新，资源占用与长稳测试。
+# Python V2 <-> Rust V3 differential oracle (run from repo root)
+py -3 rust/tools/diff_v2_v3.py --river3-bin rust/target/release/river3.exe
+```
 
-当前心跳在线只否决关机演练，不直接推进设备确认恢复；过期字段不作为新证据。V2 仍是完整产品，V3 是迁移过程中的独立实现，尚未达到功能等价。
+On Linux, domain and protocol portability can be verified with:
 
-## 原生 App MQTT（独立实验二进制）
+```bash
+cargo clippy -p river3-core -p river3-protocol -p river3-ipc --all-targets -- -D warnings
+cargo test -p river3-core -p river3-protocol -p river3-ipc --locked
+```
 
-`cloud/` 新增 App 登录、凭据获取、TLS MQTT 订阅和重连；复用上面的领域核心。详见 cloud/README.md。仍需实际账号和设备验收，尚未迁移 BLE 握手或实际关机执行器。
+## Windows Packaging & Installation
+
+```powershell
+# Stage binaries, check < 20 MB size gate, and build dist/river3-v3-windows-x86_64.zip
+# (Also compiles dist/River3Monitor-<version>-setup.exe when Inno Setup iscc.exe is on PATH)
+pwsh -File rust/packaging/build-release.ps1
+```
+
+To manage the Windows Task Scheduler logon task without Python:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-v3.ps1 -Install
+powershell -ExecutionPolicy Bypass -File .\install-v3.ps1 -Status
+powershell -ExecutionPolicy Bypass -File .\install-v3.ps1 -Restart
+powershell -ExecutionPolicy Bypass -File .\install-v3.ps1 -Uninstall
+```
+
+## V2 → V3 Migration
+
+1. Place your existing V2 `config.toml` and `logs/history.csv` alongside the V3 binaries (or pass `-ConfigPath <path>`).
+2. Run migration (upgrades legacy keys such as `ecoflow.device_name` → `ecoflow.device_name_match`, `monitor.battery_wh` → `monitor.capacity_wh`, `[quiet_hours].time_range`/`min_soc` → `monitor.quiet_hours`/`quiet_hours_min_soc`, protects plaintext secrets via Windows DPAPI, and idempotently imports `logs/history.csv` into `state/river3.db`):
+
+```powershell
+.\river3.exe --config .\config.toml migrate
+# Or migrate + register the V3 scheduled task in one step:
+powershell -ExecutionPolicy Bypass -File .\install-v3.ps1 -Migrate -Install
+```
+
+## Hardware Verification Boundary
+
+- **Verified offline / in CI**: Grid rules, state machine debounce/confirm/expiry, Protobuf & BLE framing/crypto (`SECP160r1` + `AES-128-CBC`), OpenAPI signing, Windows DPAPI cross-interop with V2, SQLite WAL & CSV import/export, Named Pipe IPC, shutdown lease/dry-run logic, and V2 ↔ V3 differential parity.
+- **Requires live hardware / account acceptance on target Windows host**: Physical EcoFlow RIVER 3 BLE GATT scan/handshake/notifications (`btleplug`), live EcoFlow App MQTT cloud login/stream, physical USB-B `GetSystemPowerStatus` UPS outage behavior, and live OS `shutdown /s /t` execution (`safety.dry_run = false`).

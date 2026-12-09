@@ -1,0 +1,107 @@
+name: River3Monitor V3 (Rust Native)
+
+on:
+  push:
+    branches: ['v3-rust']
+  pull_request:
+    branches: ['v3-rust']
+  workflow_dispatch:
+
+jobs:
+  verify-windows:
+    name: Verify & Package (Windows x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Setup Python 3.12 (schema & V2 differential oracle)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Regenerate protocol schema and verify zero diff
+        shell: bash
+        run: |
+          python rust/tools/generate_schema.py
+          git diff --exit-code -- rust/crates/river3-protocol/src/proto/schema.rs
+
+      - name: Check formatting
+        working-directory: rust
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy lints
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace test suite
+        working-directory: rust
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries
+        working-directory: rust
+        run: cargo build --workspace --release --locked
+
+      - name: Smoke-test river3.exe CLI & replay fixtures
+        working-directory: rust
+        shell: bash
+        run: |
+          ./target/release/river3.exe selftest
+          ./target/release/river3.exe replay-frames < examples/mqtt.frames
+          ./target/release/river3.exe replay --simulate-shutdown < examples/outage.csv
+
+      - name: Run V2 <-> V3 differential verification oracle
+        run: python rust/tools/diff_v2_v3.py --river3-bin rust/target/release/river3.exe
+
+      - name: Package Windows release bundle & check size gate
+        shell: pwsh
+        run: pwsh -File rust/packaging/build-release.ps1 -SkipBuild
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: river3-v3-windows-x86_64
+          if-no-files-found: error
+          path: |
+            dist/river3-v3-windows-x86_64.zip
+            rust/target/release/river3d.exe
+            rust/target/release/river3-desktop.exe
+            rust/target/release/river3.exe
+
+  verify-linux-core:
+    name: Verify Domain & Protocol Portability (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Clippy core, protocol & ipc crates
+        run: cargo clippy -p river3-core -p river3-protocol -p river3-ipc --all-targets -- -D warnings
+
+      - name: Test core, protocol & ipc crates
+        run: cargo test -p river3-core -p river3-protocol -p river3-ipc --locked
