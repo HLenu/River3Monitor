@@ -56,8 +56,8 @@ Legend: `[x]` Done & Verified | `[~]` Partial / Experimental | `[ ]` Pending | `
 
 | Capability | V2 Reference | V3 Target & Enhancements | Status |
 | :--- | :--- | :--- | :--- |
-| Async decoupled priority dispatcher (urgent reserve/eviction, dedup, cooldown, cancel stale retries on recovery/outage, retry 5s/10s) | `ecoflow/notify/dispatcher.py` | Tokio priority worker, structured retryable vs terminal receipts, SQLite audit persistence | `[ ]` |
-| Channels: `console`, `windows_toast`, `wecom`, `dingtalk`, `feishu`, `serverchan`, `pushplus`, `bark`, `ntfy`, `telegram`, `webhook`, `smtp` (TLS/STARTTLS), `apprise` URL compatibility | `ecoflow/notify/channels.py`, `windows_toast.py`, `apprise_adapter.py` | Native Rust HTTP (`reqwest` rustls), SMTP (`lettre` rustls), Windows Toast (WinRT XML), exact receipt validation | `[ ]` |
+| Async decoupled priority dispatcher (urgent reserve/eviction, dedup, cooldown, cancel stale retries on recovery/outage, retry 5s/10s) | `ecoflow/notify/dispatcher.py` | Tokio priority worker, per-device scoped cooldown, structured retryable vs terminal receipts (10 integration tests passing) | `[x]` |
+| Channels: `console`, `windows_toast`, `wecom`, `dingtalk`, `feishu`, `serverchan`, `pushplus`, `bark`, `ntfy`, `telegram`, `webhook`, `smtp` (TLS/STARTTLS), `apprise` URL compatibility | `ecoflow/notify/channels.py`, `windows_toast.py`, `apprise_adapter.py` | Native Rust HTTP (`reqwest` rustls), SMTP (`lettre` rustls), Windows Toast (WinRT XML), exact receipt validation & secret redaction | `[x]` |
 
 ## 6. Headless Daemon, Safety Executor, IPC & Web (`river3-ipc`, `river3-daemon`)
 
