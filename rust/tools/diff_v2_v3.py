@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Cross-language Python V2 <-> Rust V3 differential verification oracle.
 
+Note:
+    The V2 Python package (`ecoflow/`) has been archived to the `v2.2.0` tag
+    (and `fix/v2.2.0-shutdown-safety` branch) after V3 merged into `main`.
+    To run this oracle against V2, check out `v2.2.0` into a separate worktree
+    and expose it via `PYTHONPATH` (e.g. `PYTHONPATH=/path/to/v2.2.0 py -3 rust/tools/diff_v2_v3.py`).
+
 Usage:
     py -3 rust/tools/diff_v2_v3.py [--river3-bin rust/target/release/river3.exe]
     python rust/tools/diff_v2_v3.py [--river3-bin rust/target/release/river3]

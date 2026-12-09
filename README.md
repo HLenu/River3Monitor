@@ -1,123 +1,157 @@
-# River3Monitor V3 — EcoFlow RIVER 3 原生 Rust UPS 供电监控与安全关机系统
+<div align="center">
 
-一套面向 **EcoFlow 睿 3（RIVER 3 / Plus / Max）** 的 **Windows 原生 Rust** UPS 供电监控、多渠道告警与安全关机系统。
+# River3Monitor
 
-V3 彻底脱离 Python 运行时与 PySide6 进程内监控架构，重构为 **无头后台守护进程 + 独立原生桌面端 + 统一 CLI + 内嵌 Web/SSE 看板** 的 9-crate Rust 工作区，在完整继承 V2 协议能力、关机安全契约、`config.toml`、Windows DPAPI 凭据与历史数据的前提下，实现资源占用、响应延迟与可靠性的数量级跃升。
+**面向 EcoFlow RIVER 3 / Plus / Max 的 Windows 原生 Rust UPS 供电监控与安全关机系统**
 
-> **分支说明**：当前分支为 `v3-rust`（V3 Rust 原生版本，已完成真机验收；原 V2 Python 源码暂保留便于对照与回退，稳定 V2 基线见 `fix/v2.2.0-shutdown-safety`）。
+[![Rust](https://img.shields.io/badge/Rust-1.80%2B-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x86__64-0078D6?logo=windows&logoColor=white)](https://github.com/HLenu/River3Monitor/releases)
+[![CI](https://github.com/HLenu/River3Monitor/actions/workflows/v3-rust.yml/badge.svg?branch=main)](https://github.com/HLenu/River3Monitor/actions/workflows/v3-rust.yml)
+[![Release](https://img.shields.io/github/v/release/HLenu/River3Monitor?include_prereleases&color=10B981)](https://github.com/HLenu/River3Monitor/releases)
+[![License](https://img.shields.io/badge/License-MIT-0284C7)](rust/Cargo.toml)
+
+</div>
 
 ---
 
-## 一、为什么选择 V3（同机真机实测对比）
+## 实机界面预览
 
-在同一台 Windows 11 主机直连实体 EcoFlow RIVER 3 的实测数据：
+| 深色模式（Dark Theme） | 浅色模式（Light Theme） |
+| :---: | :---: |
+| ![River3Monitor 深色 Bento 仪表盘](docs/assets/dashboard-dark.png) | ![River3Monitor 浅色 Bento 仪表盘](docs/assets/dashboard-light.png) |
 
-| 维度 | V2（Python / PySide6） | V3（Rust 原生 MSVC Release） |
+---
+
+## 核心特性与设计亮点
+
+- **多源零外网采集与热重载回切**
+  - **WinRT BLE 离线直连（主源）**：纯 Rust 零 `unsafe` 实现 SECP160r1 ECDH、内嵌 65,280 B 会话密钥派生表、AES-128-CBC、MD5 认证对时与 River 3 Protobuf 静态解码；定向 MAC 早停扫描，无外网环境下（实测 `outbound_tcp=0`）4 秒内输出实时遥测。
+  - **App TLS 1.3 MQTT（云端备源）**：自动复用 V2 账号与 DPAPI 加密密码登录 EcoFlow 云端，支持 64 帧实时中间帧缓冲、60 秒节流自动续期与连接代次隔离。
+  - **智能主备与全协议覆盖**：`source = "auto"` 在 BLE 不可达 60 秒后自动降级至 App MQTT，BLE 恢复或 `river3 daemon reload` 后在同一守护进程 PID 下热回切；同时支持 EcoFlow OpenAPI（HMAC-SHA256 + `429 Retry-After`）、Windows 本地 USB UPS（`GetSystemPowerStatus`）、局域网 UDP 供电心跳（配套 [esp8266_heartbeat.ino](esp8266_heartbeat.ino) / [hb_sender.ps1](hb_sender.ps1)）与 `[[device]]` 多设备独立状态机。
+- **工业级安全关机与崩溃可恢复租约**
+  - **独立新鲜度证据**：逐字段单调时间戳隔离 `max_age_ms` 与关机专用 `shutdown_max_age_ms = 30s`；高电量离线中间帧仅重置低电量计数，绝不打断停电防抖确认。
+  - **多重防误触**：同时校验新鲜停电证据与连续低电量达标样本；`Public` OpenAPI 仅监控不触发关机；UDP 心跳在线可否决关机；提供 `only_on_outage`、`dry_run` 演练模式与自定义命令日志脱敏。
+  - **ACID 关机租约**：触发 `shutdown /s /t` 后持久化磁盘租约（兼容 V2 `.shutdown.lease.json`），守护进程重启自动接管倒计时，市电确认恢复后自动 `shutdown /a` 撤防，倒计时到期即时清理租约，并支持手动撤销抑制防复发。
+- **13 种原生通知渠道与 SQLite WAL 持久化**
+  - **独立 AUMID 原生通知**：纯 WinRT Windows Toast（注册独立身份 `睿3 供电监控`，无 PowerShell 子进程与标头），并内置 `console`、企业微信、钉钉、飞书、Server酱、PushPlus、Bark、ntfy、Telegram、Webhook、`lettre`（rustls）SMTP 与 Apprise URL 桥接；异步优先级调度队列支持紧急通道预留、去重、冷却、状态翻转取消过期重试与指数退避。
+  - **无缝 V2 数据兼容**：`toml_edit` 保留注释原子写盘与 3 份备份轮转、P2-11 旧键自动迁移、Windows DPAPI 双向加解密、读写分离 SQLite WAL 存储（支持 V2 `logs/history.csv` 幂等导入/导出）及 5 MiB 轮转结构化日志。
+- **原生 Bento 桌面端、悬浮 MiniBar 与内嵌 Web/SSE 看板**
+  - **宽屏无边框桌面端（`river3-desktop.exe`）**：采用 `48px` 无边框一体式胶囊导航顶栏（支持拖拽、双击最大化、8 向边缘缩放与状态呼吸灯）+ **宽屏双主角 2+3 Bento 布局**，包含 `egui::Painter` 自绘实时能量流拓扑（12 段电量环与方向感知流光粒子）、`0 W` 中轴双向镜像功率示波器（Fritsch-Carlson 单调三次样条零越轴 + `egui::Mesh` 垂直透明渐变填充）、输出负载与连续温控双圆弧仪表、48 槽无噪点 24 小时供电时间线及 3 列语义胶囊事件表。
+  - **零缺字多字重与双主题体系**：通过 `include_bytes!` 内嵌静态多字重 `MiSans`（Regular / Medium）与 `GeistMono`（Regular / SemiBold）字体及 27 枚 Lucide SVG 矢量图标，深色（极暗中性 `#08090B`）与浅色（冷灰画布 `#F2F4F7` + 纯白卡片 + 去荧光工业语义色）成对设计，同步覆盖历史分析、电源保护、通知告警、设置诊断 4 个功能页、低功耗悬浮 MiniBar 及 32×32 动态托盘图标。
+  - **内嵌 Web/SSE 看板**：`axum` 服务提供 `/api/status`、`/api/history`、`/api/events` 与 `/api/events/stream` 实时推送，支持常量时间令牌鉴权与完整安全响应头；Windows 系统侧通过原生 `ITaskService` COM 管理计划任务自启。
+
+---
+
+## 真机实测基准（V2 vs V3）
+
+在同一台 Windows 11 主机直连实体 **EcoFlow RIVER 3** 的实测对比数据（Rust 1.99 MSVC Release）：
+
+| 维度 | V2（Python / PySide6） | V3（Rust 原生 Release） |
 | :--- | :--- | :--- |
-| **进程架构** | GUI 与监控同进程（界面崩溃/退出影响采集） | **`river3d.exe` 独立无头守护进程** + Named Pipe IPC，强杀 GUI 零影响 |
-| **后台常驻内存（Working Set / Private）** | 后台 `15.1 MB / 40.3 MB`；含 GUI 共 **`466.2 MB / 319.3 MB`** | 心跳空载 **`12.0 MB / 2.15 MB`**；真机 BLE 常驻 **`21.3 MB / 4.30 MB`**；App MQTT 常驻 **`25.1 MB / 4.14 MB`** |
-| **空闲 / 真机 BLE CPU 占用** | 轮询与 GUI 线程开销 | **0.000% ~ 0.010%**（16 逻辑核系统归一化） |
-| **桌面端内存（打开态）** | `220 ~ 231 MB / 窗口`（句柄 `1,171+`） | **`105 ~ 117 MB WS`**（含 Windows OpenGL ICD 驱动基线，句柄 `348~543`）；关窗后系统回到 ~21 MB |
-| **历史查询与迁移性能** | 全量遍历 `logs/history.csv` | **SQLite WAL 索引库**：24h（8,640 点）查询 **`1.91 ms`**；真实 **20.47 MB / 226,487 行** V2 CSV 导入仅 **`1.03 ~ 1.76 s`** |
-| **真实停电 / 恢复识别延迟（BLE）** | 轮询周期依赖 | 真机拔电确认 **`+1.36 s`**，来电恢复确认 **`+0.99 s`**（`poll=2s, confirm=2`）；定向扫描 `probe` 全程 **`3.87 s`** |
+| **进程架构** | GUI 与监控同进程（界面崩溃/退出中断保护） | **`river3d.exe` 独立无头守护进程** + Named Pipe IPC，强杀 GUI 零影响 |
+| **后台常驻内存（WS / Private）** | 后台 `15.1 MB / 40.3 MB`；含 GUI 共 **`466.2 MB / 319.3 MB`** | 心跳空载 **`12.0 MB / 2.15 MB`**；真机 BLE **`21.3 MB / 4.30 MB`**；App MQTT **`25.1 MB / 4.14 MB`** |
+| **空闲 / 真机 BLE CPU 占用** | 轮询与 GUI 线程开销 | **0.000% ~ 0.010%**（16 逻辑核归一化） |
+| **桌面端内存（打开态）** | `220 ~ 231 MB / 窗口`（句柄 `1,171+`） | **`105 ~ 117 MB WS`**（含 Windows OpenGL ICD 基线，句柄 `348~543`）；隐藏后回落至 ~21 MB |
+| **历史查询与迁移性能** | 全量扫描 `logs/history.csv` | **SQLite WAL**：24h（8,640 点）查询 **`1.91 ms`**；20.47 MB / 226,487 行 V2 CSV 导入 **`1.03 ~ 1.76 s`** |
+| **真机停电 / 恢复识别（BLE）** | 轮询周期依赖 | 拔电确认 **`+1.36 s`**，复电确认 **`+0.99 s`**（`poll=2s, confirm=2`）；定向 `probe` 全程 **`3.87 s`** |
 | **核心计算吞吐（`river3 bench`）** | Python 解释执行 | 规则判定 **`8.54M ops/s` (117 ns)** · MQTT 解码 **`347k pkts/s` (2.88 µs)** · SECP160r1 **`402 µs`** |
-| **发布包体积（零运行时依赖）** | PyInstaller 体积庞大（数百 MB） | 三合一 EXE 原始体积 **`18.05 MB`**，发布 ZIP **`8.92 MB`** |
+| **自动化测试覆盖** | Python pytest 套件 | **`121` 项 Rust 单元与集成测试**（9 crates 全量通过，`clippy -D warnings` 零告警） |
+| **发布产物（零运行时依赖）** | PyInstaller 整包数百 MB | 三合一 EXE 原始 **`34.49 MB`**（含内嵌多字重 CJK/等宽字体与 SVG），发布 ZIP **`19.79 MB`**，安装包 **`16.92 MB`** |
 
 ---
 
-## 二、核心特性
-
-### 1. 多源实时采集与零外网离线保护
-- **WinRT BLE 离线直连（推荐主源）**：内置纯 Rust 零 `unsafe` **SECP160r1** ECDH、内嵌 65,280 字节 `river3_ble_keydata.b64` 会话密钥派生、AES-128-CBC PKCS#7、MD5 认证与对时、River 3 Protobuf 解析；定向 MAC 早停扫描，断网/无外网环境（实测 `outbound_tcp=0`）下 4 秒内即可稳定输出实时遥测。
-- **App TLS 1.3 MQTT（云端备源）**：自动复用 V2 账号与 DPAPI 加密密码登录 EcoFlow 云端，支持 64 帧实时中间帧缓冲、60 秒节流凭据自动续期与连接代次隔离。
-- **自动模式智能切换与热重载**：`source = "auto"` 优先使用 BLE，60 秒启动宽限后若 BLE 不可达自动回退至 App MQTT；BLE 恢复或执行 `river3 daemon reload` 后在同一守护进程 PID 下无缝回切 BLE。
-- **更多数据源**：EcoFlow OpenAPI（HMAC-SHA256 签名 + `429 Retry-After` 退避）、Windows 本地 USB UPS（`GetSystemPowerStatus`）、局域网 UDP 供电心跳（IPv4/IPv6、常量时间令牌校验，支持主源或停电否决）、`[[device]]` 多设备独立状态机。
-
-### 2. 工业级安全关机引擎
-- **严格新鲜度与独立证据**：逐字段记录单调时间戳，区分 `max_age_ms` 与关机专用 `shutdown_max_age_ms = 30s`；高电量离线中间帧仅重置低电量计数，绝不打断停电防抖确认。
-- **可信赖防误触矩阵**：需同时满足新鲜停电证据 + 连续达标低电量样本；`Public` OpenAPI 仅监控不触发关机；UDP 心跳在线可否决关机；支持 `only_on_outage`、`dry_run` 演练模式与自定义命令脱敏。
-- **崩溃可恢复租约**：触发 `shutdown /s /t` 后写入 ACID 磁盘租约（兼容 V2 `.shutdown.lease.json`），进程重启自动接管倒计时，来电确认后自动执行 `shutdown /a` 撤防，倒计时到期即时清理磁盘租约；支持手动撤销抑制防复发。
-
-### 3. 全量原生通知与持久化
-- **13 种通知渠道**：原生 WinRT **Windows Toast**（使用独立 AUMID `睿3 供电监控`，**无 PowerShell 子进程与 PowerShell 标头**）、`console`、企业微信、钉钉、飞书、Server酱、PushPlus、Bark、ntfy、Telegram、Webhook、`lettre`（rustls）SMTP 及 Apprise URL 兼容桥接；异步优先级队列支持紧急预留、去重、按设备冷却、状态翻转取消过期重试与 5s/10s 指数退避。
-- **配置与数据无缝兼容 V2**：保留注释的 `toml_edit` 原子保存与最多 3 份备份轮转、P2-11 旧配置键自动迁移、Windows DPAPI 双向加解密（含数组字段）、双连接 SQLite WAL（读写分离）+ V2 `logs/history.csv` 幂等导入与导出、5 MiB 轮转结构化日志。
-
-### 4. 精密仪表桌面端、内嵌 Web 看板与系统集成
-- **原生桌面应用（`river3-desktop.exe`）**：基于 `egui`/`eframe`（`glow`）的石墨黑 `#09090b` + 全页统一浅色主题，5 个完整页面（实时仪表盘含 40 段电池条/交互式功率趋势/48 槽在线率、历史趋势与事件表、电源策略与演练、通知配置与审计、设置/BLE 扫描/Doctor 诊断/实时日志）、动态 32×32 RGBA 电量托盘图标、主题同步悬浮 MiniBar。
-- **内嵌 Web 看板 + SSE**：`axum` 轻量服务提供 `/api/status`、`/api/history`、`/api/events` 与 `/api/events/stream`（Server-Sent Events 实时推送），常量时间口令鉴权（`/login` Cookie、`X-Access-Token`、`Bearer`、`?t=`）与完整安全响应头（CSP / `X-Frame-Options: DENY` / `nosniff`）。
-- **原生 Windows 系统集成**：Windows 命名互斥体 + V2 `.monitor.lock` 跨进程单实例锁、原生 `ITaskService` COM 计划任务自启（零 `schtasks.exe` 子进程、无中文系统 GBK 乱码）、7 项自检 `doctor --fix`。
-
----
-
-## 三、架构与二进制产物
+## 工作区架构与产物
 
 ```text
-rust/
-├── crates/
-│   ├── river3-core        # 纯领域核心：市电规则、状态机、防抖、续航估算、分级告警、关机策略（零 IO / 零 OS 依赖）
-│   ├── river3-protocol    # River 3 Protobuf 静态解码、BLE 外/内帧、CRC8/16、SECP160r1 ECDH、AES-128-CBC、App/OpenAPI 协议
-│   ├── river3-ipc         # Windows Named Pipe (\\.\pipe\river3-monitor-v3-*) NDJSON RPC 与实时推送契约
-│   ├── river3-storage     # V2 兼容 TOML 配置迁移、DPAPI 凭据、SQLite WAL 历史/事件/审计、关机租约、轮转日志
-│   ├── river3-notify      # 异步优先级通知调度器与 13 种原生通知渠道（含纯 WinRT Toast）
-│   ├── river3-transport   # 异步多源采集（WinRT BLE / App TLS MQTT / OpenAPI / USB UPS / UDP 心跳）与主备调度
-│   ├── river3-daemon      # 无头守护进程 river3d.exe：单实例、OS 关机执行器、IPC、Web+SSE、COM 计划任务、Doctor
-│   ├── river3-desktop     # 原生精密仪表桌面端 river3-desktop.exe：5 页面 + 托盘 + 悬浮 MiniBar
-│   └── river3-cli         # 统一命令行工具 river3.exe（17 个子命令）
-├── packaging/             # Windows Release 打包脚本 (build-release.ps1)、安装脚本 (install-v3.ps1)、Inno Setup (river3-v3.iss)
-└── tools/                 # Schema 生成器、V2↔V3 跨语言差分验证 (diff_v2_v3.py)、168h 长稳采样器 (soak_sampler.ps1)
+.
+├── .github/workflows/v3-rust.yml   # 纯 Rust V3 CI（Windows 全量构建打包 + Linux 核心移植性校验）
+├── config.example.toml             # 完整配置模板（完全兼容 V2 配置结构）
+├── docs/
+│   ├── assets/                     # 实机深/浅色截图资源目录
+│   └── v3-parity-matrix.md         # V2 ↔ V3 功能与验收对照矩阵
+├── esp8266_heartbeat.ino           # ESP8266 局域网供电心跳发送端固件（可选）
+├── hb_sender.ps1                   # Windows PowerShell UDP 心跳发送脚本（可选）
+├── river3_fieldmap.json            # River 3 Protobuf 字段映射参考定义
+└── rust/
+    ├── crates/
+    │   ├── river3-core             # 纯领域状态机：市电判定、防抖、续航估算、分层告警、关机策略（零 IO / OS 依赖）
+    │   ├── river3-protocol         # Protobuf 静态解码、BLE 帧与 CRC8/16、SECP160r1 ECDH、AES-128-CBC、App/OpenAPI 协议
+    │   ├── river3-ipc              # Named Pipe (\\.\pipe\river3-monitor-v3-*) NDJSON RPC 与实时推送契约
+    │   ├── river3-storage          # TOML 迁移与保留注释写盘、Windows DPAPI、SQLite WAL、关机租约、轮转日志
+    │   ├── river3-notify           # 异步优先级调度器 + 13 种通知渠道（含原生 WinRT Toast）
+    │   ├── river3-transport        # WinRT BLE / App TLS 1.3 MQTT / OpenAPI / USB UPS / UDP 心跳与主备调度
+    │   ├── river3-daemon           # 无头守护进程 river3d.exe：IPC、Web+SSE、关机执行、COM 计划任务、Doctor
+    │   ├── river3-desktop          # 原生 Bento 桌面端 river3-desktop.exe：5 页面 + 托盘 + 悬浮 MiniBar
+    │   └── river3-cli              # 统一运维、诊断、迁移、回放与压测 CLI river3.exe（17 子命令）
+    ├── examples/                   # 离线回放样例（mqtt.frames / outage.csv）
+    ├── packaging/                  # Release 打包 (build-release.ps1)、安装脚本 (install-v3.ps1)、Inno Setup (river3-v3.iss)
+    └── tools/                      # 长稳采样器 (soak_sampler.ps1) 与历史 V2 对照脚本 (diff_v2_v3.py / generate_schema.py)
 ```
 
-构建后产生 3 个独立原生可执行文件（无需安装 Python、Qt 或 WebView2）：
-- **`river3d.exe`**（~6.1 MB）：常驻后台监控守护进程（2 线程 Tokio 运行时）。
-- **`river3-desktop.exe`**（~5.4 MB）：原生桌面仪表盘与托盘控制器，自动连接或拉起独立 `river3d.exe`。
-- **`river3.exe`**（~6.6 MB）：统一运维、诊断、迁移、回放与压测 CLI。
+### 原生二进制产物（Windows x86_64 MSVC Release）
+
+| 产物 | 实测体积 | 职责说明 |
+| :--- | :---: | :--- |
+| **`river3d.exe`** | `6.13 MB` | 无头后台守护进程（2 线程 Tokio 运行时），独立承担多源采集、关机执行、SQLite 存储、通知调度与 Web/SSE 服务 |
+| **`river3-desktop.exe`** | `21.78 MB` | 原生桌面仪表盘与托盘控制器（内嵌 MiSans + GeistMono 4 套静态字重与 27 枚 Lucide SVG），经 Named Pipe 连接守护进程 |
+| **`river3.exe`** | `6.57 MB` | 统一命令行运维工具（生命周期管理、BLE 扫描探测、配置加密迁移、体检、回放与微基准压测） |
+| **`river3-v3-windows-x86_64.zip`** | `19.79 MB` | 绿色便携压缩包（含全部 3 个可执行文件、`config.example.toml`、`install-v3.ps1`、`soak_sampler.ps1` 与图标） |
+| **`River3Monitor-3.0.0-setup.exe`** | `16.92 MB` | Inno Setup 安装包，支持在原有 V2 / V3 目录原地安全覆盖升级，自动停旧进程并保留 `config.toml`、DPAPI 凭据与历史数据 |
 
 ---
 
-## 四、快速开始与 V2 平滑迁移
+## 快速开始
 
-### 1. 从源码构建（Windows x86_64 MSVC）
-需要 Rust 工具链（`rustc` / `cargo`，MSVC target）：
+### 1. 从 Releases 下载安装（推荐）
+前往 [GitHub Releases](https://github.com/HLenu/River3Monitor/releases) 下载：
+- **安装包方式**：运行 `River3Monitor-3.0.0-setup.exe`，向导会自动完成旧版迁移、WinRT Toast 身份注册、可选开机自启计划任务与后台守护进程拉起。
+- **绿色便携方式**：解压 `river3-v3-windows-x86_64.zip`，复制 `config.example.toml` 为 `config.toml` 并填写设备信息，直接运行 `river3-desktop.exe`（或执行 `install-v3.ps1 -Install` 注册后台自启）。
+
+### 2. 从源码构建（Windows x86_64 MSVC）
+需要 Rust 1.80+ MSVC 工具链（`rustfmt`、`clippy`）；如需同步生成安装包，安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php) 即可被脚本自动识别：
+
 ```powershell
-# 格式、静态检查（零警告）、全部 109 项测试与 Release 构建
+# 1. 格式校验、零告警静态检查与全工作区 121 项测试
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
 cargo test --manifest-path rust/Cargo.toml --workspace --locked
-cargo build --manifest-path rust/Cargo.toml --workspace --release --locked
 
-# 打包发布 ZIP（自动校验 < 20 MB 体积门禁）
+# 2. Release 编译与一键打包（产出 dist/river3-v3-windows-x86_64.zip、Setup EXE 与 SHA256SUMS.txt）
+cargo build --manifest-path rust/Cargo.toml --workspace --release --locked
 powershell -ExecutionPolicy Bypass -File rust/packaging/build-release.ps1 -SkipBuild
 ```
 
-### 2. 从 V2 无缝升级到 V3
-将 `river3d.exe`、`river3-desktop.exe`、`river3.exe` 放入现有安装目录（例如 `E:\Program Files\River3Monitor`），与原有 `config.toml`、`logs/history.csv` 同目录：
+### 3. 从 V2 平滑升级迁移
+将 V3 三个二进制文件放入原有 V2 目录（与现有 `config.toml`、`logs/history.csv` 同级），或直接运行 V3 安装包覆盖：
+
 ```powershell
-# 1. 一键迁移旧配置键、使用 Windows DPAPI 保护明文凭据，并幂等导入 logs/history.csv -> state/river3.db
+# 1. 迁移旧配置键、使用 Windows DPAPI 保护明文凭据，并幂等导入 logs/history.csv -> state/river3.db
 .\river3.exe -c .\config.toml migrate
 
-# 2. 快速自检与设备连通探测
+# 2. 运行 7 项环境诊断与实时设备连通探测
 .\river3.exe -c .\config.toml doctor --no-notify
 .\river3.exe -c .\config.toml probe --no-notify
 
-# 3. 启动后台守护进程并打开原生桌面端
+# 3. 启动独立后台守护进程并打开原生桌面仪表盘
 .\river3.exe -c .\config.toml daemon start
 .\river3-desktop.exe --config .\config.toml
-
-# 4. （可选）注册 Windows 登录后开机自启计划任务与原生 Toast 身份
-powershell -ExecutionPolicy Bypass -File .\install-v3.ps1 -Install
 ```
-> 若主机安全软件拦截未签名程序创建/修改计划任务，可在 `taskschd.msc` 中将任务 `EcoFlow-River3-Monitor` 的操作指向 `river3d.exe`，参数填写 `--config "<你的config.toml完整路径>"`。
+
+> 如需注册/更新开机自启计划任务与原生 Toast 身份，可执行 `powershell -ExecutionPolicy Bypass -File .\install-v3.ps1 -Install`。
 
 ---
 
-## 五、核心配置 (`config.toml`) 与 CLI 速查
+## 配置与 CLI 速查
 
-完全兼容 V2 配置格式（模板见 [config.example.toml](config.example.toml)）：
+完整参数注释请参阅 [config.example.toml](config.example.toml)。
+
+<details>
+<summary><strong>展开查看精简版 <code>config.toml</code> 示例</strong></summary>
 
 ```toml
 [ecoflow]
 source = "auto"                # "auto" (BLE优先->App回退), "ble", "app", "local", "public", "heartbeat"
-device_sn = "R301..."
+device_sn = "R651..."
 app_email = "user@example.com"
 app_password = "dpapi:..."     # 建议使用 river3 encrypt-config 加密
 app_area_code = "86"
@@ -133,7 +167,7 @@ poll_seconds = 10
 confirm_samples = 2
 grid_rule = "auto"             # "auto", "ac_vol", "ac_power", "chg_state"
 low_battery_thresholds = [50, 30, 20, 10]
-capacity_wh = 245
+capacity_wh = 286              # RIVER 3 为 245，RIVER 3 Plus 为 286
 
 [safety]
 auto_shutdown = false          # 确认演练无误后再开启 true
@@ -155,30 +189,31 @@ channels = ["console"]
 enabled = true
 ```
 
+</details>
+
 ### 常用 CLI 命令（`river3.exe`）
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `river3 daemon start \| stop \| status \| reload` | 启动/停止/查看后台守护进程，或热重载配置不中断采集 |
-| `river3 daemon install \| uninstall \| restart` | 通过原生 Windows COM 管理计划任务开机自启 |
+| `river3 daemon start \| stop \| status \| reload` | 启动/停止/查询后台守护进程，或热重载配置不中断采集 |
+| `river3 daemon install \| uninstall \| restart` | 通过原生 Windows COM (`ITaskService`) 管理开机自启计划任务 |
 | `river3 run [--verbose] [--dry-run]` | 前台运行监控引擎 |
-| `river3 status [--json]` / `river3 watch` | 查询实时状态或实时订阅事件流 |
+| `river3 status [--json]` / `river3 watch` | 查询主设备实时状态或订阅 Named Pipe 实时事件流 |
 | `river3 ble scan` / `river3 ble read` / `river3 probe` | 扫描附近蓝牙设备、单次 BLE 读数或探测当前数据源 |
-| `river3 drill` / `river3 cancel-shutdown` | 触发低电量关机演练或紧急取消 Windows 关机倒计时 |
+| `river3 drill` / `river3 cancel-shutdown` | 触发低电量关机演练或紧急撤销 Windows 关机倒计时 |
 | `river3 test-notify [--channel NAME]` | 测试全部或指定通知渠道 |
-| `river3 history [--hours 24] [--export out.csv]` | 查询 SQLite 统计摘要或导出 CSV |
-| `river3 doctor [--fix]` / `river3 encrypt-config` / `river3 migrate` | 7 项环境诊断、DPAPI 凭据加密与 V2 数据迁移 |
-| `river3 selftest` / `river3 bench` / `river3 replay` / `river3 replay-frames` | 离线自检、微基准压测、CSV 与协议帧回放 |
+| `river3 history [--hours 24] [--export out.csv]` | 查询 SQLite 统计摘要或导出 CSV 历史 |
+| `river3 doctor [--fix]` / `river3 encrypt-config` / `river3 migrate` | 7 项环境体检、DPAPI 凭据加密与 V2 数据迁移 |
+| `river3 selftest` / `river3 bench` / `river3 replay` / `river3 replay-frames` | 离线自检、微基准压测、CSV 场景与原始协议帧回放 |
 
 ---
 
-## 六、验证状态与边界说明
+## 验证状态与历史版本说明
 
-完整对照矩阵见 [docs/v3-parity-matrix.md](docs/v3-parity-matrix.md)。
+详细对照矩阵见 [docs/v3-parity-matrix.md](docs/v3-parity-matrix.md)。
 
-- **已通过自动化与差分验证**：`cargo fmt`、`cargo clippy -D warnings`、**109/109 Rust 单元与集成测试**、**134+41 项 V2 Python 回归测试**、**4/4 跨语言差分套件**（[diff_v2_v3.py](rust/tools/diff_v2_v3.py)：49 场景规则回放、MQTT 帧解码、Windows DPAPI 双向互通、配置迁移与历史统计）。
-- **已通过实体 EcoFlow RIVER 3 真机验收**：WinRT BLE 握手与零外网离线直连、EcoFlow CN App TLS 1.3 MQTT、Auto 模式 BLE→MQTT 自动降级与热重载回切、真实拔电/复电时间线、真实 Windows `shutdown /s /t 90` 触发与租约持久化、手动撤销防复发、GUI 强杀进程隔离、单实例拦截、Web/SSE、原生 WinRT Toast（无 PowerShell 标头）与 226,487 行真实 V2 历史导入。
-- **待长期运行或按需补充验证**：
-  - **168 小时连续长稳压测**：仓库已内置 [soak_sampler.ps1](rust/tools/soak_sampler.ps1) 用于长期记录内存/CPU/线程/句柄/重连曲线。
-  - **真机未撤销倒计时期间来电自动 `shutdown /a` 撤防**（已由 14 项 `river3-daemon` 集成测试验证，真机待有电后复测）。
-  - **OpenAPI 线上密钥、物理 USB HID UPS、多设备实机并发**及 **SECP160r1 常量时间标量乘**后续加固。
+- **自动化验证**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、**121/121 Rust 单元与集成测试**（含核心状态机、协议解码、DPAPI/SQLite、通知调度、传输层、守护进程与桌面端深/浅双主题无头渲染测试）以及 CLI 离线回放与 Windows Release 打包全量通过。
+- **实体硬件验收（Windows 11 + EcoFlow RIVER 3）**：已通过 WinRT BLE 零外网直连、EcoFlow CN App TLS 1.3 MQTT、Auto 自动降级与热重载回切、实机拔电/复电时间线、真实 `shutdown /s /t 90` 触发与磁盘租约持久化、手动撤销防复发、GUI 强杀进程隔离、单实例拦截、Web/SSE、原生独立 AUMID WinRT Toast 及 226,487 行真实 V2 历史导入验收。
+- **长期与按需验证边界**：168 小时连续长稳压测（内置 [soak_sampler.ps1](rust/tools/soak_sampler.ps1)）、实机未撤销倒计时期间复电自动 `shutdown /a` 撤防（已通过自动化集成测试）、线上 OpenAPI 密钥 / 物理 USB HID UPS / 多设备并发与 SECP160r1 常量时间标量乘后续加固；如需运行跨语言差分脚本 [diff_v2_v3.py](rust/tools/diff_v2_v3.py)，请检出 `v2.2.0` 标签目录并将其加入 `PYTHONPATH`。
+
+> **历史版本归档**：原 V2 Python / PySide6 版本已归档至 [`v2.2.0`](https://github.com/HLenu/River3Monitor/releases/tag/v2.2.0) 标签及 `fix/v2.2.0-shutdown-safety` 分支。

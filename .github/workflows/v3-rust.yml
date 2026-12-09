@@ -2,9 +2,9 @@ name: River3Monitor V3 (Rust Native)
 
 on:
   push:
-    branches: ['v3-rust']
+    branches: ['main', 'v3-rust']
   pull_request:
-    branches: ['v3-rust']
+    branches: ['main', 'v3-rust']
   workflow_dispatch:
 
 jobs:
@@ -25,17 +25,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust -> target
-
-      - name: Setup Python 3.12 (schema & V2 differential oracle)
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Regenerate protocol schema and verify zero diff
-        shell: bash
-        run: |
-          python rust/tools/generate_schema.py
-          git diff --exit-code -- rust/crates/river3-protocol/src/proto/schema.rs
 
       - name: Check formatting
         working-directory: rust
@@ -61,10 +50,7 @@ jobs:
           ./target/release/river3.exe replay-frames < examples/mqtt.frames
           ./target/release/river3.exe replay --simulate-shutdown < examples/outage.csv
 
-      - name: Run V2 <-> V3 differential verification oracle
-        run: python rust/tools/diff_v2_v3.py --river3-bin rust/target/release/river3.exe
-
-      - name: Package Windows release bundle & check size gate
+      - name: Package Windows release bundle
         shell: pwsh
         run: pwsh -File rust/packaging/build-release.ps1 -SkipBuild
 
@@ -75,6 +61,7 @@ jobs:
           if-no-files-found: error
           path: |
             dist/river3-v3-windows-x86_64.zip
+            dist/SHA256SUMS.txt
             rust/target/release/river3d.exe
             rust/target/release/river3-desktop.exe
             rust/target/release/river3.exe

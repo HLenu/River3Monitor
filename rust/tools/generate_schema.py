@@ -1,5 +1,7 @@
-"""Regenerate Rust static scalar schema using the V2 source of truth.
-Run from any working directory: python rust/tools/generate_schema.py
+"""Regenerate Rust static scalar schema using river3_fieldmap.json and the archived V2 rules.
+Note: `ecoflow/rules.py` was archived to the `v2.2.0` tag after V3 merged into `main`.
+To regenerate `schema.rs`, check out `v2.2.0` (or restore `ecoflow/rules.py` temporarily) and run:
+    python rust/tools/generate_schema.py
 Python is a developer tool only, not a runtime dependency.
 """
 import ast
