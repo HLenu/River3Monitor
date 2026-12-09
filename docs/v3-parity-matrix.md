@@ -34,12 +34,12 @@ Legend: `[x]` Done & Verified | `[~]` Partial / Experimental | `[ ]` Pending | `
 
 | Capability | V2 Reference | V3 Target & Enhancements | Status |
 | :--- | :--- | :--- | :--- |
-| Native Windows BLE source (`00000001/2/3`, scan/RSSI/name/MAC, handshake, 35s watchdog, backoff 5→120s) | `ecoflow/sources/ble.py:390-680` | `btleplug` async WinRT BLE + `BleHandshake` (`[H]` for live device) | `[ ]` |
-| App TLS MQTT source (strict TLS, live vs quota-reply provenance, 64-frame intervening buffer, auth-reject cert renewal with throttle, keepalive) | `ecoflow/sources/app_mqtt.py` | Async `rumqttc` + rustls, non-blocking renewal, strict generation bump | `[~]` |
-| OpenAPI HTTPS polling source (`Public` trust tier) | `ecoflow/sources/openapi.py` | Async `reqwest` rustls with 429 backoff | `[ ]` |
-| Windows Local USB UPS (`GetSystemPowerStatus` incl. `remain_min` 1..1439 + battery diagnostics) | `ecoflow/sources/local_ups.py` | Audited Win32 FFI + pure projection | `[~]` |
-| UDP Heartbeat listener & sender (IPv4/IPv6, byte-safe constant-time token, sender allowlist, veto + standalone) | `ecoflow/sources/heartbeat.py`, `hb_sender.py` | Async `tokio::net::UdpSocket`, bounded drain, fixes V2 non-ASCII token bug | `[~]` |
-| Multi-source supervisor (`auto`: BLE → App fallback after 60s grace, BLE recovery priority, generation safety) | `ecoflow/service/monitor.py:107-342` | Unified async supervisor, clean resource teardown on failure | `[ ]` |
+| Native Windows BLE source (`00000001/2/3`, scan/RSSI/name/MAC, handshake, 35s watchdog, backoff 5→120s) | `ecoflow/sources/ble.py:390-680` | `btleplug` async WinRT BLE + `BleHandshake` + auto rescan (`[H]` live hardware unverified) | `[x]` |
+| App TLS MQTT source (strict TLS, live vs quota-reply provenance, 64-frame intervening buffer, auth-reject cert renewal with throttle, keepalive) | `ecoflow/sources/app_mqtt.py` | Async `rumqttc` + rustls, 60s-throttled cert renewal, strict generation bump | `[x]` |
+| OpenAPI HTTPS polling source (`Public` trust tier) | `ecoflow/sources/openapi.py` | Async `reqwest` rustls with `429 Retry-After` backoff | `[x]` |
+| Windows Local USB UPS (`GetSystemPowerStatus` incl. `remain_min` 1..1439 + battery diagnostics) | `ecoflow/sources/local_ups.py` | Audited Win32 FFI + pure projection (unit-tested) | `[x]` |
+| UDP Heartbeat listener & sender (IPv4/IPv6, byte-safe constant-time token, sender allowlist, veto + standalone) | `ecoflow/sources/heartbeat.py`, `hb_sender.py` | Async `tokio::net::UdpSocket`, bounded drain, fixes V2 non-ASCII token bug (loopback-tested) | `[x]` |
+| Multi-source supervisor (`auto`: BLE → App fallback after 60s grace, BLE recovery priority, generation safety) | `ecoflow/service/monitor.py:107-342` | Unified async supervisor + `[[device]]` extra worker with cache clearing on failure | `[x]` |
 
 ## 4. Storage, Config & Secrets (`river3-storage`)
 
