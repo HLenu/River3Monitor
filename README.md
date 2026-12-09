@@ -96,7 +96,7 @@
 | **`river3-desktop.exe`** | `21.78 MB` | 原生桌面仪表盘与托盘控制器（内嵌 MiSans + GeistMono 4 套静态字重与 27 枚 Lucide SVG），经 Named Pipe 连接守护进程 |
 | **`river3.exe`** | `6.57 MB` | 统一命令行运维工具（生命周期管理、BLE 扫描探测、配置加密迁移、体检、回放与微基准压测） |
 | **`river3-v3-windows-x86_64.zip`** | `19.79 MB` | 绿色便携压缩包（含全部 3 个可执行文件、`config.example.toml`、`install-v3.ps1`、`soak_sampler.ps1` 与图标） |
-| **`River3Monitor-3.0.0-setup.exe`** | `16.92 MB` | Inno Setup 安装包，支持在原有 V2 / V3 目录原地安全覆盖升级，自动停旧进程并保留 `config.toml`、DPAPI 凭据与历史数据 |
+| **`River3Monitor-3.0.1-setup.exe`** | `16.92 MB` | Inno Setup 安装包，支持在原有 V2 / V3 目录原地安全覆盖升级，自动停旧进程并保留 `config.toml`、DPAPI 凭据与历史数据 |
 
 ---
 
@@ -104,7 +104,7 @@
 
 ### 1. 从 Releases 下载安装（推荐）
 前往 [GitHub Releases](https://github.com/HLenu/River3Monitor/releases) 下载：
-- **安装包方式**：运行 `River3Monitor-3.0.0-setup.exe`，向导会自动完成旧版迁移、WinRT Toast 身份注册、可选开机自启计划任务与后台守护进程拉起。
+- **安装包方式**：运行 `River3Monitor-3.0.1-setup.exe`，向导会自动完成旧版迁移、WinRT Toast 身份注册、可选开机自启计划任务与后台守护进程拉起。
 - **绿色便携方式**：解压 `river3-v3-windows-x86_64.zip`，复制 `config.example.toml` 为 `config.toml` 并填写设备信息，直接运行 `river3-desktop.exe`（或执行 `install-v3.ps1 -Install` 注册后台自启）。
 
 ### 2. 从源码构建（Windows x86_64 MSVC）
