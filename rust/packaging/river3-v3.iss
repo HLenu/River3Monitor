@@ -1,4 +1,4 @@
-; River3Monitor V3 (Rust Native) · Inno Setup 6 Installer Script
+﻿; River3Monitor V3 (Rust Native) · Inno Setup 6 Installer Script
 ; Supports clean in-place overwrite upgrades over both V2 (2.x) and prior V3 installs
 ; while preserving config.toml (DPAPI secrets), logs/, and state/.
 ;

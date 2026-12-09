@@ -1,0 +1,3 @@
+# Exclude third-party installer translations and legacy V2 comparison tools from GitHub Linguist stats
+rust/packaging/languages/*.isl linguist-vendored
+rust/tools/*.py linguist-documentation
