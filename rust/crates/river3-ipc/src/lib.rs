@@ -126,7 +126,7 @@ impl RpcReply {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum IpcPayload {
     Pong {
         version: String,
@@ -336,6 +336,55 @@ mod tests {
         match back {
             PushEvent::LogLine { level, .. } => assert_eq!(level, "INFO"),
             other => panic!("unexpected push: {other:?}"),
+        }
+
+        // Verify all list-carrying IpcPayload variants serialize and roundtrip cleanly.
+        for reply in [
+            RpcReply::ok(
+                1,
+                IpcPayload::BleScan(vec![BleDeviceInfo {
+                    name: "EF-R3-001".into(),
+                    address: "AA:BB:CC:DD:EE:FF".into(),
+                    rssi: Some(-55),
+                    is_ecoflow: true,
+                }]),
+            ),
+            RpcReply::ok(
+                2,
+                IpcPayload::Events(vec![EventRecord {
+                    id: 1,
+                    ts_epoch: 1000.0,
+                    time_local: "2026-01-01 00:00:00".into(),
+                    device_id: "R3".into(),
+                    kind: "outage".into(),
+                    level: "error".into(),
+                    title: "Outage".into(),
+                    body: "Grid lost".into(),
+                }]),
+            ),
+            RpcReply::ok(
+                3,
+                IpcPayload::NotifyAudit(vec![NotifyAuditRecord {
+                    id: 1,
+                    ts_epoch: 1000.0,
+                    time_local: "2026-01-01 00:00:00".into(),
+                    event_type: "test".into(),
+                    title: "Test".into(),
+                    body: "Body".into(),
+                    level: "info".into(),
+                    success: true,
+                    results: vec![ChannelDelivery {
+                        channel: "console".into(),
+                        status: "ok".into(),
+                        detail: "ok".into(),
+                    }],
+                }]),
+            ),
+        ] {
+            let line = encode_ndjson(&reply).unwrap();
+            let decoded: RpcReply = decode_ndjson(&line).unwrap();
+            assert_eq!(decoded.id, reply.id);
+            assert!(decoded.ok);
         }
     }
 }

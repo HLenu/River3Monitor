@@ -73,12 +73,12 @@ Legend: `[x]` Done & Verified | `[~]` Partial / Experimental | `[ ]` Pending | `
 
 | Capability | V2 Reference | V3 Target & Enhancements | Status |
 | :--- | :--- | :--- | :--- |
-| Precision Instrument Design System (Dark Graphite `#09090b`/`#111113` + unified Light theme across ALL pages, monospace hierarchy, 1px borders) | `app/design.py`, `app/pages/dashboard.py` | Native `egui`/`eframe` (`glow`), reactive repaint (0% idle CPU), Windows system CJK + mono fonts | `[ ]` |
-| 5 Full Pages: Dashboard (shutdown banner, status strip, 40-seg BatteryBar, PowerTrend crosshair/keyboard, 48-slot UptimeTimelineBar, recent events), History (+ event table + CSV export), Power (+ drill + heartbeat veto), Notify (+ quiet hours + event toggles + audit), Settings (+ OpenAPI + Heartbeat + BLE scan + Doctor + Logs) | `app/pages/*.py`, `app/widgets/*.py` | Complete V2 parity + all V2 UI gaps closed | `[ ]` |
-| Dynamic System Tray Icon (live SOC & grid/shutdown color badge, shutdown-priority tooltip, close-to-tray) | `app/window.py:185-270` | Dynamic 32×32 RGBA icon + Win32 tray menu | `[ ]` |
-| Floating Always-on-Top MiniBar (theme-synced, draggable, click-to-restore) | `app/widgets/minibar.py` | Theme-synced compact viewport + IPC-driven updates | `[ ]` |
-| GUI/Daemon process isolation (GUI exit/crash never affects UPS monitoring) | In-process `QThread` in V2 | Strict separate `river3d.exe` process; GUI attaches or auto-spawns detached daemon | `[ ]` |
-| Full CLI (`run`, `daemon`, `status`, `watch`, `probe`, `ble`, `cancel-shutdown`, `drill`, `test-notify`, `history`, `doctor`, `encrypt-config`, `migrate`, `heartbeat-send`, `replay`, `replay-frames`, `selftest`) | `ecoflow/cli.py`, `ecoflow/doctor.py`, `ble_tool.py` | Single fast native `river3.exe` binary | `[ ]` |
+| Precision Instrument Design System (Dark Graphite `#09090b`/`#111113` + unified Light theme across ALL pages, monospace hierarchy, 1px borders) | `app/design.py`, `app/pages/dashboard.py` | Native `egui`/`eframe` (`glow`), reactive repaint, Windows system CJK + mono fonts (`msyh.ttc`/`CascadiaMono.ttf`) | `[x]` |
+| 5 Full Pages: Dashboard (shutdown banner, status strip, 40-seg BatteryBar, PowerTrend crosshair/keyboard, 48-slot UptimeTimelineBar, recent events), History (+ event table + CSV export), Power (+ drill + heartbeat veto), Notify (+ quiet hours + event toggles + audit), Settings (+ OpenAPI + Heartbeat + BLE scan + Doctor + Logs) | `app/pages/*.py`, `app/widgets/*.py` | Complete V2 parity + all V2 UI gaps closed (Clippy `-D warnings` clean) | `[x]` |
+| Dynamic System Tray Icon (live SOC & grid/shutdown color badge, shutdown-priority tooltip, close-to-tray) | `app/window.py:185-270` | Dynamic 32×32 RGBA icon + Win32 tray menu (`tray.rs`) | `[x]` |
+| Floating Always-on-Top MiniBar (theme-synced, draggable, click-to-restore) | `app/widgets/minibar.py` | Theme-synced compact native viewport (`minibar.rs`) | `[x]` |
+| GUI/Daemon process isolation (GUI exit/crash never affects UPS monitoring) | In-process `QThread` in V2 | Separate `river3d.exe` process via Named Pipe; GUI attaches or auto-spawns detached daemon | `[x]` |
+| Full CLI (`run`, `daemon`, `status`, `watch`, `probe`, `ble`, `cancel-shutdown`, `drill`, `test-notify`, `history`, `doctor`, `encrypt-config`, `migrate`, `heartbeat-send`, `replay`, `replay-frames`, `selftest`, `bench`) | `ecoflow/cli.py`, `ecoflow/doctor.py`, `ble_tool.py` | Single fast native `river3.exe` binary | `[~]` |
 
 ## 8. Release, Packaging, Benchmarks & CI
 
