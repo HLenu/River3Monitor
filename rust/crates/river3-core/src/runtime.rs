@@ -15,8 +15,9 @@ pub(crate) fn load_w(m: &Metrics) -> Option<f64> {
 fn available_energy(m: &Metrics, capacity_wh: f64) -> Option<f64> {
     if !positive(capacity_wh)
         || value(m.charge) == Some(Charge::Charging)
+        // Allow 0.5 W tolerance for float `ac_in_w` vs integer-rounded `out_w` in AC bypass.
         || matches!((value(m.ac_power), value(m.output)), (Some(input), Some(output))
-            if positive(input) && input > output)
+            if positive(input) && input > output + 0.5)
     {
         return None;
     }

@@ -389,6 +389,11 @@ fn runtime_formula_and_firmware_units() {
         ..metrics
     };
     assert_eq!(estimate_remain_minutes(&excess, 200.0), None);
+    let bypass_jitter = Metrics {
+        ac_power: d(100.4, 1),
+        ..metrics
+    };
+    assert_eq!(estimate_remain_minutes(&bypass_jitter, 200.0), Some(60.0));
     let input_only = Metrics {
         output: None,
         ac_power: d(5.0, 1),
