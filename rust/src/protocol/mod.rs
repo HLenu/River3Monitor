@@ -218,3 +218,11 @@ impl TelemetryCache {
             plug_zero }
     }
 }
+
+/// Bound JSON quota projection to known V2 scalar telemetry keys.
+pub fn recognized_key(key: &str) -> bool {
+    ["soc","ac_in_vol","ac_in_w","in_sum_w","pv_w","chg_state","remain_min","out_w",
+     "min_dsg_soc","local_battery_minutes","local_ac_line","max_chg_soc"]
+        .into_iter().any(|name| schema::aliases(name).contains(&key))
+    || ["plug_in_info_ac_charger_flag","ac_charger_flag","plug_in_info_ac_in_flag"].contains(&key)
+}

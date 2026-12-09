@@ -31,3 +31,31 @@ jobs:
           path: |
             rust/target/release/river3-monitor
             rust/target/release/river3-monitor.exe
+  cloud:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust/cloud
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: resolve and record dependency lock
+        shell: bash
+        run: |
+          cargo generate-lockfile
+          echo 'BEGIN_RIVER3_CARGO_LOCK'
+          cat Cargo.lock
+          echo 'END_RIVER3_CARGO_LOCK'
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: cargo run --locked -- --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: river3-cloud-${{ matrix.os }}
+          path: |
+            rust/cloud/target/release/river3-cloud
+            rust/cloud/target/release/river3-cloud.exe
+            rust/cloud/Cargo.lock
