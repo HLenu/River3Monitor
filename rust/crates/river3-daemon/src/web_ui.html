@@ -1,0 +1,735 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>睿3 供电监控 V3 · Precision Monitor</title>
+<style>
+  :root {
+    --bg: #09090b;
+    --card: #111113;
+    --elevated: #18181b;
+    --border: #2f2f35;
+    --text: #f4f4f5;
+    --muted: #a1a1aa;
+    --dim: #71717a;
+    --emerald: #53cda2;
+    --coral: #ff91a6;
+    --cobalt: #8baaf5;
+    --amber: #f5b971;
+    --danger-bg: rgba(255, 145, 166, 0.14);
+    --danger-border: rgba(255, 145, 166, 0.45);
+    --ok-bg: rgba(83, 205, 162, 0.14);
+    --ok-border: rgba(83, 205, 162, 0.35);
+    --warn-bg: rgba(245, 185, 113, 0.14);
+    --warn-border: rgba(245, 185, 113, 0.38);
+    --mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  }
+  [data-theme="light"] {
+    --bg: #f4f5f7;
+    --card: #ffffff;
+    --elevated: #f8fafc;
+    --border: #dfe3ea;
+    --text: #111827;
+    --muted: #4b5563;
+    --dim: #6b7280;
+    --emerald: #0f9f74;
+    --coral: #d9385a;
+    --cobalt: #2f63d6;
+    --amber: #c97a16;
+    --danger-bg: rgba(217, 56, 90, 0.10);
+    --danger-border: rgba(217, 56, 90, 0.40);
+    --ok-bg: rgba(15, 159, 116, 0.10);
+    --ok-border: rgba(15, 159, 116, 0.35);
+    --warn-bg: rgba(201, 122, 22, 0.10);
+    --warn-border: rgba(201, 122, 22, 0.35);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap {
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 18px 16px 32px;
+  }
+  .shutdown-banner {
+    display: none;
+    background: var(--danger-bg);
+    border: 1px solid var(--danger-border);
+    border-radius: 10px;
+    padding: 12px 16px;
+    margin-bottom: 14px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .shutdown-banner.active { display: flex; }
+  .shutdown-title {
+    color: var(--coral);
+    font-weight: 700;
+    font-size: 14px;
+    letter-spacing: 0.01em;
+  }
+  .shutdown-meta {
+    font-family: var(--mono);
+    font-size: 13px;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .brand-sub {
+    margin-top: 3px;
+    font-size: 12px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .top-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--card);
+  }
+  .pill.online { background: var(--ok-bg); border-color: var(--ok-border); color: var(--emerald); }
+  .pill.offline { background: var(--danger-bg); border-color: var(--danger-border); color: var(--coral); }
+  .pill.unknown { background: var(--warn-bg); border-color: var(--warn-border); color: var(--amber); }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .btn {
+    background: var(--card);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    font-family: var(--sans);
+  }
+  .btn:hover { color: var(--text); border-color: var(--muted); }
+  .btn.active { color: var(--text); border-color: var(--cobalt); background: var(--elevated); }
+  .status-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 18px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 14px;
+    margin-bottom: 14px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .status-strip span strong {
+    color: var(--text);
+    font-weight: 600;
+    font-family: var(--mono);
+  }
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    margin-bottom: 14px;
+  }
+  .soc-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .soc-value {
+    font-family: var(--mono);
+    font-size: 34px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.02em;
+  }
+  .soc-label {
+    font-size: 12px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+  .soc-remain {
+    font-family: var(--mono);
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .soc-bar {
+    display: grid;
+    grid-template-columns: repeat(40, 1fr);
+    gap: 3px;
+    height: 18px;
+  }
+  .soc-seg {
+    border-radius: 2px;
+    background: var(--elevated);
+    border: 1px solid var(--border);
+  }
+  .soc-seg.on-ok { background: var(--emerald); border-color: var(--emerald); }
+  .soc-seg.on-warn { background: var(--amber); border-color: var(--amber); }
+  .soc-seg.on-crit { background: var(--coral); border-color: var(--coral); }
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .card .k {
+    font-size: 11px;
+    color: var(--muted);
+    letter-spacing: 0.04em;
+  }
+  .card .v {
+    margin-top: 6px;
+    font-size: 22px;
+    font-weight: 700;
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .section-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .section-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .section-meta {
+    font-size: 12px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .range-group { display: flex; gap: 6px; }
+  canvas {
+    width: 100%;
+    height: 210px;
+    display: block;
+    background: var(--elevated);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin-top: 8px;
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 10px; height: 3px; border-radius: 2px; }
+  .uptime-bar {
+    display: grid;
+    grid-template-columns: repeat(48, 1fr);
+    gap: 3px;
+    height: 22px;
+  }
+  .uptime-slot {
+    border-radius: 2px;
+    background: var(--elevated);
+    border: 1px solid var(--border);
+  }
+  .uptime-slot.online { background: var(--emerald); border-color: var(--emerald); opacity: 0.85; }
+  .uptime-slot.offline { background: var(--coral); border-color: var(--coral); }
+  .events-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 260px;
+    overflow-y: auto;
+  }
+  .event-row {
+    background: var(--elevated);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--dim);
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 12px;
+  }
+  .event-row.error { border-left-color: var(--coral); }
+  .event-row.warning { border-left-color: var(--amber); }
+  .event-row.success { border-left-color: var(--emerald); }
+  .event-row.info { border-left-color: var(--cobalt); }
+  .event-top {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 2px;
+  }
+  .event-title { font-weight: 600; color: var(--text); }
+  .event-time { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+  .event-body { color: var(--muted); white-space: pre-wrap; }
+  .empty-state { color: var(--dim); font-size: 12px; padding: 6px 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="shutdown-banner" class="shutdown-banner" role="alert">
+    <div>
+      <div class="shutdown-title">自动关机倒计时已激活</div>
+      <div class="shutdown-meta" id="shutdown-detail">—</div>
+    </div>
+    <div class="shutdown-meta" id="shutdown-countdown">—</div>
+  </div>
+
+  <div class="topbar">
+    <div class="brand">
+      <h1>睿3 供电监控 V3</h1>
+      <div class="brand-sub">PRECISION UPS TELEMETRY · READ-ONLY LAN DASHBOARD</div>
+    </div>
+    <div class="top-controls">
+      <div id="grid-pill" class="pill unknown"><span class="dot"></span><span id="grid-text">未知</span></div>
+      <button type="button" id="theme-toggle" class="btn">主题</button>
+    </div>
+  </div>
+
+  <div class="status-strip">
+    <span>设备 <strong id="device">—</strong></span>
+    <span>通道 <strong id="source">—</strong></span>
+    <span>实时流 <strong id="stream-state">连接中</strong></span>
+    <span>最后更新 <strong id="updated">—</strong>（<strong id="ago">—</strong>）</span>
+  </div>
+
+  <div class="panel">
+    <div class="soc-header">
+      <div>
+        <div class="soc-label">BATTERY STATE OF CHARGE</div>
+        <div class="soc-value" id="soc">—</div>
+      </div>
+      <div class="soc-remain">预计续航：<strong id="remain-min">—</strong></div>
+    </div>
+    <div id="soc-bar" class="soc-bar" aria-label="电池电量刻度条"></div>
+  </div>
+
+  <div class="cards">
+    <div class="card"><div class="k">总输入功率</div><div class="v" id="in-w">—</div></div>
+    <div class="card"><div class="k">输出功率</div><div class="v" id="out-w">—</div></div>
+    <div class="card"><div class="k">市电输入</div><div class="v" id="ac-in-w">—</div></div>
+    <div class="card"><div class="k">光伏输入</div><div class="v" id="pv-w">—</div></div>
+    <div class="card"><div class="k">市电电压</div><div class="v" id="voltage">—</div></div>
+    <div class="card"><div class="k">电芯温度</div><div class="v" id="temp">—</div></div>
+  </div>
+
+  <div class="panel">
+    <div class="section-head">
+      <div class="section-title">功率与电量趋势</div>
+      <div class="range-group">
+        <button type="button" class="btn active" data-hours="6">6h</button>
+        <button type="button" class="btn" data-hours="24">24h</button>
+      </div>
+    </div>
+    <canvas id="trend-canvas" width="900" height="210"></canvas>
+    <div class="legend">
+      <span class="legend-item"><span class="swatch" style="background:var(--emerald)"></span>SOC (%)</span>
+      <span class="legend-item"><span class="swatch" style="background:var(--coral)"></span>输出功率 (W)</span>
+      <span class="legend-item"><span class="swatch" style="background:var(--cobalt)"></span>输入功率 (W)</span>
+      <span class="legend-item" id="chart-peak">峰值 —</span>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="section-head">
+      <div class="section-title">市电可用率时间轴（48 槽）</div>
+      <div class="section-meta" id="uptime-pct">可用率 —</div>
+    </div>
+    <div id="uptime-bar" class="uptime-bar"></div>
+  </div>
+
+  <div class="panel">
+    <div class="section-head">
+      <div class="section-title">最近事件</div>
+      <div class="section-meta" id="events-count">0 条</div>
+    </div>
+    <div id="events-list" class="events-list">
+      <div class="empty-state">暂无事件记录</div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const SEG_COUNT = 40;
+  const SLOT_COUNT = 48;
+  let activeHours = 6;
+  let sampledAt = 0;
+  let shutdownDeadline = null;
+  let currentPoints = [];
+
+  const root = document.documentElement;
+  const savedTheme = localStorage.getItem('r3_theme');
+  if (savedTheme === 'light' || savedTheme === 'dark') {
+    root.setAttribute('data-theme', savedTheme);
+  }
+  document.getElementById('theme-toggle').addEventListener('click', () => {
+    const next = root.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+    root.setAttribute('data-theme', next);
+    localStorage.setItem('r3_theme', next);
+    drawChart(currentPoints);
+  });
+
+  const socBar = document.getElementById('soc-bar');
+  const socSegs = [];
+  for (let i = 0; i < SEG_COUNT; i++) {
+    const seg = document.createElement('div');
+    seg.className = 'soc-seg';
+    socBar.appendChild(seg);
+    socSegs.push(seg);
+  }
+
+  const uptimeBar = document.getElementById('uptime-bar');
+  const uptimeSlots = [];
+  for (let i = 0; i < SLOT_COUNT; i++) {
+    const slot = document.createElement('div');
+    slot.className = 'uptime-slot';
+    uptimeBar.appendChild(slot);
+    uptimeSlots.push(slot);
+  }
+
+  function setText(id, val) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = val;
+  }
+
+  function fmtMetric(val, unit, decimals = 0) {
+    return typeof val === 'number' && Number.isFinite(val)
+      ? val.toFixed(decimals) + unit
+      : '—';
+  }
+
+  function fmtMinutes(mins) {
+    if (typeof mins !== 'number' || !Number.isFinite(mins)) return '—';
+    const m = Math.max(0, Math.round(mins));
+    if (m < 60) return m + ' 分';
+    return Math.floor(m / 60) + ' 小时 ' + String(m % 60).padStart(2, '0') + ' 分';
+  }
+
+  function renderSocBar(soc) {
+    const val = typeof soc === 'number' && Number.isFinite(soc) ? Math.max(0, Math.min(100, soc)) : null;
+    const filled = val === null ? 0 : Math.round((val / 100) * SEG_COUNT);
+    const cls = val === null ? '' : (val <= 15 ? 'on-crit' : (val <= 30 ? 'on-warn' : 'on-ok'));
+    for (let i = 0; i < SEG_COUNT; i++) {
+      socSegs[i].className = i < filled ? 'soc-seg ' + cls : 'soc-seg';
+    }
+  }
+
+  function renderUptime(slots, pct) {
+    const hasPct = typeof pct === 'number' && Number.isFinite(pct);
+    setText('uptime-pct', hasPct ? '可用率 ' + pct.toFixed(2) + '%' : '可用率 —');
+    const list = Array.isArray(slots) ? slots : [];
+    for (let i = 0; i < SLOT_COUNT; i++) {
+      const item = list[i];
+      let cls = 'uptime-slot';
+      if (item && item.state === 'online') cls += ' online';
+      else if (item && item.state === 'offline') cls += ' offline';
+      uptimeSlots[i].className = cls;
+    }
+  }
+
+  function renderShutdownBanner() {
+    const banner = document.getElementById('shutdown-banner');
+    if (typeof shutdownDeadline !== 'number' || !Number.isFinite(shutdownDeadline)) {
+      banner.classList.remove('active');
+      return;
+    }
+    const rem = Math.max(0, Math.ceil(shutdownDeadline - Date.now() / 1000));
+    if (rem <= 0) {
+      banner.classList.remove('active');
+      return;
+    }
+    banner.classList.add('active');
+    setText('shutdown-detail', '电池电量过低，系统已计划自动安全关机');
+    setText('shutdown-countdown', '剩余 ' + rem + ' 秒');
+  }
+
+  function refreshAge() {
+    if (sampledAt > 0) {
+      const sec = Math.max(0, Math.floor(Date.now() / 1000 - sampledAt));
+      setText('ago', sec + ' 秒前');
+    } else {
+      setText('ago', '暂无采样');
+    }
+    renderShutdownBanner();
+  }
+
+  function drawChart(points) {
+    currentPoints = Array.isArray(points) ? points : [];
+    const canvas = document.getElementById('trend-canvas');
+    const ctx = canvas.getContext('2d');
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const style = getComputedStyle(document.documentElement);
+    const borderCol = style.getPropertyValue('--border').trim() || '#2f2f35';
+    const dimCol = style.getPropertyValue('--dim').trim() || '#71717a';
+    const emerald = style.getPropertyValue('--emerald').trim() || '#53cda2';
+    const coral = style.getPropertyValue('--coral').trim() || '#ff91a6';
+    const cobalt = style.getPropertyValue('--cobalt').trim() || '#8baaf5';
+
+    const padL = 36, padR = 16, padT = 16, padB = 22;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+
+    ctx.strokeStyle = borderCol;
+    ctx.lineWidth = 1;
+    for (let g = 0; g <= 4; g++) {
+      const y = padT + (plotH * g) / 4;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(w - padR, y);
+      ctx.stroke();
+    }
+
+    if (!currentPoints.length) {
+      ctx.fillStyle = dimCol;
+      ctx.font = '12px sans-serif';
+      ctx.fillText('暂无历史采样数据', padL + 8, padT + 28);
+      setText('chart-peak', '峰值 —');
+      return;
+    }
+
+    let maxW = 50;
+    for (const p of currentPoints) {
+      if (typeof p.out_w === 'number' && Number.isFinite(p.out_w)) maxW = Math.max(maxW, p.out_w);
+      if (typeof p.in_w === 'number' && Number.isFinite(p.in_w)) maxW = Math.max(maxW, p.in_w);
+    }
+    setText('chart-peak', '功率满刻度 ' + maxW.toFixed(0) + ' W');
+
+    const n = currentPoints.length;
+    const xAt = (i) => padL + (n === 1 ? plotW / 2 : (i * plotW) / (n - 1));
+
+    const drawSeries = (getter, maxVal, color, width) => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < n; i++) {
+        const v = getter(currentPoints[i]);
+        if (typeof v !== 'number' || !Number.isFinite(v)) {
+          started = false;
+          continue;
+        }
+        const x = xAt(i);
+        const y = padT + plotH * (1 - Math.max(0, Math.min(1, v / maxVal)));
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+    };
+
+    drawSeries((p) => p.in_w, maxW, cobalt, 1.5);
+    drawSeries((p) => p.out_w, maxW, coral, 1.6);
+    drawSeries((p) => p.soc, 100, emerald, 2.0);
+
+    ctx.fillStyle = dimCol;
+    ctx.font = '11px monospace';
+    ctx.fillText('100%', 4, padT + 4);
+    ctx.fillText('0%', 12, padT + plotH);
+  }
+
+  function renderEvents(events) {
+    const listEl = document.getElementById('events-list');
+    while (listEl.firstChild) listEl.removeChild(listEl.firstChild);
+    const items = Array.isArray(events) ? events : [];
+    setText('events-count', items.length + ' 条');
+    if (!items.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state';
+      empty.textContent = '暂无事件记录';
+      listEl.appendChild(empty);
+      return;
+    }
+    for (const ev of items) {
+      const row = document.createElement('div');
+      const lvl = String(ev.level || 'info').toLowerCase();
+      row.className = 'event-row ' + (['error', 'warning', 'success', 'info'].includes(lvl) ? lvl : 'info');
+
+      const top = document.createElement('div');
+      top.className = 'event-top';
+
+      const title = document.createElement('div');
+      title.className = 'event-title';
+      title.textContent = ev.title || ev.kind || '事件';
+
+      const tm = document.createElement('div');
+      tm.className = 'event-time';
+      tm.textContent = ev.time_local || '';
+
+      top.appendChild(title);
+      top.appendChild(tm);
+      row.appendChild(top);
+
+      if (ev.body) {
+        const body = document.createElement('div');
+        body.className = 'event-body';
+        body.textContent = ev.body;
+        row.appendChild(body);
+      }
+      listEl.appendChild(row);
+    }
+  }
+
+  function updateStatus(d) {
+    if (!d || typeof d !== 'object') return;
+    const pill = document.getElementById('grid-pill');
+    const text = d.grid_text || '未知';
+    setText('grid-text', text);
+    if (d.offline || d.grid === false) {
+      pill.className = 'pill offline';
+    } else if (d.grid === true) {
+      pill.className = 'pill online';
+    } else {
+      pill.className = 'pill unknown';
+    }
+
+    setText('device', d.device || '—');
+    setText('source', d.source || '—');
+    setText('updated', d.updated || '—');
+    setText('soc', fmtMetric(d.soc, '%', 0));
+    setText('remain-min', fmtMinutes(d.remain_min));
+    setText('in-w', fmtMetric(d.in_w, ' W', 0));
+    setText('out-w', fmtMetric(d.out_w, ' W', 0));
+    setText('ac-in-w', fmtMetric(d.ac_in_w, ' W', 0));
+    setText('pv-w', fmtMetric(d.pv_w, ' W', 0));
+    setText('voltage', fmtMetric(d.voltage, ' V', 1));
+    setText('temp', fmtMetric(d.temp, ' ℃', 0));
+    renderSocBar(d.soc);
+
+    shutdownDeadline = d.shutdown && typeof d.shutdown.active_deadline_epoch === 'number'
+      ? d.shutdown.active_deadline_epoch
+      : null;
+
+    if (typeof d.ts === 'number' && Number.isFinite(d.ts) && d.ts > 0) {
+      sampledAt = d.ts;
+    }
+    if (d.uptime_slots || d.uptime_pct !== undefined) {
+      renderUptime(d.uptime_slots, d.uptime_pct);
+    }
+    if (activeHours === 6 && d.series && Array.isArray(d.series.points)) {
+      drawChart(d.series.points);
+    }
+    refreshAge();
+  }
+
+  async function fetchStatus() {
+    try {
+      const resp = await fetch('api/status' + location.search);
+      if (!resp.ok) return;
+      const d = await resp.json();
+      updateStatus(d);
+    } catch (_) {}
+  }
+
+  async function fetchHistory(hours) {
+    try {
+      const q = new URLSearchParams(location.search);
+      q.set('hours', String(hours));
+      q.set('max_points', '240');
+      const resp = await fetch('api/history?' + q.toString());
+      if (!resp.ok) return;
+      const d = await resp.json();
+      if (Array.isArray(d.points)) drawChart(d.points);
+      if (Array.isArray(d.uptime_slots)) renderUptime(d.uptime_slots, d.uptime_pct);
+    } catch (_) {}
+  }
+
+  async function fetchEvents() {
+    try {
+      const q = new URLSearchParams(location.search);
+      q.set('limit', '30');
+      const resp = await fetch('api/events?' + q.toString());
+      if (!resp.ok) return;
+      const items = await resp.json();
+      renderEvents(items);
+    } catch (_) {}
+  }
+
+  document.querySelectorAll('.range-group .btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.range-group .btn').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      activeHours = Number(btn.getAttribute('data-hours')) || 6;
+      fetchHistory(activeHours);
+    });
+  });
+
+  function connectSse() {
+    if (typeof EventSource === 'undefined') {
+      setText('stream-state', '轮询模式');
+      return;
+    }
+    const es = new EventSource('api/events/stream' + location.search);
+    es.onopen = () => setText('stream-state', 'SSE 已连接');
+    es.onerror = () => setText('stream-state', '重连中');
+    es.addEventListener('status', (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        updateStatus(d);
+      } catch (_) {}
+    });
+    es.addEventListener('event', () => {
+      fetchEvents();
+    });
+  }
+
+  fetchStatus();
+  fetchHistory(activeHours);
+  fetchEvents();
+  connectSse();
+  setInterval(refreshAge, 1000);
+  setInterval(fetchStatus, 5000);
+})();
+</script>
+</body>
+</html>

@@ -63,11 +63,12 @@ Legend: `[x]` Done & Verified | `[~]` Partial / Experimental | `[ ]` Pending | `
 
 | Capability | V2 Reference | V3 Target & Enhancements | Status |
 | :--- | :--- | :--- | :--- |
-| Cross-process single-instance lock (Named Mutex + V2 `.monitor.lock` interop) | `ecoflow/service/instance.py` | Windows Named Mutex + file lock interop | `[ ]` |
-| Real OS Shutdown Executor (`shutdown /s /t`, `shutdown /a`, custom cmd, host lock, lease takeover on restart, config disarm reconcile, drill mode) | `ecoflow/service/safety.py` | Full V2 safety contract + crash-safe ordering | `[ ]` |
-| Sub-ms push IPC (Windows Named Pipe `\\.\pipe\river3-monitor-v3-*`) | File/CSV polling in V2 | Typed bidirectional RPC + live event stream (replaces 2s CSV polling) | `[ ]` |
-| Embedded Precision Web Dashboard (`axum`, SSE `/api/events`, `/api/status`, `/api/history`, `/api/uptime`, constant-time auth, CSP) | `ecoflow/web/server.py` | V2 `/api/status` parity + SSE push + dark/light Precision UI + shutdown banner | `[ ]` |
-| Windows Task Scheduler autostart (install/uninstall/status/restart) | `ecoflow/service/task_scheduler.py`, `install_task.ps1` | Native Windows Task Scheduler integration (`river3d.exe`) | `[ ]` |
+| Cross-process single-instance lock (Named Mutex + V2 `.monitor.lock` interop) | `ecoflow/service/instance.py` | Windows Named Mutex + `.monitor.lock` interop (tested) | `[x]` |
+| Real OS Shutdown Executor (`shutdown /s /t`, `shutdown /a`, custom cmd, host lock, lease takeover on restart, config disarm reconcile, drill mode) | `ecoflow/service/safety.py` | Full V2 safety contract + crash-safe ordering (5 integration suites passing) | `[x]` |
+| Sub-ms push IPC (Windows Named Pipe `\\.\pipe\river3-monitor-v3-*`) | File/CSV polling in V2 | Typed bidirectional RPC + live `PushEvent` broadcast stream | `[x]` |
+| Embedded Precision Web Dashboard (`axum`, SSE `/api/events/stream`, `/api/status`, `/api/history`, `/api/events`, constant-time auth, CSP) | `ecoflow/web/server.py` | V2 `/api/status` parity + SSE push + Dark/Light Precision UI + shutdown banner | `[x]` |
+| Windows Task Scheduler autostart (install/uninstall/status/restart) | `ecoflow/service/task_scheduler.py`, `install_task.ps1` | UTF-16LE Task Scheduler 1.2 XML + `schtasks` (`river3d.exe`) | `[x]` |
+| Full headless runtime (`river3d.exe`), multi-device `[[device]]`, V2 CSV auto-import, daily digest, `doctor` diagnostics | `ecoflow/service/monitor.py`, `ecoflow/doctor.py` | 2-thread lean Tokio runtime + 7-check `doctor --fix` engine | `[x]` |
 
 ## 7. Native Precision Desktop GUI & CLI (`river3-desktop`, `river3-cli`)
 
