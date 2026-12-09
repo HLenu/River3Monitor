@@ -314,22 +314,63 @@ fn telemetry_bounds_and_wire_values() {
 }
 
 #[test]
-fn intervening_online_or_high_soc_breaks_both_streaks() {
+fn intervening_online_breaks_both_streaks_and_high_soc_breaks_low_streak_only() {
     let c = ch(Source::Ble, 1);
-    for bounce in [m(true, 3, 5.0, 3), m(false, 3, 11.0, 3)] {
-        let mut engine = engine();
-        assert_eq!(sample(&mut engine, true, 80.0, 1).event, None);
-        assert_eq!(sample(&mut engine, false, 5.0, 2).event, None);
-        engine.observe_intervening(c, bounce, 3, false).unwrap();
-        let old = engine.tick(c, m(false, 3, 5.0, 3), 4, false, None).unwrap();
-        assert!(!old.fresh);
-        let after = sample(&mut engine, false, 5.0, 5);
-        assert_eq!(after.event, None);
-        assert_eq!(after.shutdown_intent, None);
-        let confirmed = sample(&mut engine, false, 5.0, 6);
-        assert_eq!(confirmed.event, Some(Event::Outage));
-        assert_eq!(confirmed.shutdown_intent, Some(ShutdownIntent::Start));
-    }
+
+    // 1. Intervening online frame breaks BOTH outage confirmation and low-SOC shutdown streak.
+    let mut engine_online = engine();
+    assert_eq!(sample(&mut engine_online, true, 80.0, 1).event, None);
+    assert_eq!(sample(&mut engine_online, false, 5.0, 2).event, None);
+    engine_online
+        .observe_intervening(c, m(true, 3, 5.0, 3), 3, false)
+        .unwrap();
+    let old = engine_online
+        .tick(c, m(false, 3, 5.0, 3), 4, false, None)
+        .unwrap();
+    assert!(!old.fresh);
+    let after = sample(&mut engine_online, false, 5.0, 5);
+    assert_eq!(after.event, None);
+    assert_eq!(after.shutdown_intent, None);
+    let confirmed = sample(&mut engine_online, false, 5.0, 6);
+    assert_eq!(confirmed.event, Some(Event::Outage));
+    assert_eq!(confirmed.shutdown_intent, Some(ShutdownIntent::Start));
+
+    // 2. Intervening high-SOC frame while still OFFLINE breaks low-SOC shutdown streak,
+    //    but preserves outage confirmation (critical for real outages at e.g. 92% > 10%).
+    let mut engine_high_soc = engine();
+    assert_eq!(sample(&mut engine_high_soc, true, 95.0, 1).event, None);
+    assert_eq!(sample(&mut engine_high_soc, false, 5.0, 2).event, None);
+    engine_high_soc
+        .observe_intervening(c, m(false, 3, 11.0, 3), 3, false)
+        .unwrap();
+    let old = engine_high_soc
+        .tick(c, m(false, 3, 5.0, 3), 4, false, None)
+        .unwrap();
+    assert!(!old.fresh);
+    // Outage confirms on second offline sample (t=5), while shutdown waits for 2nd low-SOC (t=6).
+    let after = sample(&mut engine_high_soc, false, 5.0, 5);
+    assert_eq!(after.event, Some(Event::Outage));
+    assert_eq!(after.shutdown_intent, None);
+    let shutdown_confirmed = sample(&mut engine_high_soc, false, 5.0, 6);
+    assert_eq!(
+        shutdown_confirmed.shutdown_intent,
+        Some(ShutdownIntent::Start)
+    );
+
+    // 3. Normal outage at high SOC (92% > 10% threshold) with intervening 92% offline frames
+    //    must confirm outage cleanly on the 2nd poll tick.
+    let mut engine_normal_outage = engine();
+    assert_eq!(
+        sample(&mut engine_normal_outage, false, 92.0, 1).event,
+        None
+    );
+    engine_normal_outage
+        .observe_intervening(c, m(false, 2, 92.0, 2), 3, false)
+        .unwrap();
+    let out = sample(&mut engine_normal_outage, false, 92.0, 4);
+    assert_eq!(out.event, Some(Event::Outage));
+    assert_eq!(engine_normal_outage.current_confirmed_grid(), Grid::Offline);
+    assert_eq!(out.shutdown_intent, None);
 }
 
 #[test]

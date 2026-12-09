@@ -450,12 +450,14 @@ impl MonitorEngine {
         let above_threshold = metrics
             .soc
             .is_some_and(|d| d.value > self.policy.shutdown_soc);
+        if online || heartbeat_online {
+            self.reset_outage_evidence();
+        } else if above_threshold {
+            // High SOC while still on battery (e.g. 92% > 10% shutdown threshold) breaks
+            // low-SOC shutdown confirmation only; it must never wipe outage confirmation.
+            self.low_streak = 0;
+        }
         if online || above_threshold || heartbeat_online {
-            if online {
-                self.reset_outage_evidence();
-            } else {
-                self.reset_evidence();
-            }
             let latest = metrics.latest();
             if newer(latest, watermark) {
                 self.receipts[channel.source as usize].latest = latest;
