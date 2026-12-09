@@ -1,10 +1,13 @@
-//! Native Windows Toast notification wrapper.
+//! Native Windows Toast notification wrapper (WinRT direct, zero PowerShell).
+
+#[cfg(windows)]
+const TOAST_APP_ID: &str = "睿3 供电监控";
 
 #[cfg(windows)]
 pub fn show_windows_toast(title: &str, body: &str) -> Result<(), String> {
     use tauri_winrt_notification::Toast;
 
-    Toast::new(Toast::POWERSHELL_APP_ID)
+    Toast::new(TOAST_APP_ID)
         .title(title)
         .text1(body)
         .show()

@@ -130,6 +130,9 @@ if ($Migrate) {
 
 if ($Install) {
     Ensure-ConfigExists $resolvedConfig
+    $aumidKey = "HKCU:\Software\Classes\AppUserModelId\睿3 供电监控"
+    New-Item -Path $aumidKey -Force | Out-Null
+    New-ItemProperty -Path $aumidKey -Name "DisplayName" -Value "睿3 供电监控" -PropertyType String -Force | Out-Null
     Write-Host "Registering scheduled task [$TaskName] using $river3..." -ForegroundColor Cyan
     Invoke-River3 $river3 @("--config", $resolvedConfig, "daemon", "install", "--task-name", $TaskName)
 }

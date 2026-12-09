@@ -383,10 +383,16 @@ impl ShutdownExecutor {
         self.cfg.grace_seconds.max(MIN_GRACE_SECONDS)
     }
 
+    fn expire_state(&self, st: &mut DeadlineState) {
+        if st.expire_if_elapsed() {
+            let _ = clear_lease(&self.state_file);
+        }
+    }
+
     /// Returns whether an in-memory shutdown trigger or dry-run drill is latched.
     pub fn is_latched(&self) -> bool {
         let mut st = self.lock_state();
-        st.expire_if_elapsed();
+        self.expire_state(&mut st);
         st.latched
     }
 
@@ -399,7 +405,7 @@ impl ShutdownExecutor {
     pub fn reconcile_config(&mut self) -> Option<Notice> {
         let has_active_deadline = {
             let mut st = self.lock_state();
-            st.expire_if_elapsed();
+            self.expire_state(&mut st);
             st.shutdown_deadline.is_some()
         };
 
@@ -429,7 +435,7 @@ impl ShutdownExecutor {
 
         {
             let mut st = self.lock_state();
-            st.expire_if_elapsed();
+            self.expire_state(&mut st);
             if st.shutdown_deadline.is_none() {
                 st.cancel_command = configured_cancel;
                 st.cancel_shell = configured_cancel_shell;
@@ -451,7 +457,7 @@ impl ShutdownExecutor {
     ) -> Option<Notice> {
         {
             let mut st = self.lock_state();
-            st.expire_if_elapsed();
+            self.expire_state(&mut st);
             if st.latched {
                 return None;
             }

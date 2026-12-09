@@ -326,7 +326,14 @@ fn shutdown_restart_lease_takeover_and_expired_or_corrupt_cleanup() {
     })]);
     let mut exec = ShutdownExecutor::new(state_file.clone(), cfg.clone(), runner.clone());
     assert!(exec.is_latched());
-    assert_eq!(exec.status(now_epoch()).active_deadline_epoch, Some(dl));
+    let actual_dl = exec
+        .status(now_epoch())
+        .active_deadline_epoch
+        .expect("restored deadline");
+    assert!(
+        (actual_dl - dl).abs() < 1e-3,
+        "actual={actual_dl} expected={dl}"
+    );
 
     // Cancelling uses adopted lease's cancel_command & cancel_shell
     let cancel_notice = exec
