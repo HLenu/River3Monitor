@@ -7,7 +7,7 @@ import json
 import re
 from pathlib import Path
 
-root = Path(__file__).resolve().parents[2]
+root = Path(__file__).resolve().parents[1]
 repo = root.parent
 fieldmap = json.loads((repo / "river3_fieldmap.json").read_text(encoding="utf-8"))
 rules = ast.parse((repo / "ecoflow/rules.py").read_text(encoding="utf-8"))

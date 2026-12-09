@@ -109,7 +109,8 @@ pub fn decode_ble_payload(func: u8, id: u8, payload: &[u8]) -> Result<RawMetrics
     if payload.len() > MAX_PACKET { return Err(DecodeError::TooLarge); }
     let mut out = RawMetrics::new();
     if let Some(name) = command_name(func, id, false) {
-        project(name, payload, "", 0, &mut MAX_FIELDS.clone(), &mut out)?;
+        let mut budget = MAX_FIELDS;
+        project(name, payload, "", 0, &mut budget, &mut out)?;
     }
     Ok(out)
 }
@@ -208,7 +209,7 @@ impl TelemetryCache {
         };
         let plug_zero = ["plug_in_info_ac_charger_flag", "ac_charger_flag", "plug_in_info_ac_in_flag"].iter()
             .find_map(|k| self.values.get(*k).filter(|d| d.value == 0.0).map(|d| Datum { value: true, at_ms: d.at_ms }));
-        let charge = pick("chg_state", |v| matches!(v, 0.0 | 1.0 | 2.0))
+        let charge = pick("chg_state", |v| v == 0.0 || v == 1.0 || v == 2.0)
             .map(|d| Datum { value: match d.value as u8 { 0 => Charge::Idle, 1 => Charge::Discharging, _ => Charge::Charging }, at_ms: d.at_ms });
         Metrics { ac_line: None, voltage: pick("ac_in_vol", nonnegative),
             ac_power: pick("ac_in_w", nonnegative), total_power: pick("in_sum_w", nonnegative),
