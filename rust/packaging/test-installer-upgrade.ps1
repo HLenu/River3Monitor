@@ -42,22 +42,47 @@ function Assert-True([bool]$Condition, [string]$Message) {
     }
 }
 
+function Dump-Diagnostics([string]$TargetDir, [string]$LogFile) {
+    if (Test-Path -LiteralPath $LogFile) {
+        Write-Host "=== Inno Setup Log ($LogFile) ===" -ForegroundColor Yellow
+        Get-Content -LiteralPath $LogFile -Encoding UTF8 -ErrorAction SilentlyContinue
+    } else {
+        Write-Host "=== Inno Setup Log NOT FOUND at $LogFile ===" -ForegroundColor Yellow
+    }
+    $mig = Join-Path $TargetDir "logs\migrate.log"
+    if (Test-Path -LiteralPath $mig) {
+        Write-Host "=== migrate.log ($mig) ===" -ForegroundColor Yellow
+        Get-Content -LiteralPath $mig -Encoding UTF8 -ErrorAction SilentlyContinue
+    }
+    Write-Host "=== Active Related Processes ===" -ForegroundColor Yellow
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match 'river3|River3|setup|is-|unins|schtasks' } |
+        Select-Object ProcessId, ParentProcessId, Name, CommandLine |
+        Format-Table -AutoSize -Wrap | Out-String | Write-Host
+}
+
 function Invoke-Installer([string]$TargetDir, [string]$TasksArg, [string]$LogFile) {
     $args = @(
         "/VERYSILENT",
         "/SUPPRESSMSGBOXES",
         "/NORESTART",
+        "/CURRENTUSER",
         "/DIR=$TargetDir",
         "/TASKS=$TasksArg",
         "/LOG=$LogFile"
     )
     Write-Host "Running Setup: $SetupPath $($args -join ' ')" -ForegroundColor Cyan
-    $proc = Start-Process -FilePath $SetupPath -ArgumentList $args -Wait -PassThru
+    $proc = Start-Process -FilePath $SetupPath -ArgumentList $args -PassThru
+    $exited = $proc.WaitForExit(90000)
+    if (-not $exited) {
+        Write-Host "Setup timed out after 90s (PID $($proc.Id))!" -ForegroundColor Red
+        Dump-Diagnostics -TargetDir $TargetDir -LogFile $LogFile
+        try { $proc.Kill($true) } catch { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+        throw "Setup timed out after 90s"
+    }
+    $proc.Refresh()
     if ($proc.ExitCode -ne 0) {
-        if (Test-Path -LiteralPath $LogFile) {
-            Write-Host "--- Setup Log Tail ---" -ForegroundColor Yellow
-            Get-Content -LiteralPath $LogFile -Tail 40
-        }
+        Dump-Diagnostics -TargetDir $TargetDir -LogFile $LogFile
         throw "Setup exited with code $($proc.ExitCode)"
     }
 }

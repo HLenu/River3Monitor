@@ -82,6 +82,7 @@ jobs:
           pwsh -File rust/packaging/build-release.ps1 -SkipBuild -Version $version
 
       - name: Verify V2->V3 Setup overwrite-upgrade E2E
+        timeout-minutes: 5
         shell: pwsh
         run: |
           $version = "3.0.0"

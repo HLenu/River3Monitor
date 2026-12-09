@@ -118,6 +118,31 @@ async fn start(path: &Path) -> Result<()> {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
+    // If another instance (e.g. just launched by Task Scheduler during `daemon install`)
+    // already holds the instance lock, wait up to 3s for its Named Pipe to become ready.
+    if InstanceGuard::is_instance_active(path) {
+        let ready = time::timeout(Duration::from_secs(3), async {
+            loop {
+                match ipc_call(path, IpcRequest::Ping).await {
+                    Ok(IpcPayload::Pong { pid, .. }) => return Ok(Some(pid)),
+                    Ok(_) => bail!("unexpected response to Ping"),
+                    Err(error)
+                        if unavailable(&error) && InstanceGuard::is_instance_active(path) =>
+                    {
+                        time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(error) if unavailable(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+        .await;
+        if let Ok(Ok(Some(pid))) = ready {
+            println!("Daemon already running  PID {pid}");
+            return Ok(());
+        }
+    }
+
     match running_call(path, IpcRequest::Ping).await? {
         Some(IpcPayload::Pong { pid, .. }) => {
             println!("Daemon already running  PID {pid}");

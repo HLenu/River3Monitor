@@ -99,11 +99,11 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#DesktopExe}"; Parameters: "
 
 [Run]
 ; Register/update Windows Task Scheduler autostart (non-fatal if host security policy restricts it)
-Filename: "{app}\{#CliExe}"; Parameters: "--config ""{app}\config.toml"" daemon install"; Flags: runhidden waituntilterminated; Tasks: autostart; StatusMsg: "正在注册后台监控计划任务…"
+Filename: "{app}\{#CliExe}"; Parameters: "--config ""{app}\config.toml"" daemon install"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; Tasks: autostart; StatusMsg: "正在注册后台监控计划任务…"
 ; Start detached headless background daemon immediately after install/upgrade
-Filename: "{app}\{#CliExe}"; Parameters: "--config ""{app}\config.toml"" daemon start"; Flags: runhidden waituntilterminated; StatusMsg: "正在启动后台守护进程 river3d…"
+Filename: "{app}\{#CliExe}"; Parameters: "--config ""{app}\config.toml"" daemon start"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; StatusMsg: "正在启动后台守护进程 river3d…"
 ; Optionally launch native Precision Instrument desktop GUI at wizard finish
-Filename: "{app}\{#DesktopExe}"; Parameters: "--config ""{app}\config.toml"""; Description: "立即打开 {#AppName} 桌面仪表盘"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#DesktopExe}"; Parameters: "--config ""{app}\config.toml"""; WorkingDir: "{app}"; Description: "立即打开 {#AppName} 桌面仪表盘"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{app}\{#CliExe}"; Parameters: "--config ""{app}\config.toml"" daemon uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "River3DaemonUninstall"
