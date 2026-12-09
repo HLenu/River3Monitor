@@ -1,0 +1,22 @@
+[package]
+name = "river3-notify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+river3-core.workspace = true
+river3-ipc.workspace = true
+river3-storage.workspace = true
+chrono.workspace = true
+lettre.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification.workspace = true

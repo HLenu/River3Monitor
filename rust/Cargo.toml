@@ -1,11 +1,79 @@
-[package]
-name = "river3-monitor"
-version = "0.1.0"
-edition = "2021"
-rust-version = "1.70"
+[workspace]
+resolver = "2"
+members = [
+    "crates/river3-core",
+    "crates/river3-protocol",
+    "crates/river3-ipc",
+    "crates/river3-storage",
+    "crates/river3-notify",
+    "crates/river3-transport",
+    "crates/river3-daemon",
+    "crates/river3-desktop",
+    "crates/river3-cli",
+]
 
-[dependencies]
+[workspace.package]
+version = "3.0.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+repository = "https://github.com/HLenu/River3Monitor"
+
+[workspace.dependencies]
+river3-core = { path = "crates/river3-core" }
+river3-protocol = { path = "crates/river3-protocol" }
+river3-ipc = { path = "crates/river3-ipc" }
+river3-storage = { path = "crates/river3-storage" }
+river3-notify = { path = "crates/river3-notify" }
+river3-transport = { path = "crates/river3-transport" }
+river3-daemon = { path = "crates/river3-daemon" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process", "signal"] }
+tokio-stream = "0.1"
+futures-util = "0.3"
+bytes = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "charset", "http2"] }
+rumqttc = { version = "0.24", default-features = false, features = ["use-rustls"] }
+axum = { version = "0.8", features = ["tokio", "http1", "json"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+toml = "0.8"
+toml_edit = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+aes = "0.8"
+cbc = "0.1"
+md-5 = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2.6"
+getrandom = "0.2"
+btleplug = "0.11"
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+tray-icon = "0.20"
+tauri-winrt-notification = "0.8"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+] }
 
 [profile.release]
+opt-level = "z"
 lto = "thin"
+codegen-units = 1
 strip = true
+panic = "abort"

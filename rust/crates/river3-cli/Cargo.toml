@@ -1,0 +1,25 @@
+[package]
+name = "river3-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "river3"
+path = "src/main.rs"
+
+[dependencies]
+river3-core.workspace = true
+river3-protocol.workspace = true
+river3-ipc.workspace = true
+river3-storage.workspace = true
+river3-notify.workspace = true
+river3-transport.workspace = true
+river3-daemon.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

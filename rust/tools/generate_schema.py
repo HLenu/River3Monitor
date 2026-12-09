@@ -51,4 +51,6 @@ for name, regexes in patterns.items():
     aliases = list(dict.fromkeys(k for pat in regexes for k in keys if re.search(pat, k, re.I)))
     out.append(f"        {q(name)} => &[{', '.join(map(q, aliases))}],")
 out += ["        _ => &[],", "    }", "}"]
-(root / "src/protocol/schema.rs").write_text("\n".join(out) + "\n", encoding="utf-8")
+target = root / "crates/river3-protocol/src/proto/schema.rs"
+target.parent.mkdir(parents=True, exist_ok=True)
+target.write_text("\n".join(out) + "\n", encoding="utf-8")
