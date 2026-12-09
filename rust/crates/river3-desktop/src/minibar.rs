@@ -1,12 +1,12 @@
 use eframe::egui::{
-    self, pos2, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind,
-    ViewportBuilder, ViewportCommand, ViewportId,
+    self, pos2, vec2, Align2, CornerRadius, Rect, Sense, Stroke, StrokeKind, ViewportBuilder,
+    ViewportCommand, ViewportId,
 };
 use river3_core::{grid::Grid, runtime::fmt_minutes};
 use river3_ipc::DaemonStatus;
 
 use crate::{
-    theme::Palette,
+    theme::{self, ThemePalette},
     widgets::{active_deadline, countdown, grid_color, value},
 };
 
@@ -18,7 +18,7 @@ pub struct MiniAction {
 
 pub fn show(
     ctx: &egui::Context,
-    palette: &Palette,
+    palette: &ThemePalette,
     status: Option<&DaemonStatus>,
     connected: bool,
     now: f64,
@@ -28,16 +28,22 @@ pub fn show(
         .with_title("River3Monitor V3 · 悬浮条")
         .with_decorations(false)
         .with_always_on_top()
-        .with_inner_size([290.0, 38.0])
+        .with_inner_size([310.0, 40.0])
         .with_resizable(false)
         .with_taskbar(false);
     let (grid, soc, watts, remain, deadline) =
         status.map_or((Grid::Unknown, None, None, None, None), |status| {
+            let snapshot = &status.primary;
+            let grid = if connected && !snapshot.offline {
+                snapshot.grid
+            } else {
+                Grid::Unknown
+            };
             (
-                status.primary.grid,
-                status.primary.soc,
-                status.primary.out_w,
-                status.primary.remain_min,
+                grid,
+                snapshot.soc,
+                snapshot.out_w,
+                snapshot.remain_min,
                 active_deadline(&status.shutdown, now),
             )
         });
@@ -50,57 +56,81 @@ pub fn show(
         }
         action.close = ctx.input(|input| input.viewport().close_requested());
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(palette.panel))
+            .frame(egui::Frame::new().fill(palette.bg_surface))
             .show(ctx, |ui| {
                 let (rect, response) =
                     ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
                 let paint = ui.painter();
                 paint.rect_stroke(
                     rect,
-                    CornerRadius::same(4),
-                    Stroke::new(1.0_f32, palette.border),
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0_f32, palette.border_hairline),
                     StrokeKind::Inside,
                 );
+
                 let y = rect.center().y;
                 let center = |x| pos2(rect.left() + x, y);
                 let dot = if deadline.is_some() {
-                    palette.red
-                } else if connected {
-                    grid_color(palette, grid)
+                    palette.accent_danger
                 } else {
-                    palette.text_muted
+                    grid_color(palette, grid)
                 };
-                paint.circle_filled(center(12.0), 3.5, dot);
+                if dot != palette.text_muted {
+                    if palette.is_dark {
+                        paint.circle_filled(center(14.0), 7.5, ThemePalette::with_alpha(dot, 0.14));
+                        paint.circle_filled(center(14.0), 5.2, ThemePalette::with_alpha(dot, 0.24));
+                    } else {
+                        paint.circle_filled(center(14.0), 7.0, palette.pill_bg(dot));
+                    }
+                }
+                paint.circle_filled(center(14.0), 3.5, dot);
                 paint.text(
-                    center(22.0),
+                    center(25.0),
                     Align2::LEFT_CENTER,
                     "RIVER 3",
-                    FontId::monospace(12.0),
+                    theme::heading_font(12.5),
                     palette.text_primary,
                 );
-                let reading = if connected {
-                    palette.text_primary
-                } else {
-                    palette.text_muted
-                };
-                draw_reading(paint, center(78.0), 41.0, &value(soc, 0, "%"), reading);
-                draw_reading(paint, center(125.0), 53.0, &value(watts, 0, " W"), reading);
-                draw_reading(
-                    paint,
-                    center(182.0),
-                    52.0,
-                    &fmt_minutes(remain),
-                    palette.text_secondary,
+                paint.line_segment(
+                    [center(79.0) - vec2(0.0, 8.0), center(79.0) + vec2(0.0, 8.0)],
+                    Stroke::new(1.0_f32, palette.border_hairline),
                 );
+
+                let soc_color = if soc.is_some_and(|soc| soc <= 20.0) {
+                    palette.semantic_text(palette.accent_danger)
+                } else {
+                    palette.semantic_text(palette.accent_ok)
+                };
+                let mut x = 89.0;
+                for (reading, color, min_width) in [
+                    (value(soc, 0, "%"), soc_color, 37.0),
+                    (
+                        value(watts, 0, " W"),
+                        palette.semantic_text(palette.accent_output),
+                        52.0,
+                    ),
+                    (fmt_minutes(remain), palette.text_secondary, 0.0),
+                ] {
+                    let galley = paint.layout_no_wrap(reading, theme::kpi_font(12.5), color);
+                    let size = galley.size();
+                    paint.galley(center(x) - vec2(0.0, size.y * 0.5), galley, color);
+                    x += size.x.max(min_width) + 4.0;
+                }
+
                 if let Some(deadline) = deadline {
-                    let pill = Rect::from_center_size(center(260.0), egui::vec2(47.0, 22.0));
-                    paint.rect_filled(pill, CornerRadius::same(4), palette.alert_btn_bg);
-                    paint.text(
-                        pill.center(),
-                        Align2::CENTER_CENTER,
+                    let label = paint.layout_no_wrap(
                         countdown(deadline, now),
-                        FontId::monospace(12.0),
-                        palette.alert_btn_fg,
+                        theme::kpi_font(12.0),
+                        palette.alert_btn_fg(),
+                    );
+                    let size = vec2((label.size().x + 14.0).max(49.0), 22.0);
+                    let pill =
+                        Rect::from_center_size(center(rect.width() - 8.0 - size.x * 0.5), size);
+                    paint.rect_filled(pill, CornerRadius::same(11), palette.alert_btn_bg());
+                    paint.galley(
+                        pill.center() - label.size() * 0.5,
+                        label,
+                        palette.alert_btn_fg(),
                     );
                 }
                 if response.drag_started_by(egui::PointerButton::Primary) {
@@ -120,21 +150,4 @@ pub fn show(
             });
         action
     })
-}
-
-fn draw_reading(
-    paint: &egui::Painter,
-    position: egui::Pos2,
-    width: f32,
-    text: &str,
-    color: Color32,
-) {
-    let clip = Rect::from_min_size(position - egui::vec2(0.0, 10.0), egui::vec2(width, 20.0));
-    paint.with_clip_rect(clip).text(
-        position,
-        Align2::LEFT_CENTER,
-        text,
-        FontId::monospace(12.0),
-        color,
-    );
 }

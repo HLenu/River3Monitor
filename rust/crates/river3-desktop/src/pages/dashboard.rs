@@ -1,42 +1,171 @@
-use eframe::egui::{self, Align, Layout, RichText, Stroke, Ui};
-use river3_core::{monitor::LiveSnapshot, runtime::fmt_minutes};
+use std::borrow::Cow;
+
+use eframe::egui::{self, vec2, Align, Layout, Ui};
+use river3_core::grid::Grid;
 
 use crate::{
-    theme::Palette,
-    widgets::{self, battery_bar_40, card, mono, value},
-    Desktop, Page, TREND_WINDOWS,
+    theme::{ThemePalette, BENTO_GAP},
+    widgets::{self, energy_flow, gauges, oscilloscope},
+    Desktop, TREND_WINDOWS,
 };
 
-use super::{event_table, heading, section};
+pub fn show(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette, now: f64) -> bool {
+    let gap = BENTO_GAP;
+    let avail_w = ui.available_width().max(640.0);
+    let avail_h = ui.available_height();
+    let usable_h = (avail_h - gap).max(560.0);
+    let top_h = (usable_h * 0.58).clamp(330.0, 440.0);
+    let bottom_h = (usable_h - top_h).clamp(224.0, 320.0);
 
-pub fn show(ui: &mut Ui, app: &mut Desktop, palette: &Palette, now: f64) {
-    ui.horizontal(|ui| {
-        heading(ui, "供电概览");
-        if let Some(status) = &app.status {
-            ui.label(RichText::new(&status.primary.device_name).color(palette.text_muted));
+    let top_left_w = ((avail_w - gap) * 0.44).floor();
+    let top_right_w = (avail_w - gap - top_left_w).max(200.0);
+    let bot_1_w = ((avail_w - gap * 2.0) * 0.28).floor();
+    let bot_2_w = ((avail_w - gap * 2.0) * 0.34).floor();
+    let bot_3_w = (avail_w - gap * 2.0 - bot_1_w - bot_2_w).max(200.0);
+
+    let primary = app.status.as_ref().map(|status| &status.primary);
+    let connected = app.connected;
+    let stale = !connected || !primary.is_some_and(|snapshot| snapshot.fresh && !snapshot.offline);
+    let live_in_w = primary.and_then(|snapshot| snapshot.in_w);
+    let live_out_w = primary.and_then(|snapshot| snapshot.out_w);
+    let updated = match primary {
+        Some(snapshot) if !snapshot.updated_local.is_empty() => {
+            Cow::Borrowed(snapshot.updated_local.as_str())
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("刷新").clicked() {
-                app.refresh_dashboard();
-            }
-            if ui.button("历史分析 ↗").clicked() {
-                app.navigate(Page::History);
-            }
-        });
+        Some(snapshot) if snapshot.sample_at_ms.is_some() && snapshot.ts_epoch <= now => {
+            Cow::Owned(widgets::local_time(snapshot.ts_epoch, "%H:%M:%S"))
+        }
+        _ => Cow::Borrowed("—"),
+    };
+    let (slots, uptime) = app.uptime.as_ref().map_or((&[][..], None), |result| {
+        (result.uptime_slots.as_slice(), result.uptime_pct)
     });
-    if let Some(status) = &app.status {
-        widgets::status_strip(ui, palette, status, app.connected, now);
-        hero(
-            ui,
-            palette,
-            &status.primary,
-            !app.connected || status.primary.offline,
-        );
-        if !status.extras.is_empty() {
+
+    let mut start_daemon_clicked = false;
+    let card_spacing = ui.spacing().item_spacing.y;
+    let dashboard = ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+
+        let top_row = ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.spacing_mut().item_spacing.y = card_spacing;
+            let energy_card = ui.allocate_ui_with_layout(
+                vec2(top_left_w, top_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(top_left_w);
+                    energy_flow::show_energy_flow_card(
+                        ui,
+                        palette,
+                        primary,
+                        connected,
+                        top_h,
+                        || {
+                            start_daemon_clicked = true;
+                        },
+                    )
+                },
+            );
+            let trend_card = ui.allocate_ui_with_layout(
+                vec2(top_right_w, top_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(top_right_w);
+                    oscilloscope::show_oscilloscope_card(
+                        ui,
+                        palette,
+                        &app.trend_points,
+                        &mut app.trend_selected,
+                        app.trend_window,
+                        &TREND_WINDOWS,
+                        stale,
+                        live_in_w,
+                        live_out_w,
+                        &updated,
+                        top_h,
+                    )
+                },
+            );
+            (energy_card.inner, trend_card.inner)
+        });
+
+        ui.add_space(gap);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.spacing_mut().item_spacing.y = card_spacing;
+            ui.allocate_ui_with_layout(
+                vec2(bot_1_w, bottom_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(bot_1_w);
+                    let rated_w = rated_output_watts(primary, app.config.monitor.capacity_wh);
+                    gauges::show_system_metrics_card(
+                        ui, palette, primary, rated_w, connected, bottom_h,
+                    );
+                },
+            );
+            ui.allocate_ui_with_layout(
+                vec2(bot_2_w, bottom_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(bot_2_w);
+                    let frame = widgets::card(palette);
+                    let inner = vec2(bot_2_w, bottom_h) - frame.total_margin().sum();
+                    frame.show(ui, |ui| {
+                        ui.set_width(inner.x);
+                        ui.set_height(inner.y);
+                        let bar_h = (bottom_h * 0.19).clamp(42.0, 54.0);
+                        widgets::uptime_timeline_bar(
+                            ui,
+                            palette,
+                            Some("近 24 小时供电时间线"),
+                            slots,
+                            uptime,
+                            bar_h,
+                            true,
+                        );
+                    });
+                },
+            );
+            ui.allocate_ui_with_layout(
+                vec2(bot_3_w, bottom_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(bot_3_w);
+                    let frame = widgets::card(palette);
+                    let inner = vec2(bot_3_w, bottom_h) - frame.total_margin().sum();
+                    frame.show(ui, |ui| {
+                        ui.set_width(inner.x);
+                        ui.set_height(inner.y);
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.label(widgets::heading("最近事件", 15.0, palette.text_primary));
+                        egui::ScrollArea::vertical()
+                            .id_salt("dash-recent-events")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                widgets::event_table(
+                                    ui,
+                                    palette,
+                                    "dash-events-tbl",
+                                    app.events.iter().take(12),
+                                );
+                            });
+                    });
+                },
+            );
+        });
+
+        if let Some(status) = app
+            .status
+            .as_ref()
+            .filter(|status| !status.extras.is_empty())
+        {
+            ui.add_space(gap);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
                 for device in &status.extras {
-                    let grid = if device.offline || !app.connected {
-                        river3_core::grid::Grid::Unknown
+                    let grid = if device.offline || !connected {
+                        Grid::Unknown
                     } else {
                         device.grid
                     };
@@ -44,166 +173,48 @@ pub fn show(ui: &mut Ui, app: &mut Desktop, palette: &Palette, now: f64) {
                         "{} · {} · {}",
                         device.device_name,
                         grid.zh_text(),
-                        value(device.soc, 0, "%")
+                        widgets::value(device.soc, 0, "%"),
                     );
-                    widgets::badge(ui, palette, &text, widgets::grid_color(palette, grid));
+                    widgets::semantic_pill(
+                        ui,
+                        palette,
+                        &text,
+                        widgets::grid_color(palette, grid),
+                        true,
+                    );
                 }
             });
         }
-    } else {
-        section(ui, palette, "实时遥测", |ui| {
-            ui.label(RichText::new("等待后台守护提供采样").color(palette.text_muted));
-            if ui.button("启动后台守护").clicked() {
-                app.start_daemon();
-            }
-        });
-    }
+        top_row.inner
+    });
 
-    card(palette).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("功率趋势").size(16.0).strong());
-            let stale = !app.connected
-                || app
-                    .status
-                    .as_ref()
-                    .is_some_and(|s| s.primary.offline || !s.primary.fresh);
-            if stale {
-                widgets::badge(ui, palette, "数据未更新", palette.amber);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for (index, (label, _)) in TREND_WINDOWS.iter().enumerate().rev() {
-                    if ui
-                        .selectable_label(app.trend_window == index, *label)
-                        .clicked()
-                    {
-                        app.set_trend_window(index);
-                    }
-                }
-            });
-        });
-        let stale = !app.connected
-            || app
-                .status
-                .as_ref()
-                .is_some_and(|s| s.primary.offline || !s.primary.fresh);
-        let updated = app
-            .status
-            .as_ref()
-            .map(|s| s.primary.updated_local.as_str())
-            .filter(|text| !text.is_empty())
-            .unwrap_or("—");
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("↓ 输入 · W").color(palette.blue));
-            ui.label(RichText::new("↑ 输出 · W").color(palette.green));
-        });
-        widgets::power_trend_chart(
-            ui,
-            palette,
-            &app.trend_points,
-            &mut app.trend_selected,
-            stale,
-            updated,
-        );
-    });
-    section(ui, palette, "近 24 小时供电时间线", |ui| {
-        let (slots, uptime) = app.uptime.as_ref().map_or((&[][..], None), |result| {
-            (result.uptime_slots.as_slice(), result.uptime_pct)
-        });
-        widgets::uptime_timeline_bar(ui, palette, slots, uptime);
-    });
-    section(ui, palette, "最近事件", |ui| {
-        event_table(ui, palette, app.events.iter().take(6));
-    });
+    let (animating, next_window) = dashboard.inner;
+    if let Some(index) = next_window {
+        app.set_trend_window(index);
+    }
+    if start_daemon_clicked {
+        app.start_daemon();
+    }
+    animating
 }
 
-fn hero(ui: &mut Ui, palette: &Palette, snapshot: &LiveSnapshot, offline: bool) {
-    card(palette).show(ui, |ui| {
-        let gap = 16.0;
-        let width = (ui.available_width() - gap * 2.0 - 1.0).max(0.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            let a = ui.allocate_ui_with_layout(
-                egui::vec2(width * 0.60, 151.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_width(width * 0.60);
-                    ui.label(RichText::new("电池电量").color(palette.text_secondary));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(mono(
-                            value(snapshot.soc, 0, "%"),
-                            48.0,
-                            if offline {
-                                palette.text_muted
-                            } else {
-                                palette.text_primary
-                            },
-                        ));
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new("预计续航")
-                                    .size(12.0)
-                                    .color(palette.text_muted),
-                            );
-                            let remain = if snapshot.remain_text.is_empty() {
-                                fmt_minutes(snapshot.remain_min)
-                            } else {
-                                snapshot.remain_text.clone()
-                            };
-                            ui.label(mono(remain, 25.0, palette.text_secondary));
-                        });
-                    });
-                    battery_bar_40(ui, palette, snapshot.soc, offline);
-                },
-            );
-            let (divider, _) = ui.allocate_exact_size(
-                egui::vec2(1.0, a.response.rect.height()),
-                egui::Sense::hover(),
-            );
-            ui.painter().vline(
-                divider.center().x,
-                divider.y_range(),
-                Stroke::new(1.0_f32, palette.divider),
-            );
-            ui.allocate_ui_with_layout(
-                egui::vec2(width * 0.40, 151.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_width(width * 0.40);
-                    ui.horizontal(|ui| {
-                        for (label, watts, color) in [
-                            ("↓ 输入功率", snapshot.in_w, palette.blue),
-                            ("↑ 输出功率", snapshot.out_w, palette.green),
-                        ] {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(label).color(color));
-                                ui.label(mono(
-                                    value(watts, 0, " W"),
-                                    29.0,
-                                    if offline { palette.text_muted } else { color },
-                                ));
-                            });
-                        }
-                    });
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(mono(
-                            value(snapshot.voltage, 1, " V"),
-                            12.0,
-                            palette.text_secondary,
-                        ));
-                        ui.label(mono(
-                            format!("PV {}", value(snapshot.pv_w, 0, " W")),
-                            12.0,
-                            palette.amber,
-                        ));
-                        ui.label(mono(
-                            value(snapshot.temp_c, 1, " °C"),
-                            12.0,
-                            palette.text_secondary,
-                        ));
-                    });
-                },
-            );
-        });
-    });
+fn rated_output_watts(
+    primary: Option<&river3_core::monitor::LiveSnapshot>,
+    capacity_wh: f64,
+) -> f64 {
+    if let Some(snapshot) = primary {
+        let id = snapshot.device_id.trim();
+        let name = snapshot.device_name.to_ascii_lowercase();
+        if id.starts_with("R651") || name.contains("plus") || name.contains("max") {
+            return 600.0;
+        }
+        if id.starts_with("R631") {
+            return 300.0;
+        }
+    }
+    if capacity_wh > 0.0 && capacity_wh < 260.0 {
+        300.0
+    } else {
+        600.0
+    }
 }

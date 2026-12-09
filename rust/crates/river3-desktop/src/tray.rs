@@ -37,14 +37,14 @@ impl Indicator {
 
     fn color(&self) -> [u8; 4] {
         if self.shutdown {
-            [255, 59, 92, 255]
+            [239, 68, 68, 255]
         } else if !self.connected {
-            [130, 130, 142, 255]
+            [82, 82, 91, 255]
         } else {
             match self.grid {
-                Grid::Online => [83, 205, 162, 255],
-                Grid::Offline => [255, 145, 166, 255],
-                Grid::Unknown => [130, 130, 142, 255],
+                Grid::Online => [16, 185, 129, 255],
+                Grid::Offline => [239, 68, 68, 255],
+                Grid::Unknown => [82, 82, 91, 255],
             }
         }
     }
@@ -70,14 +70,14 @@ pub fn render_tray_icon_rgba(
                 color
             } else if (10..22).contains(&y) && (5..25).contains(&x) {
                 if x == 5 || x == 24 || y == 10 || y == 21 {
-                    [74, 75, 84, 255]
+                    [34, 38, 46, 255]
                 } else if x - 6 < i32::from(indicator.fill) {
                     color
                 } else {
-                    [42, 43, 49, 255]
+                    [26, 29, 36, 255]
                 }
             } else {
-                [17, 17, 19, 255]
+                [17, 19, 23, 255]
             };
             rgba.extend(pixel);
         }

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod icons;
 mod ipc_client;
 mod minibar;
 mod pages;
@@ -14,7 +15,10 @@ use std::{
 };
 
 use clap::Parser;
-use eframe::egui::{self, Align, Layout, RichText, Stroke, ViewportCommand};
+use eframe::egui::{
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Layout, Margin, Rect,
+    ResizeDirection, RichText, Sense, Stroke, StrokeKind, UiBuilder, ViewportCommand,
+};
 use river3_core::grid::Grid;
 use river3_ipc::{
     BleDeviceInfo, DaemonStatus, DoctorReport, EventRecord, HistoryPoint, HistoryResponse,
@@ -22,9 +26,10 @@ use river3_ipc::{
 };
 use river3_storage::Config;
 
+use icons::Icon;
 use ipc_client::{CommandResult, IpcClient, Purpose, LOG_LIMIT};
 use pages::settings::BleSort;
-use theme::{Palette, ThemeMode};
+use theme::{ThemeMode, ThemePalette, CANVAS_PADDING, TOPBAR_HEIGHT};
 use tray::{TrayAction, TrayController};
 
 const TITLE: &str = "River3Monitor V3";
@@ -33,6 +38,7 @@ const HISTORY_WINDOWS: [(&str, f64); 4] =
     [("6h", 6.0), ("12h", 12.0), ("24h", 24.0), ("7d", 168.0)];
 const EVENT_LIMIT: usize = 500;
 const AUDIT_LIMIT: usize = 100;
+const RESIZE_BORDER: f32 = 5.0;
 
 #[derive(Parser)]
 #[command(name = "river3-desktop", version, about = "River3Monitor V3 桌面仪表")]
@@ -64,8 +70,9 @@ fn main() -> eframe::Result<()> {
     let path = config_path(args.config);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1140.0, 760.0])
-            .with_min_inner_size([980.0, 660.0])
+            .with_decorations(false)
+            .with_inner_size([1240.0, 780.0])
+            .with_min_inner_size([1000.0, 660.0])
             .with_visible(!args.minimized)
             .with_icon(egui::IconData {
                 rgba: tray::render_tray_icon_rgba(None, Grid::Unknown, false, false),
@@ -113,13 +120,15 @@ enum Page {
 }
 
 impl Page {
-    fn nav(self) -> (&'static str, &'static str) {
+    const PRIMARY_NAV: [Self; 4] = [Self::Dashboard, Self::History, Self::Power, Self::Notify];
+
+    fn label(self) -> &'static str {
         match self {
-            Self::Dashboard => ("▤", "实时状态"),
-            Self::History => ("⌁", "历史分析"),
-            Self::Power => ("ϟ", "电源保护"),
-            Self::Notify => ("◉", "通知告警"),
-            Self::Settings => ("⚙", "设置与工具"),
+            Self::Dashboard => "实时状态",
+            Self::History => "历史分析",
+            Self::Power => "电源保护",
+            Self::Notify => "通知告警",
+            Self::Settings => "设置与工具",
         }
     }
 }
@@ -141,7 +150,6 @@ struct Desktop {
     force_exit: bool,
     mini_visible: bool,
     mini_overridden: bool,
-    collapsed: bool,
     dark: bool,
     page: Page,
     connected: bool,
@@ -184,16 +192,11 @@ struct Desktop {
 
 impl Desktop {
     fn new(ctx: &egui::Context, path: PathBuf, minimized: bool, minibar: bool) -> Self {
-        theme::install_system_fonts(ctx);
+        theme::install_fonts(ctx);
+        icons::install(ctx);
         let dark = ThemeMode::Auto.is_dark(ctx);
-        theme::apply_theme(
-            ctx,
-            if dark {
-                &Palette::DARK
-            } else {
-                &Palette::LIGHT
-            },
-        );
+        theme::apply_theme(ctx, ThemePalette::for_mode(dark));
+
         let (tray, message) = match TrayController::new(ctx) {
             Ok(tray) => (Some(tray), None),
             Err(error) => (None, Some((true, error))),
@@ -215,7 +218,6 @@ impl Desktop {
             was_minimized: minimized,
             mini_visible: minibar,
             mini_overridden: minibar,
-            collapsed: false,
             page: Page::Dashboard,
             connected: false,
             status: None,
@@ -298,15 +300,6 @@ impl Desktop {
             },
             quiet,
         );
-    }
-
-    fn refresh_dashboard(&mut self) {
-        if self.connected {
-            self.query(Purpose::Refresh, IpcRequest::GetStatus, false);
-        }
-        self.refresh_trend(false);
-        self.refresh_uptime(false, epoch_now());
-        self.refresh_events(false);
     }
 
     fn refresh_trend(&mut self, quiet: bool) {
@@ -432,18 +425,34 @@ impl Desktop {
     }
 
     fn save_button(&mut self, ui: &mut egui::Ui) {
+        let palette = ThemePalette::for_mode(self.dark);
         let label = if self.file_pending {
             "正在处理…"
         } else {
             "保存并重载"
         };
-        if ui
-            .add_enabled(
-                self.config_ready && !self.file_pending,
-                egui::Button::new(label),
-            )
-            .clicked()
-        {
+        let enabled = self.config_ready && !self.file_pending;
+        let fill = if enabled {
+            palette.pill_bg(palette.accent_ok)
+        } else {
+            palette.bg_elevated
+        };
+        let stroke = if enabled {
+            palette.pill_border(palette.accent_ok)
+        } else {
+            palette.border_hairline
+        };
+        let fg = if enabled {
+            palette.pill_fg(palette.accent_ok)
+        } else {
+            palette.text_muted
+        };
+        let button = egui::Button::new(theme::heading_text(label, 13.0, fg))
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, stroke))
+            .corner_radius(CornerRadius::same(7))
+            .min_size(vec2(96.0, 30.0));
+        if ui.add_enabled(enabled, button).clicked() {
             match self.client.save(self.config.clone()) {
                 Ok(()) => self.file_pending = true,
                 Err(error) => self.tell(Err(error)),
@@ -806,102 +815,446 @@ impl Desktop {
         }
     }
 
-    fn sidebar(&mut self, ctx: &egui::Context, palette: &Palette) {
-        let width = if self.collapsed { 52.0 } else { 192.0 };
-        egui::SidePanel::left("navigation")
-            .exact_width(width)
+    fn brand_identity(&self) -> (String, String, Color32) {
+        let palette = ThemePalette::for_mode(self.dark);
+        let name = self
+            .status
+            .as_ref()
+            .map(|s| s.primary.device_name.trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("RIVER 3")
+            .to_string();
+        let sn = self
+            .status
+            .as_ref()
+            .map(|s| s.primary.device_id.trim())
+            .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case(&name))
+            .or_else(|| {
+                let configured = self.config.ecoflow.device_sn.trim();
+                (!configured.is_empty()).then_some(configured)
+            })
+            .unwrap_or("等待设备连接")
+            .to_string();
+        let dot_color = if !self.connected {
+            palette.accent_warn
+        } else if let Some(status) = &self.status {
+            if status.primary.offline || status.primary.grid == Grid::Offline {
+                palette.accent_danger
+            } else {
+                palette.accent_ok
+            }
+        } else {
+            palette.accent_ok
+        };
+        (name, sn, dot_color)
+    }
+
+    fn topbar(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let (device_name, device_sn, dot_color) = self.brand_identity();
+        let daemon_tooltip = self
+            .status
+            .as_ref()
+            .filter(|_| self.connected)
+            .map(|s| {
+                format!(
+                    "守护 v{} · PID {} · 运行 {}s",
+                    s.version, s.pid, s.uptime_secs
+                )
+            })
+            .unwrap_or_else(|| "后台守护未连接".into());
+
+        egui::TopBottomPanel::top("integrated_topbar")
+            .exact_height(TOPBAR_HEIGHT)
             .resizable(false)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(palette.panel)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .inner_margin(egui::Margin::symmetric(9, 12)),
+                    .fill(palette.bg_surface)
+                    .inner_margin(Margin::ZERO),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if !self.collapsed {
-                        ui.label(widgets::mono("RIVER 3", 18.0, palette.text_primary).strong());
+                let bar_rect = ui.max_rect();
+                let painter = ui.painter();
+
+                // Bottom 1px hairline border across full titlebar width.
+                painter.hline(
+                    bar_rect.x_range(),
+                    bar_rect.bottom() - 0.5,
+                    Stroke::new(1.0_f32, palette.border_hairline),
+                );
+
+                // --- 1. Right utility & window control strip (measured first to prevent overlap) ---
+                let right_w = 268.0_f32.min((bar_rect.width() * 0.42).max(200.0));
+                let right_rect = Rect::from_min_max(
+                    pos2(bar_rect.right() - right_w - 10.0, bar_rect.top()),
+                    pos2(bar_rect.right() - 10.0, bar_rect.bottom()),
+                );
+
+                // --- 2. Centered recessed capsule segmented navigation (constrained inside free span) ---
+                let brand_min_right = bar_rect.left() + 178.0;
+                let max_nav_w = (right_rect.left() - brand_min_right - 16.0).max(220.0);
+                let pill_w = 348.0_f32.min(max_nav_w);
+                let pill_h = 32.0;
+                let half = pill_w * 0.5;
+                let min_cx = brand_min_right + 8.0 + half;
+                let max_cx = (right_rect.left() - 8.0 - half).max(min_cx);
+                let nav_cx = bar_rect.center().x.clamp(min_cx, max_cx);
+                let nav_rect =
+                    Rect::from_center_size(pos2(nav_cx, bar_rect.center().y), vec2(pill_w, pill_h));
+
+                // --- 3. Titlebar-wide background drag / double-click handler (behind interactive controls) ---
+                let drag_area = Rect::from_min_max(
+                    pos2(
+                        bar_rect.left() + RESIZE_BORDER,
+                        bar_rect.top() + RESIZE_BORDER,
+                    ),
+                    pos2(
+                        (bar_rect.right() - RESIZE_BORDER).max(bar_rect.left() + RESIZE_BORDER),
+                        bar_rect.bottom(),
+                    ),
+                );
+                if drag_area.width() > 4.0 && drag_area.height() > 4.0 {
+                    let bg_resp = ui.interact(
+                        drag_area,
+                        ui.id().with("titlebar-bg-drag"),
+                        Sense::click_and_drag(),
+                    );
+                    if bg_resp.drag_started_by(egui::PointerButton::Primary) {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button(if self.collapsed { "›" } else { "‹" })
-                            .on_hover_text(if self.collapsed {
-                                "展开导航"
-                            } else {
-                                "收起导航"
-                            })
-                            .clicked()
-                        {
-                            self.collapsed = !self.collapsed;
-                        }
-                    });
-                });
-                ui.add_space(14.0);
-                for page in [Page::Dashboard, Page::History, Page::Power, Page::Notify] {
-                    self.nav_button(ui, page, palette);
+                    if bg_resp.double_clicked() {
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+                    }
                 }
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    let (text, color) = if self.connected {
-                        ("● 守护在线", palette.green)
-                    } else {
-                        ("● 守护离线", palette.amber)
-                    };
-                    ui.label(
-                        RichText::new(if self.collapsed { "●" } else { text })
-                            .size(12.0)
-                            .color(color),
-                    )
-                    .on_hover_text(text);
-                    let (mode, short) = if self.dark {
-                        ("浅色", "☼")
-                    } else {
-                        ("深色", "☾")
-                    };
-                    if ui
-                        .small_button(if self.collapsed { short } else { mode })
-                        .on_hover_text(mode)
-                        .clicked()
-                    {
-                        self.config.ui.theme = if self.dark { "light" } else { "dark" }.into();
+
+                // --- Paint Left Brand: Breathing status dot (crisp non-glowing in light mode) + bold RIVER 3 + monospace SN ---
+                let dot_center = pos2(bar_rect.left() + 26.0, bar_rect.center().y);
+                if palette.is_dark {
+                    let pulse =
+                        ((ui.input(|i| i.time) * 2.2).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
+                    painter.circle_filled(
+                        dot_center,
+                        9.5 + 1.5 * pulse,
+                        ThemePalette::with_alpha(dot_color, 0.14 + 0.14 * pulse),
+                    );
+                    painter.circle_filled(
+                        dot_center,
+                        6.2,
+                        ThemePalette::with_alpha(dot_color, 0.30),
+                    );
+                } else {
+                    painter.circle_filled(dot_center, 7.5, palette.pill_bg(dot_color));
+                }
+                painter.circle_filled(dot_center, 4.0, dot_color);
+
+                let text_x = dot_center.x + 16.0;
+                let text_clip = Rect::from_min_max(
+                    pos2(text_x, bar_rect.top() + 2.0),
+                    pos2(
+                        (nav_rect.left() - 12.0).max(text_x + 40.0),
+                        bar_rect.bottom() - 2.0,
+                    ),
+                );
+                let brand_painter = painter.with_clip_rect(text_clip);
+                brand_painter.text(
+                    pos2(text_x, bar_rect.center().y - 7.5),
+                    Align2::LEFT_CENTER,
+                    &device_name,
+                    theme::heading_font(14.5),
+                    palette.text_primary,
+                );
+                brand_painter.text(
+                    pos2(text_x, bar_rect.center().y + 8.5),
+                    Align2::LEFT_CENTER,
+                    &device_sn,
+                    theme::mono_font(10.5),
+                    palette.text_muted,
+                );
+
+                // --- Paint & Handle Center Capsule Segmented Navigation ---
+                painter.rect(
+                    nav_rect,
+                    CornerRadius::same(16),
+                    palette.recessed_track(),
+                    Stroke::new(1.0_f32, palette.border_hairline),
+                    StrokeKind::Inside,
+                );
+                let inner_nav = nav_rect.shrink2(vec2(4.0, 3.0));
+                let item_w = inner_nav.width() / Page::PRIMARY_NAV.len() as f32;
+                let mut clicked_page = None;
+                for (idx, page) in Page::PRIMARY_NAV.into_iter().enumerate() {
+                    let item_rect = Rect::from_min_size(
+                        pos2(inner_nav.left() + idx as f32 * item_w, inner_nav.top()),
+                        vec2(item_w, inner_nav.height()),
+                    );
+                    let resp =
+                        ui.interact(item_rect, ui.id().with(("top-nav", idx)), Sense::click());
+                    let active = self.page == page;
+                    let hovered = resp.hovered();
+                    if active {
+                        painter.rect(
+                            item_rect,
+                            CornerRadius::same(13),
+                            palette.nav_active_bg(),
+                            Stroke::new(1.0_f32, palette.nav_active_border()),
+                            StrokeKind::Inside,
+                        );
+                    } else if hovered {
+                        painter.rect_filled(
+                            item_rect,
+                            CornerRadius::same(13),
+                            ThemePalette::with_alpha(palette.bg_hover, 0.55),
+                        );
                     }
-                    ui.separator();
-                    self.nav_button(ui, Page::Settings, palette);
-                });
+
+                    let font = if active {
+                        theme::heading_font(12.5)
+                    } else {
+                        theme::body_font(12.5)
+                    };
+                    let fg = if active || hovered {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    };
+                    let galley = painter.layout_no_wrap(page.label().to_string(), font, fg);
+                    if active {
+                        let dot_r = 2.8;
+                        let gap = 6.0;
+                        let total_w = dot_r * 2.0 + gap + galley.size().x;
+                        let start_x = item_rect.center().x - total_w * 0.5;
+                        painter.circle_filled(
+                            pos2(start_x + dot_r, item_rect.center().y),
+                            dot_r,
+                            palette.accent_ok,
+                        );
+                        painter.galley(
+                            pos2(
+                                start_x + dot_r * 2.0 + gap,
+                                item_rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            fg,
+                        );
+                    } else {
+                        painter.galley(
+                            pos2(
+                                item_rect.center().x - galley.size().x * 0.5,
+                                item_rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            fg,
+                        );
+                    }
+                    if resp.clicked() {
+                        clicked_page = Some(page);
+                    }
+                }
+                if let Some(page) = clicked_page {
+                    self.navigate(page);
+                }
+
+                // --- Right Utility Strip: Daemon Pill + Settings + Theme + Window Controls ---
+                ui.allocate_new_ui(
+                    UiBuilder::new()
+                        .max_rect(right_rect)
+                        .layout(Layout::right_to_left(Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+
+                        // Close button
+                        if icons::icon_button(
+                            ui,
+                            Icon::Close,
+                            14.0,
+                            28.0,
+                            palette.text_secondary,
+                            false,
+                            Color32::TRANSPARENT,
+                            palette.accent_danger,
+                            Color32::WHITE,
+                            None,
+                            if self.config.ui.close_to_tray && self.tray.is_some() {
+                                "最小化到托盘"
+                            } else {
+                                "关闭窗口"
+                            },
+                        )
+                        .clicked()
+                        {
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
+
+                        // Maximize / Restore button
+                        let (max_icon, max_tip) = if is_maximized {
+                            (Icon::Restore, "还原窗口")
+                        } else {
+                            (Icon::Square, "最大化窗口")
+                        };
+                        if icons::icon_button(
+                            ui,
+                            max_icon,
+                            13.0,
+                            28.0,
+                            palette.text_secondary,
+                            false,
+                            Color32::TRANSPARENT,
+                            palette.bg_hover,
+                            palette.text_primary,
+                            None,
+                            max_tip,
+                        )
+                        .clicked()
+                        {
+                            ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+                        }
+
+                        // Minimize button
+                        if icons::icon_button(
+                            ui,
+                            Icon::Minus,
+                            14.0,
+                            28.0,
+                            palette.text_secondary,
+                            false,
+                            Color32::TRANSPARENT,
+                            palette.bg_hover,
+                            palette.text_primary,
+                            None,
+                            "最小化",
+                        )
+                        .clicked()
+                        {
+                            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                        }
+
+                        // Hairline divider between utility icons & window controls
+                        let (sep, _) = ui.allocate_exact_size(vec2(6.0, 16.0), Sense::hover());
+                        ui.painter().vline(
+                            sep.center().x,
+                            sep.y_range(),
+                            Stroke::new(1.0_f32, palette.border_hairline),
+                        );
+
+                        // Theme toggle button (Sun in dark mode, Moon in light mode)
+                        let (theme_icon, theme_tip) = if self.dark {
+                            (Icon::Sun, "切换至浅色主题")
+                        } else {
+                            (Icon::Moon, "切换至深色主题")
+                        };
+                        if icons::icon_button(
+                            ui,
+                            theme_icon,
+                            16.0,
+                            30.0,
+                            palette.text_secondary,
+                            false,
+                            Color32::TRANSPARENT,
+                            palette.bg_elevated,
+                            palette.text_primary,
+                            Some(palette.border_hairline),
+                            theme_tip,
+                        )
+                        .clicked()
+                        {
+                            self.config.ui.theme = if self.dark { "light" } else { "dark" }.into();
+                        }
+
+                        // Settings icon button (toggles Settings page)
+                        let settings_active = self.page == Page::Settings;
+                        if icons::icon_button(
+                            ui,
+                            Icon::Settings,
+                            16.0,
+                            30.0,
+                            palette.text_secondary,
+                            settings_active,
+                            palette.bg_elevated,
+                            palette.bg_elevated,
+                            palette.text_primary,
+                            Some(palette.border_hairline),
+                            "设置与工具",
+                        )
+                        .clicked()
+                        {
+                            self.navigate(Page::Settings);
+                        }
+
+                        ui.add_space(4.0);
+
+                        // Daemon status pill ("守护在线" / "守护离线")
+                        let (status_text, status_accent) = if self.connected {
+                            ("守护在线", palette.accent_ok)
+                        } else {
+                            ("守护离线", palette.accent_warn)
+                        };
+                        ui.scope(|ui| {
+                            widgets::semantic_pill(ui, palette, status_text, status_accent, true);
+                        })
+                        .response
+                        .on_hover_text(daemon_tooltip);
+                    },
+                );
             });
     }
 
-    fn nav_button(&mut self, ui: &mut egui::Ui, page: Page, palette: &Palette) {
-        let (symbol, label) = page.nav();
-        let text = if self.collapsed {
-            symbol.into()
-        } else {
-            format!("{symbol}   {label}")
+    fn handle_frameless_resize(&self, ctx: &egui::Context, palette: &ThemePalette) {
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if is_maximized {
+            return;
+        }
+        let screen = ctx.screen_rect();
+
+        // Crisp 1px outer border around frameless window.
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("window-outer-border"),
+        ))
+        .rect_stroke(
+            screen,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, palette.border_hairline),
+            StrokeKind::Inside,
+        );
+
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
         };
-        let selected = self.page == page;
-        let color = if selected {
-            palette.blue
-        } else {
-            palette.text_secondary
+        let left = pos.x <= screen.left() + RESIZE_BORDER;
+        let right = pos.x >= screen.right() - RESIZE_BORDER;
+        let top = pos.y <= screen.top() + RESIZE_BORDER;
+        let bottom = pos.y >= screen.bottom() - RESIZE_BORDER;
+
+        let dir = match (left, right, top, bottom) {
+            (true, _, true, _) => Some((ResizeDirection::NorthWest, CursorIcon::ResizeNwSe)),
+            (_, true, true, _) => Some((ResizeDirection::NorthEast, CursorIcon::ResizeNeSw)),
+            (true, _, _, true) => Some((ResizeDirection::SouthWest, CursorIcon::ResizeNeSw)),
+            (_, true, _, true) => Some((ResizeDirection::SouthEast, CursorIcon::ResizeNwSe)),
+            (true, _, _, _) => Some((ResizeDirection::West, CursorIcon::ResizeHorizontal)),
+            (_, true, _, _) => Some((ResizeDirection::East, CursorIcon::ResizeHorizontal)),
+            (_, _, true, _) => Some((ResizeDirection::North, CursorIcon::ResizeVertical)),
+            (_, _, _, true) => Some((ResizeDirection::South, CursorIcon::ResizeVertical)),
+            _ => None,
         };
-        let button = egui::Button::new(RichText::new(text).color(color))
-            .selected(selected)
-            .frame(selected);
-        if ui
-            .add_sized([ui.available_width(), 34.0], button)
-            .on_hover_text(label)
-            .clicked()
-        {
-            self.navigate(page);
+
+        if let Some((resize_dir, cursor)) = dir {
+            ctx.set_cursor_icon(cursor);
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(ViewportCommand::BeginResize(resize_dir));
+            }
         }
     }
 
-    fn content(&mut self, ctx: &egui::Context, palette: &Palette, now: f64) {
-        self.sidebar(ctx, palette);
+    fn content(&mut self, ctx: &egui::Context, palette: &ThemePalette, now: f64) -> bool {
+        self.topbar(ctx, palette);
+        let mut animating = false;
+
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(palette.canvas)
-                    .inner_margin(egui::Margin::same(18)),
+                    .fill(palette.bg_canvas)
+                    .inner_margin(Margin::same(CANVAS_PADDING)),
             )
             .show(ctx, |ui| {
                 let cancel = self.status.as_ref().is_some_and(|status| {
@@ -916,44 +1269,116 @@ impl Desktop {
                 if cancel {
                     self.cancel_shutdown(now);
                 }
+
                 if let Some(error) = &self.config_error {
-                    ui.label(RichText::new(error).color(palette.red));
+                    egui::Frame::new()
+                        .fill(palette.pill_bg(palette.accent_danger))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            palette.pill_border(palette.accent_danger),
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(icons::icon_16(Icon::AlertTriangle, palette.accent_danger));
+                                ui.label(
+                                    RichText::new(error)
+                                        .color(palette.pill_fg(palette.accent_danger)),
+                                );
+                            });
+                        });
+                    ui.add_space(8.0);
                 }
+
                 if !self.secret_warnings.is_empty() {
-                    ui.collapsing(
-                        RichText::new("配置凭据读取警告").color(palette.amber),
-                        |ui| {
-                            for warning in &self.secret_warnings {
-                                ui.label(warning);
-                            }
-                        },
-                    );
+                    egui::Frame::new()
+                        .fill(palette.pill_bg(palette.accent_warn))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            palette.pill_border(palette.accent_warn),
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.collapsing(
+                                theme::heading_text(
+                                    "配置凭据读取警告",
+                                    13.0,
+                                    palette.pill_fg(palette.accent_warn),
+                                ),
+                                |ui| {
+                                    for warning in &self.secret_warnings {
+                                        ui.label(theme::body_text(
+                                            warning,
+                                            12.5,
+                                            palette.text_secondary,
+                                        ));
+                                    }
+                                },
+                            );
+                        });
+                    ui.add_space(8.0);
                 }
+
                 let mut dismiss = false;
                 if let Some((error, message)) = &self.message {
-                    ui.horizontal(|ui| {
-                        dismiss = ui.small_button("×").on_hover_text("关闭消息").clicked();
-                        ui.label(RichText::new(message).color(if *error {
-                            palette.red
-                        } else {
-                            palette.text_secondary
-                        }));
-                    });
+                    let accent = if *error {
+                        palette.accent_danger
+                    } else {
+                        palette.accent_ok
+                    };
+                    egui::Frame::new()
+                        .fill(palette.pill_bg(accent))
+                        .stroke(Stroke::new(1.0_f32, palette.pill_border(accent)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(theme::body_text(message, 12.5, palette.pill_fg(accent)));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icons::icon_button(
+                                        ui,
+                                        Icon::Close,
+                                        13.0,
+                                        22.0,
+                                        palette.pill_fg(accent),
+                                        false,
+                                        Color32::TRANSPARENT,
+                                        palette.bg_hover,
+                                        palette.text_primary,
+                                        None,
+                                        "关闭消息",
+                                    )
+                                    .clicked()
+                                    {
+                                        dismiss = true;
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
                 }
                 if dismiss {
                     self.message = None;
                 }
+
                 egui::ScrollArea::vertical()
                     .id_salt(self.page as u8)
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.page {
-                        Page::Dashboard => pages::dashboard::show(ui, self, palette, now),
+                        Page::Dashboard => {
+                            animating = pages::dashboard::show(ui, self, palette, now);
+                        }
                         Page::History => pages::history::show(ui, self, palette, now),
                         Page::Power => pages::power::show(ui, self, palette, now),
                         Page::Notify => pages::notify::show(ui, self, palette),
                         Page::Settings => pages::settings::show(ui, self, palette),
                     });
             });
+
+        self.handle_frameless_resize(ctx, palette);
+        animating
     }
 }
 
@@ -990,11 +1415,7 @@ impl eframe::App for Desktop {
         self.was_minimized = minimized_now;
 
         let dark = ThemeMode::parse(&self.config.ui.theme).is_dark(ctx);
-        let palette = if dark {
-            &Palette::DARK
-        } else {
-            &Palette::LIGHT
-        };
+        let palette = ThemePalette::for_mode(dark);
         if dark != self.dark {
             theme::apply_theme(ctx, palette);
             self.dark = dark;
@@ -1011,8 +1432,9 @@ impl eframe::App for Desktop {
             );
         }
 
+        let mut animating = false;
         if self.visible {
-            self.content(ctx, palette, now);
+            animating = self.content(ctx, palette, now);
         }
         if self.mini_visible {
             let action = minibar::show(ctx, palette, self.status.as_deref(), self.connected, now);
@@ -1029,28 +1451,40 @@ impl eframe::App for Desktop {
                 );
             }
         }
+
+        let mut next_repaint: Option<Duration> = None;
+        let mut schedule = |duration: Duration| {
+            next_repaint = Some(next_repaint.map_or(duration, |cur| cur.min(duration)));
+        };
         if let Some(status) = &self.status {
             if let Some(deadline) = widgets::active_deadline(&status.shutdown, now) {
                 let remaining = deadline - now;
                 let next_tick = remaining - (remaining.ceil() - 1.0);
-                ctx.request_repaint_after(Duration::from_secs_f64(next_tick.clamp(0.01, 1.0)));
-            } else if self.visible
-                && self.page == Page::Dashboard
-                && status.primary.sample_at_ms.is_some()
-                && ctx.input(|input| input.viewport().minimized != Some(true))
-            {
-                ctx.request_repaint_after(Duration::from_secs(1));
+                schedule(Duration::from_secs_f64(next_tick.clamp(0.01, 1.0)));
             }
+        }
+        if self.visible && !minimized_now {
+            if self.page == Page::Dashboard && animating {
+                // Throttled ~30fps repaint for smooth flowing light particles with minimal CPU.
+                schedule(Duration::from_millis(33));
+            } else if self.page == Page::Dashboard
+                && self
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.primary.sample_at_ms.is_some())
+            {
+                schedule(Duration::from_secs(1));
+            }
+        }
+        if let Some(delay) = next_repaint {
+            ctx.request_repaint_after(delay);
         }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        let canvas = if self.dark {
-            Palette::DARK.canvas
-        } else {
-            Palette::LIGHT.canvas
-        };
-        canvas.to_normalized_gamma_f32()
+        ThemePalette::for_mode(self.dark)
+            .bg_canvas
+            .to_normalized_gamma_f32()
     }
 }
 
@@ -1076,4 +1510,161 @@ fn merge_records<T>(
 
 fn epoch_now() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use river3_core::monitor::{LiveSnapshot, Source};
+    use river3_ipc::{EventRecord, UptimeSlot};
+
+    #[test]
+    fn headless_bento_renders_dark_and_light_with_embedded_fonts_and_svgs() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        icons::install(&ctx);
+
+        let snapshot = LiveSnapshot {
+            device_id: "R651Z00000000000".into(),
+            device_name: "RIVER 3".into(),
+            ts_epoch: 1_765_000_000.0,
+            sample_at_ms: Some(1_000),
+            source: Source::Ble,
+            source_generation: 1,
+            grid: Grid::Online,
+            observed_grid: Grid::Online,
+            grid_text: "市电正常".into(),
+            fresh: true,
+            offline: false,
+            outage_confirmed: false,
+            soc: Some(100.0),
+            in_w: Some(135.0),
+            ac_in_w: Some(135.0),
+            pv_w: Some(0.0),
+            out_w: Some(135.0),
+            voltage: Some(220.0),
+            temp_c: Some(38.0),
+            batt_vol: Some(26.4),
+            charge: None,
+            remain_min: Some(109.0),
+            remain_text: "1h 49m".into(),
+            updated_local: "2026-12-09 16:26:15".into(),
+            shutdown_deadline_epoch: None,
+        };
+        let points = vec![
+            HistoryPoint {
+                ts_epoch: 1_764_999_400.0,
+                soc: Some(100.0),
+                out_w: Some(120.0),
+                in_w: Some(122.0),
+                grid: Grid::Online,
+            },
+            HistoryPoint {
+                ts_epoch: 1_764_999_700.0,
+                soc: Some(100.0),
+                out_w: Some(148.0),
+                in_w: Some(150.0),
+                grid: Grid::Online,
+            },
+            HistoryPoint {
+                ts_epoch: 1_765_000_000.0,
+                soc: Some(100.0),
+                out_w: Some(132.0),
+                in_w: Some(132.3),
+                grid: Grid::Online,
+            },
+        ];
+        let slots: Vec<UptimeSlot> = (0..48)
+            .map(|i| UptimeSlot {
+                start_epoch: 1_764_913_600.0 + i as f64 * 1800.0,
+                end_epoch: 1_764_915_400.0 + i as f64 * 1800.0,
+                state: if i % 15 == 5 {
+                    Grid::Offline
+                } else if i < 6 {
+                    Grid::Unknown
+                } else {
+                    Grid::Online
+                },
+                sample_count: if i < 6 { 0 } else { 30 },
+            })
+            .collect();
+        let events = [
+            EventRecord {
+                id: 1,
+                ts_epoch: 1_764_990_000.0,
+                time_local: "2026-12-09 14:40:45".into(),
+                device_id: "R651Z00000000000".into(),
+                kind: "outage".into(),
+                level: "error".into(),
+                title: "停电".into(),
+                body: "切换至电池供电（剩余电量：88%）".into(),
+            },
+            EventRecord {
+                id: 2,
+                ts_epoch: 1_764_990_700.0,
+                time_local: "2026-12-09 14:52:10".into(),
+                device_id: "R651Z00000000000".into(),
+                kind: "recovery".into(),
+                level: "info".into(),
+                title: "市电恢复".into(),
+                body: "恢复市电，开始充电（当前电量：92%）".into(),
+            },
+        ];
+
+        for dark in [true, false] {
+            let palette = ThemePalette::for_mode(dark);
+            theme::apply_theme(&ctx, palette);
+            let mut selected = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 780.0))),
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let animating = widgets::energy_flow::show_energy_flow_card(
+                        ui,
+                        palette,
+                        Some(&snapshot),
+                        true,
+                        360.0,
+                        || {},
+                    );
+                    assert!(animating);
+                    let _ = widgets::oscilloscope::show_oscilloscope_card(
+                        ui,
+                        palette,
+                        &points,
+                        &mut selected,
+                        0,
+                        &TREND_WINDOWS,
+                        false,
+                        snapshot.in_w,
+                        snapshot.out_w,
+                        &snapshot.updated_local,
+                        360.0,
+                    );
+                    widgets::gauges::show_system_metrics_card(
+                        ui,
+                        palette,
+                        Some(&snapshot),
+                        600.0,
+                        true,
+                        240.0,
+                    );
+                    widgets::uptime_timeline_bar(
+                        ui,
+                        palette,
+                        Some("近 24 小时供电时间线"),
+                        &slots,
+                        Some(91.7),
+                        46.0,
+                        false,
+                    );
+                    widgets::event_table(ui, palette, "smoke-events", events.iter());
+                    widgets::history_chart(ui, palette, &points);
+                });
+            });
+            assert!(!output.shapes.is_empty());
+        }
+    }
 }

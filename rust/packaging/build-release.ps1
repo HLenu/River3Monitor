@@ -1,12 +1,13 @@
 <#
 .SYNOPSIS
-    Stages and packages River3Monitor V3 Windows release binaries (ZIP + optional Inno Setup EXE).
+    Stages and packages River3Monitor V3 Windows release binaries (ZIP + Inno Setup overwrite EXE + SHA256SUMS).
 .DESCRIPTION
     PowerShell 5.1+ compatible release packaging script.
     Builds release binaries (unless -SkipBuild is set), stages them into
     <OutDir>/River3Monitor-v3/, reports exact binary and bundle sizes against
     the < 20 MB size gate, produces <OutDir>/river3-v3-windows-x86_64.zip,
-    and compiles rust/packaging/river3-v3.iss if Inno Setup (iscc.exe) is available.
+    compiles rust/packaging/river3-v3.iss into <OutDir>/River3Monitor-<Version>-setup.exe
+    when Inno Setup (ISCC.exe) is available, and writes SHA256SUMS.txt.
 #>
 
 [CmdletBinding()]
@@ -55,9 +56,11 @@ foreach ($bin in $RequiredBins) {
 
 $ConfigExample = Join-Path $RepoRoot "config.example.toml"
 $InstallScript = Join-Path $PSScriptRoot "install-v3.ps1"
-$ReadmePath = Join-Path $RustDir "README.md"
+$SoakScript = Join-Path (Join-Path $RustDir "tools") "soak_sampler.ps1"
+$AppIcon = Join-Path $PSScriptRoot "app.ico"
+$ReadmePath = Join-Path $RepoRoot "README.md"
 if (-not (Test-Path -LiteralPath $ReadmePath)) {
-    $ReadmePath = Join-Path $RepoRoot "README.md"
+    $ReadmePath = Join-Path $RustDir "README.md"
 }
 
 foreach ($req in @($ConfigExample, $InstallScript, $ReadmePath)) {
@@ -77,6 +80,12 @@ foreach ($bin in $RequiredBins) {
 Copy-Item -LiteralPath $ConfigExample -Destination (Join-Path $StageDir "config.example.toml") -Force
 Copy-Item -LiteralPath $InstallScript -Destination (Join-Path $StageDir "install-v3.ps1") -Force
 Copy-Item -LiteralPath $ReadmePath -Destination (Join-Path $StageDir "README.md") -Force
+if (Test-Path -LiteralPath $SoakScript) {
+    Copy-Item -LiteralPath $SoakScript -Destination (Join-Path $StageDir "soak_sampler.ps1") -Force
+}
+if (Test-Path -LiteralPath $AppIcon) {
+    Copy-Item -LiteralPath $AppIcon -Destination (Join-Path $StageDir "app.ico") -Force
+}
 
 if (Test-Path -LiteralPath $ZipPath) {
     Remove-Item -LiteralPath $ZipPath -Force
@@ -137,18 +146,29 @@ if ($env:GITHUB_STEP_SUMMARY) {
     Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($summary -join "`n") -Encoding UTF8
 }
 
+$isccExe = $null
 $isccCmd = Get-Command "iscc.exe" -ErrorAction SilentlyContinue
-if (-not $isccCmd) {
-    $fallbackIscc = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
-    if (Test-Path -LiteralPath $fallbackIscc) {
-        $isccCmd = Get-Command $fallbackIscc -ErrorAction SilentlyContinue
+if ($isccCmd) {
+    $isccExe = $isccCmd.Source
+} else {
+    $isccCandidates = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+        (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
+        (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe")
+    )
+    foreach ($cand in $isccCandidates) {
+        if ($cand -and (Test-Path -LiteralPath $cand)) {
+            $isccExe = $cand
+            break
+        }
     }
 }
 
-if ($isccCmd -and (Test-Path -LiteralPath $IssPath)) {
+$artifacts = @($ZipPath)
+if ($isccExe -and (Test-Path -LiteralPath $IssPath)) {
     Write-Host ""
-    Write-Host "Compiling Inno Setup installer with $($isccCmd.Source)..." -ForegroundColor Cyan
-    & $isccCmd.Source "/DAppVersion=$Version" "/DSourceDir=$StageDir" "/DOutputDir=$OutPath" $IssPath
+    Write-Host "Compiling Inno Setup installer with $isccExe..." -ForegroundColor Cyan
+    & $isccExe "/DAppVersion=$Version" "/DSourceDir=$StageDir" "/DOutputDir=$OutPath" $IssPath
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC.exe failed with exit code $LASTEXITCODE"
     }
@@ -156,7 +176,18 @@ if ($isccCmd -and (Test-Path -LiteralPath $IssPath)) {
     if (Test-Path -LiteralPath $setupExe) {
         $setupBytes = (Get-Item -LiteralPath $setupExe).Length
         Write-Host (Format-SizeLine "Installer EXE" $setupBytes) -ForegroundColor Green
+        $artifacts += $setupExe
     }
 } else {
-    Write-Host "Inno Setup (iscc.exe) not found on PATH; skipping setup EXE compilation." -ForegroundColor DarkGray
+    Write-Host "Inno Setup (ISCC.exe) not found; skipping setup EXE compilation." -ForegroundColor DarkGray
 }
+
+$shaPath = Join-Path $OutPath "SHA256SUMS.txt"
+$shaLines = @()
+foreach ($art in $artifacts) {
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $art).Hash.ToLowerInvariant()
+    $name = Split-Path -Leaf $art
+    $shaLines += "$hash  $name"
+}
+Set-Content -Path $shaPath -Value $shaLines -Encoding UTF8
+Write-Host "Checksums  : $shaPath"
