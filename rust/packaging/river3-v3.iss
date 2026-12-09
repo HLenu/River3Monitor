@@ -98,10 +98,6 @@ Name: "{group}\卸载 {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#DesktopExe}"; Parameters: "--config ""{app}\config.toml"""; IconFilename: "{app}\app.ico"; Tasks: desktopicon
 
 [Run]
-; Register/update Windows Task Scheduler autostart (non-fatal if host security policy restricts it)
-Filename: "{app}\{#CliExe}"; Parameters: "--config ""{app}\config.toml"" daemon install"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; Tasks: autostart; StatusMsg: "正在注册后台监控计划任务…"
-; Start detached headless background daemon immediately after install/upgrade
-Filename: "{app}\{#CliExe}"; Parameters: "--config ""{app}\config.toml"" daemon start"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; StatusMsg: "正在启动后台守护进程 river3d…"
 ; Optionally launch native Precision Instrument desktop GUI at wizard finish
 Filename: "{app}\{#DesktopExe}"; Parameters: "--config ""{app}\config.toml"""; WorkingDir: "{app}"; Description: "立即打开 {#AppName} 桌面仪表盘"; Flags: nowait postinstall skipifsilent
 
@@ -212,4 +208,23 @@ begin
   begin
     Log('V2/V3 migration succeeded: ' + MigrateLog);
   end;
+
+  // Run autostart registration and daemon start strictly AFTER migration completes
+  // so river3d always reads the migrated config.toml and never races with CSV import.
+  if WizardIsTaskSelected('autostart') then
+  begin
+    Params := '--config "' + CfgPath + '" daemon install';
+    Log('Registering autostart task: ' + CliPath + ' ' + Params);
+    if not Exec(CliPath, Params, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      Log('daemon install spawn failed with code ' + IntToStr(ResultCode))
+    else
+      Log('daemon install exited with code ' + IntToStr(ResultCode));
+  end;
+
+  Params := '--config "' + CfgPath + '" daemon start';
+  Log('Starting background daemon: ' + CliPath + ' ' + Params);
+  if not Exec(CliPath, Params, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Log('daemon start spawn failed with code ' + IntToStr(ResultCode))
+  else
+    Log('daemon start exited with code ' + IntToStr(ResultCode));
 end;

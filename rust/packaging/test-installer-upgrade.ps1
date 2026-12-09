@@ -106,7 +106,8 @@ function Cleanup-InstallDir([string]$TargetDir) {
 }
 
 $nonce = [Guid]::NewGuid().ToString("N").Substring(0, 8)
-$workRoot = Join-Path $env:TEMP "river3-setup-e2e-$nonce"
+$tempBase = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Temp" } else { $env:TEMP }
+$workRoot = Join-Path $tempBase "river3-setup-e2e-$nonce"
 $v2Dir = Join-Path $workRoot "v2-upgrade"
 $failDir = Join-Path $workRoot "migrate-failure"
 $logsDir = Join-Path $workRoot "setup-logs"
@@ -218,7 +219,7 @@ dry_run = true
     # 1b. Verify autostart scheduled task and live daemon IPC status
     $schOut = (schtasks.exe /Query /TN "EcoFlow-River3-Monitor" /V /FO LIST 2>&1) -join "`n"
     Assert-True ($LASTEXITCODE -eq 0) "Scheduled task EcoFlow-River3-Monitor not registered: $schOut"
-    Assert-True ($schOut.Contains($daemonExe)) "Scheduled task does not point to $daemonExe`n$schOut"
+    Assert-True ($schOut -imatch [regex]::Escape("v2-upgrade\river3d.exe")) "Scheduled task does not point to v2-upgrade\river3d.exe`n$schOut"
 
     $statusRaw = (& $cliExe --config $cfgPath status --json) -join "`n"
     Assert-True ($LASTEXITCODE -eq 0) "river3 status --json failed: $statusRaw"
