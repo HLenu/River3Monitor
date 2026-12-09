@@ -202,9 +202,12 @@ dry_run = true
     $cfgCheck = $doctor.checks | Where-Object { $_.name -eq "config" }
     $storageCheck = $doctor.checks | Where-Object { $_.name -eq "storage" }
     $autostartCheck = $doctor.checks | Where-Object { $_.name -eq "autostart" }
+    Assert-True ($doctor.failed -eq 0) "doctor reported failures: $doctorJsonRaw"
     Assert-True ($cfgCheck.status -eq "OK") "doctor config check failed: $($cfgCheck | ConvertTo-Json -Compress)"
     Assert-True ($storageCheck.status -eq "OK") "doctor storage check failed: $($storageCheck | ConvertTo-Json -Compress)"
-    Assert-True ($autostartCheck.status -eq "OK") "doctor autostart check failed: $($autostartCheck | ConvertTo-Json -Compress)"
+    Assert-True ($autostartCheck.detail -match "Ready|正在运行|Running") "doctor autostart task not registered/ready: $($autostartCheck | ConvertTo-Json -Compress)"
+    $instanceCheck = $doctor.checks | Where-Object { $_.name -eq "instance" }
+    Assert-True ($instanceCheck.status -eq "OK" -and $instanceCheck.detail.Contains("运行中")) "doctor instance check expected running daemon: $($instanceCheck | ConvertTo-Json -Compress)"
 
     # Decrypt a temporary copy via river3 encrypt-config --decrypt to prove exact plaintext fidelity
     $decryptCopy = Join-Path $workRoot "config-decrypt-check.toml"
@@ -275,7 +278,7 @@ enabled = false
     Assert-True ($failMigrateText -match "status=FAILED") "Expected status=FAILED in migrate.log"
     Assert-True ($failMigrateText.Contains("ecoflow.app_password")) "Expected failing secret key ecoflow.app_password in migrate.log"
 
-    $setupLogFailText = Get-Content -LiteralPath $setupLogFail -Raw -Encoding UTF8
+    $setupLogFailText = Get-Content -LiteralPath $setupLogFail -Raw
     Assert-True ($setupLogFailText.Contains("MIGRATION FAILED")) "Expected MIGRATION FAILED recorded in Inno Setup log"
     Assert-True ($setupLogFailText.Contains("ecoflow.app_password")) "Expected concrete failure reason ecoflow.app_password in Inno Setup log"
 
