@@ -97,7 +97,11 @@ enum Command {
         decrypt: bool,
     },
     /// Migrate V2 configuration and CSV history.
-    Migrate,
+    Migrate {
+        /// Optional path to write migration status and failure diagnostics.
+        #[arg(long, value_name = "PATH")]
+        log_file: Option<PathBuf>,
+    },
     /// Send UDP heartbeats.
     HeartbeatSend {
         #[arg(long, default_value = "127.0.0.1")]
@@ -217,7 +221,7 @@ async fn execute(cli: Cli) -> Result<()> {
             ensure!(
                 channel
                     .as_deref()
-                    .map_or(true, |name| !name.trim().is_empty()),
+                    .is_none_or(|name| !name.trim().is_empty()),
                 "--channel must not be blank"
             );
             ensure!(
@@ -276,7 +280,7 @@ async fn execute(cli: Cli) -> Result<()> {
             println!("{action} {count} secrets");
             Ok(())
         }
-        Command::Migrate => storage::migrate(&load_config(path)?),
+        Command::Migrate { log_file } => storage::migrate_with_log(path, log_file.as_deref()),
         Command::HeartbeatSend {
             host,
             port,

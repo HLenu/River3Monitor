@@ -4,7 +4,7 @@ use river3_core::monitor::{LiveSnapshot, Source};
 use river3_ipc::{ChannelDelivery, NotifyAuditRecord};
 use river3_storage::{
     active_deadline, clear_lease, lease_path_for, load_lease, load_monitor_state, protect,
-    save_lease, save_monitor_state, unprotect, Config, HistoryStore, MonitorStateJson,
+    save_lease, save_monitor_state, unprotect, Config, HistoryStore, LeaseState, MonitorStateJson,
     RotatingFileWriter, SampleRow, ShutdownLease, SECRET_PATHS,
 };
 use std::fs;
@@ -585,6 +585,111 @@ fn sqlite_events_notify_audit_and_retention_pruning() {
 }
 
 #[test]
+fn sqlite_samples_ts_index_query_plans_and_batched_pruning() {
+    let dir = TempDir::new("sqlite_index_batch");
+    let db_path = dir.join("state/river3.db");
+    let store = HistoryStore::open(&db_path).unwrap();
+
+    let now_ms = 1_765_000_000_000i64;
+    let old_base = now_ms - 100 * 86_400_000;
+    let mut rows = Vec::with_capacity(260);
+    for i in 0..250i64 {
+        rows.push(SampleRow {
+            ts_ms: old_base + i * 1_000,
+            device_id: if i % 2 == 0 { "DEV-A" } else { "DEV-B" }.into(),
+            device_name: "R3".into(),
+            source: "ble".into(),
+            grid: Grid::Online,
+            soc: Some(90.0),
+            out_w: Some(120.0),
+            in_w: Some(120.0),
+            ac_in_w: Some(120.0),
+            pv_w: Some(0.0),
+            voltage: Some(220.0),
+            remain_min: Some(100.0),
+            temp_c: Some(30.0),
+        });
+    }
+    for i in 0..10i64 {
+        rows.push(SampleRow {
+            ts_ms: now_ms - (10 - i) * 1_000,
+            device_id: if i % 2 == 0 { "DEV-A" } else { "DEV-B" }.into(),
+            device_name: "R3".into(),
+            source: "ble".into(),
+            grid: Grid::Online,
+            soc: Some(95.0),
+            out_w: Some(110.0),
+            in_w: Some(110.0),
+            ac_in_w: Some(110.0),
+            pv_w: Some(0.0),
+            voltage: Some(220.0),
+            remain_min: Some(110.0),
+            temp_c: Some(31.0),
+        });
+    }
+    assert_eq!(store.insert_sample_rows(&rows).unwrap(), 260);
+
+    // Cross-device time-range query MUST use idx_samples_ts without table scan or temp B-tree sort
+    let cross_dev_plan = store
+        .explain_query_plan(
+            "SELECT ts_ms, grid, soc, out_w, in_w FROM samples WHERE ts_ms >= 1000 ORDER BY ts_ms ASC, id ASC",
+        )
+        .unwrap()
+        .join(" | ");
+    assert!(
+        cross_dev_plan.contains("idx_samples_ts"),
+        "expected idx_samples_ts in plan, got: {cross_dev_plan}"
+    );
+    assert!(
+        !cross_dev_plan.contains("SCAN samples"),
+        "unexpected full table scan: {cross_dev_plan}"
+    );
+    assert!(
+        !cross_dev_plan.contains("USE TEMP B-TREE"),
+        "unexpected temp B-tree sort: {cross_dev_plan}"
+    );
+
+    // Batched prune DELETE query MUST use idx_samples_ts
+    let prune_plan = store
+        .explain_query_plan(
+            "DELETE FROM samples WHERE id IN (SELECT id FROM samples WHERE ts_ms < 1000 ORDER BY ts_ms ASC LIMIT 100)",
+        )
+        .unwrap()
+        .join(" | ");
+    assert!(
+        prune_plan.contains("idx_samples_ts"),
+        "expected idx_samples_ts in prune plan, got: {prune_plan}"
+    );
+
+    // Notify audit DESC query MUST use idx_notify_audit_ts without temp B-tree sort
+    let audit_plan = store
+        .explain_query_plan(
+            "SELECT id, ts_ms, event_type, title, body, level, success, results_json FROM notify_audit ORDER BY ts_ms DESC, id DESC LIMIT 10",
+        )
+        .unwrap()
+        .join(" | ");
+    assert!(
+        audit_plan.contains("idx_notify_audit_ts"),
+        "expected idx_notify_audit_ts in plan, got: {audit_plan}"
+    );
+    assert!(
+        !audit_plan.contains("USE TEMP B-TREE"),
+        "unexpected temp B-tree sort in notify_audit plan: {audit_plan}"
+    );
+
+    // Prune 250 expired rows in batches of 100 -> 100, 100, 50, 0
+    assert_eq!(store.prune_older_than_batch(90, now_ms, 100).unwrap(), 100);
+    assert_eq!(store.prune_older_than_batch(90, now_ms, 100).unwrap(), 100);
+    assert_eq!(store.prune_older_than_batch(90, now_ms, 100).unwrap(), 50);
+    assert_eq!(store.prune_older_than_batch(90, now_ms, 100).unwrap(), 0);
+
+    let remaining = store
+        .query_history(None, 0.0, 0, now_ms as f64 / 1000.0)
+        .unwrap();
+    assert_eq!(remaining.summary.rows, 10);
+}
+
+#[test]
 fn shutdown_lease_and_monitor_state_roundtrip() {
     let dir = TempDir::new("lease");
     let state_file = dir.join("state/monitor_state.json");
@@ -600,6 +705,7 @@ fn shutdown_lease_and_monitor_state_roundtrip() {
         cancel_command: "shutdown /a".into(),
         grace: 60,
         cancel_shell: false,
+        state: LeaseState::Active,
     };
 
     save_lease(&state_file, &lease).unwrap();

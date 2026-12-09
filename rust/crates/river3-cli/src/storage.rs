@@ -123,7 +123,44 @@ pub(crate) fn history(
     Ok(())
 }
 
-pub(crate) fn migrate(loaded: &LoadedConfig) -> Result<()> {
+pub(crate) fn migrate_with_log(path: &Path, log_file: Option<&Path>) -> Result<()> {
+    let outcome = (|| -> Result<String> {
+        let loaded = Config::load(path).with_context(|| format!("loading {}", path.display()))?;
+        migrate(&loaded)
+    })();
+
+    if let Some(log_path) = log_file {
+        let ts = Local::now().format("%F %T");
+        let content = match &outcome {
+            Ok(summary) => format!("[{ts}] status=OK config={}\n{summary}\n", path.display()),
+            Err(err) => format!(
+                "[{ts}] status=FAILED config={}\nerror: {err:#}\n",
+                path.display()
+            ),
+        };
+        if let Some(parent) = log_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        if let Err(io_err) = fs::write(log_path, content.as_bytes()) {
+            eprintln!(
+                "river3: warning: failed to write migration log {}: {io_err}",
+                log_path.display()
+            );
+        }
+    }
+
+    match outcome {
+        Ok(summary) => {
+            println!("{summary}");
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn migrate(loaded: &LoadedConfig) -> Result<String> {
     let path = &loaded.path;
     let before: DocumentMut = fs::read_to_string(path)?.parse()?;
     let keys = [
@@ -143,7 +180,8 @@ pub(crate) fn migrate(loaded: &LoadedConfig) -> Result<()> {
     if encrypt {
         ensure!(
             loaded.secret_warnings.is_empty(),
-            "configuration has unreadable protected secrets"
+            "configuration has unreadable protected secrets: {}",
+            loaded.secret_warnings.join("; ")
         );
     }
     Config::save_atomic(path, &loaded.config, encrypt, false)?;
@@ -151,13 +189,14 @@ pub(crate) fn migrate(loaded: &LoadedConfig) -> Result<()> {
     let protected = protected_count(&after).saturating_sub(protected_count(&before));
     let store = HistoryStore::open(&loaded.resolve_path(&loaded.config.monitor.db_file))?;
     let imported = import_history(&store, loaded)?;
-    println!("Migrated configuration keys  {}", migrated.len());
+
+    let mut lines = vec![format!("Migrated configuration keys  {}", migrated.len())];
     for key in migrated {
-        println!("  {key}");
+        lines.push(format!("  {key}"));
     }
-    println!("Secrets protected            {protected}");
-    println!("History rows imported        {imported}");
-    Ok(())
+    lines.push(format!("Secrets protected            {protected}"));
+    lines.push(format!("History rows imported        {imported}"));
+    Ok(lines.join("\n"))
 }
 
 fn config_item<'a>(doc: &'a DocumentMut, path: &str) -> Option<&'a Item> {

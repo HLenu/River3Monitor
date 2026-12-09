@@ -58,11 +58,12 @@ fn frame_columns(line: &str) -> Result<(&str, &str, &str, &str)> {
 }
 
 fn decode_hex(text: &str) -> Result<Vec<u8>> {
-    let pairs = text.as_bytes().chunks_exact(2);
-    if !pairs.remainder().is_empty() {
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
         bail!("hex payload has an odd number of digits");
     }
     pairs
+        .iter()
         .map(|pair| {
             let high = hex_digit(pair[0])?;
             let low = hex_digit(pair[1])?;

@@ -38,7 +38,114 @@ use tokio::task::JoinHandle;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PRUNE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+pub const PRUNE_BATCH_SIZE: usize = 1_000;
+pub const PRUNE_BATCH_PAUSE: Duration = Duration::from_millis(25);
 const RESTORE_MAX_AGE_SECS: f64 = 600.0;
+
+/// Executes one full SQLite retention-pruning pass in bounded background batches,
+/// yielding between batches so telemetry sampling latency stays low and aborting promptly
+/// when `stop_rx` signals shutdown. Returns `(total_deleted, batches_executed)`.
+pub async fn run_batched_prune_pass(
+    history: Arc<Mutex<HistoryStore>>,
+    retention_days: u32,
+    now_ms: i64,
+    batch_size: usize,
+    batch_pause: Duration,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> Result<(usize, usize), String> {
+    let effective_batch = batch_size.max(1);
+    let mut total_deleted = 0usize;
+    let mut batches = 0usize;
+
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        let store_arc = Arc::clone(&history);
+        let deleted = tokio::task::spawn_blocking(move || {
+            let store = store_arc
+                .lock()
+                .map_err(|_| "history mutex poisoned".to_string())?;
+            store
+                .prune_older_than_batch(retention_days, now_ms, effective_batch)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("background prune worker panicked: {e}"))??;
+
+        if deleted == 0 {
+            break;
+        }
+        total_deleted += deleted;
+        batches += 1;
+
+        if deleted < effective_batch {
+            break;
+        }
+
+        if batch_pause.is_zero() {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::select! {
+                _ = tokio::time::sleep(batch_pause) => {}
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((total_deleted, batches))
+}
+
+fn spawn_background_pruner(
+    history: Arc<Mutex<HistoryStore>>,
+    current_config: Arc<RwLock<LoadedConfig>>,
+    mut stop_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(PRUNE_INTERVAL) => {}
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if *stop_rx.borrow() {
+                break;
+            }
+            let retention_days = current_config.read().await.config.monitor.retention_days;
+            let now_ms = (unix_epoch_secs() * 1000.0).round() as i64;
+            match run_batched_prune_pass(
+                Arc::clone(&history),
+                retention_days,
+                now_ms,
+                PRUNE_BATCH_SIZE,
+                PRUNE_BATCH_PAUSE,
+                &mut stop_rx,
+            )
+            .await
+            {
+                Ok((pruned, batches)) if pruned > 0 => {
+                    tracing::info!(
+                        pruned,
+                        batches,
+                        "background batched SQLite retention prune completed"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "background SQLite retention prune failed");
+                }
+            }
+        }
+    })
+}
 
 /// Launch options for `river3d` daemon runtime.
 #[derive(Clone, Debug)]
@@ -248,6 +355,12 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
         None
     };
 
+    let prune_task = spawn_background_pruner(
+        Arc::clone(&history),
+        Arc::clone(&current_config),
+        stop_rx.clone(),
+    );
+
     let mut ctx = RuntimeCtx {
         loaded,
         dry_run_override: opts.dry_run_override,
@@ -295,6 +408,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
             if let Some(handle) = ipc_task {
                 let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
             }
+            let _ = tokio::time::timeout(Duration::from_secs(2), prune_task).await;
             ctx.dispatcher.shutdown(Duration::from_secs(5)).await;
             return match maybe_err {
                 Some(err) => Err(err),
@@ -304,7 +418,6 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
     };
 
     let mut next_tick = tokio::time::Instant::now();
-    let mut last_prune = Instant::now();
     let mut last_digest_date: Option<NaiveDate> = None;
     let mut stdout_broken = false;
 
@@ -437,21 +550,6 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
 
                 maybe_send_daily_digest(&ctx, &local_now, &mut last_digest_date, now_epoch);
 
-                if last_prune.elapsed() >= PRUNE_INTERVAL {
-                    let now_ms_i64 = (now_epoch * 1000.0).round() as i64;
-                    if let Ok(store) = ctx.history.lock() {
-                        match store.prune_older_than(ctx.loaded.config.monitor.retention_days, now_ms_i64)
-                        {
-                            Ok(pruned) if pruned > 0 => {
-                                tracing::info!(pruned, "pruned expired SQLite history rows");
-                            }
-                            Ok(_) => {}
-                            Err(err) => tracing::warn!(error = %err, "SQLite retention prune failed"),
-                        }
-                    }
-                    last_prune = Instant::now();
-                }
-
                 publish_status(&ctx, supervisor.primary_source(), now_epoch).await;
 
                 let fast_tick = supervisor.heartbeat_online(Instant::now())
@@ -474,6 +572,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
     if let Some(handle) = ipc_task {
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
+    let _ = tokio::time::timeout(Duration::from_secs(2), prune_task).await;
     supervisor.stop_all().await;
     ctx.dispatcher.shutdown(Duration::from_secs(5)).await;
     Ok(())

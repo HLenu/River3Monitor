@@ -42,7 +42,18 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError
     write_result
 }
 
-/// Persisted shutdown countdown lease matching V2 `ecoflow/service/safety.py`.
+/// Lifecycle state of a persisted shutdown lease.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseState {
+    /// Write-ahead intent persisted immediately before invoking the OS shutdown command.
+    Pending,
+    /// Confirmed active OS shutdown countdown (default for legacy V2 leases omitting `state`).
+    #[default]
+    Active,
+}
+
+/// Persisted shutdown countdown lease matching V2 `ecoflow/service/safety.py` with two-phase state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ShutdownLease {
     pub deadline_epoch: f64,
@@ -51,6 +62,25 @@ pub struct ShutdownLease {
     pub grace: u64,
     #[serde(default)]
     pub cancel_shell: bool,
+    #[serde(default)]
+    pub state: LeaseState,
+}
+
+impl ShutdownLease {
+    /// Returns `true` when the persisted lease contains all fields required to safely identify
+    /// and manage a shutdown countdown owned by River3Monitor.
+    pub fn is_complete(&self) -> bool {
+        if !self.deadline_epoch.is_finite() || self.deadline_epoch <= 0.0 {
+            return false;
+        }
+        if self.command.trim().is_empty() {
+            return false;
+        }
+        if self.state == LeaseState::Pending && self.grace == 0 {
+            return false;
+        }
+        true
+    }
 }
 
 /// Returns the V2-compatible lease path `<state_file>.shutdown.lease.json`.
@@ -93,7 +123,7 @@ pub fn clear_lease(state_file: &Path) -> Result<(), StorageError> {
 /// Validates whether a recovered lease deadline is still within the V2 active window:
 /// `0 < remaining <= max(current_grace, lease.grace, 3600) + 60`.
 pub fn active_deadline(lease: &ShutdownLease, current_grace: u64, now_epoch: f64) -> Option<f64> {
-    if !lease.deadline_epoch.is_finite() || !now_epoch.is_finite() {
+    if !lease.is_complete() || !now_epoch.is_finite() {
         return None;
     }
     let remaining = lease.deadline_epoch - now_epoch;

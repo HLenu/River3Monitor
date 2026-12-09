@@ -63,16 +63,16 @@ impl Field {
 
     fn from_bytes(bytes: &[u8; 20]) -> Self {
         let mut limbs = [0; 5];
-        for (limb, chunk) in limbs.iter_mut().rev().zip(bytes.chunks_exact(4)) {
-            *limb = u32::from_be_bytes(chunk.try_into().expect("four-byte limb"));
+        for (limb, chunk) in limbs.iter_mut().rev().zip(bytes.as_chunks::<4>().0) {
+            *limb = u32::from_be_bytes(*chunk);
         }
         Self(limbs)
     }
 
     fn to_bytes(self) -> [u8; 20] {
         let mut bytes = [0; 20];
-        for (limb, chunk) in self.0.iter().rev().zip(bytes.chunks_exact_mut(4)) {
-            chunk.copy_from_slice(&limb.to_be_bytes());
+        for (limb, chunk) in self.0.iter().rev().zip(bytes.as_chunks_mut::<4>().0) {
+            *chunk = limb.to_be_bytes();
         }
         bytes
     }

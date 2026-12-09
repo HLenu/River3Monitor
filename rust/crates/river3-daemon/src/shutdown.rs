@@ -4,7 +4,7 @@ use river3_core::alerts::{Notice, NoticeKind, NoticeLevel};
 use river3_ipc::ShutdownStatus;
 use river3_storage::config::SafetyConfig;
 use river3_storage::lease::{
-    active_deadline, clear_lease, lease_path_for, load_lease, save_lease, ShutdownLease,
+    active_deadline, clear_lease, lease_path_for, save_lease, LeaseState, ShutdownLease,
 };
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -281,6 +281,7 @@ struct DeadlineState {
     shutdown_deadline: Option<Instant>,
     deadline_epoch: Option<f64>,
     owned_lease: Option<ShutdownLease>,
+    lease_persisted: bool,
     cancel_command: String,
     cancel_shell: bool,
 }
@@ -291,6 +292,7 @@ impl DeadlineState {
         self.shutdown_deadline = None;
         self.deadline_epoch = None;
         self.owned_lease = None;
+        self.lease_persisted = false;
     }
 
     fn expire_if_elapsed(&mut self) -> bool {
@@ -345,10 +347,19 @@ impl ShutdownExecutor {
     fn restore_lease(&mut self) {
         let grace = self.effective_grace();
         let now_epoch = current_epoch_secs();
-        match load_lease(&self.state_file) {
-            Ok(Some(lease)) => {
+        match read_lease_classified(&self.state_file) {
+            LeaseRead::Found(lease) => {
+                if !lease.is_complete() {
+                    tracing::warn!(
+                        state = ?lease.state,
+                        "clearing incomplete shutdown lease without cancelling OS shutdowns to avoid interfering with unrelated system tasks"
+                    );
+                    let _ = clear_lease(&self.state_file);
+                    return;
+                }
                 if let Some(dl_epoch) = active_deadline(&lease, grace, now_epoch) {
                     let remaining = (dl_epoch - now_epoch).max(0.0);
+                    let state_kind = lease.state;
                     let mut st = self.lock_state();
                     st.latched = true;
                     st.cancel_command = lease.cancel_command.clone();
@@ -357,18 +368,34 @@ impl ShutdownExecutor {
                     st.shutdown_deadline =
                         Some(Instant::now() + Duration::from_secs_f64(remaining));
                     st.owned_lease = Some(lease);
-                    tracing::warn!(
-                        remaining_secs = remaining as u64,
-                        "restored active pre-restart shutdown countdown lease"
-                    );
+                    st.lease_persisted = true;
+                    match state_kind {
+                        LeaseState::Active => tracing::warn!(
+                            remaining_secs = remaining as u64,
+                            "restored active pre-restart shutdown countdown lease"
+                        ),
+                        LeaseState::Pending => tracing::warn!(
+                            remaining_secs = remaining as u64,
+                            "restored pending pre-crash shutdown intent lease; treating countdown as recoverable"
+                        ),
+                    }
                 } else {
                     let _ = clear_lease(&self.state_file);
                 }
             }
-            Ok(None) => {}
-            Err(err) => {
-                tracing::warn!(error = %err, "clearing unreadable shutdown lease");
+            LeaseRead::Missing => {}
+            LeaseRead::Corrupt(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "clearing corrupt shutdown lease without cancelling OS shutdowns to avoid interfering with unrelated system tasks"
+                );
                 let _ = clear_lease(&self.state_file);
+            }
+            LeaseRead::IoError(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "unreadable shutdown lease on startup; refusing to cancel unrelated OS shutdowns"
+                );
             }
         }
     }
@@ -493,30 +520,60 @@ impl ShutdownExecutor {
             let started_instant = Instant::now();
             let started_epoch = current_epoch_secs();
 
+            // Phase 1 (write-ahead): persist a recoverable Pending intent BEFORE invoking the OS
+            // command so a crash or Phase 2 write failure cannot orphan an active OS countdown.
+            let pending_window = Duration::from_secs(grace) + SCHEDULE_TIMEOUT;
+            let pending_lease = ShutdownLease {
+                deadline_epoch: started_epoch + pending_window.as_secs_f64(),
+                command: command.clone(),
+                cancel_command: cancel_cmd.clone(),
+                grace,
+                cancel_shell,
+                state: LeaseState::Pending,
+            };
+            let pre_write_ok = match save_lease(&self.state_file, &pending_lease) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "failed to persist write-ahead pending shutdown lease; proceeding with OS shutdown"
+                    );
+                    false
+                }
+            };
+
             match self.runner.run(&command, use_shell, SCHEDULE_TIMEOUT) {
                 Ok(out) if out.exit_code == 0 => {
                     let dl_epoch = started_epoch + grace as f64;
                     let dl_instant = started_instant + Duration::from_secs(grace);
-                    let lease = ShutdownLease {
+                    let active_lease = ShutdownLease {
                         deadline_epoch: dl_epoch,
                         command: command.clone(),
                         cancel_command: cancel_cmd.clone(),
                         grace,
                         cancel_shell,
+                        state: LeaseState::Active,
                     };
-                    let lease_warn = match save_lease(&self.state_file, &lease) {
-                        Ok(()) => None,
+                    // Phase 2: promote write-ahead Pending lease to confirmed Active lease.
+                    // If promotion fails, `atomic_write` leaves any Phase 1 Pending lease intact.
+                    let (lease_warn, lease_persisted) = match save_lease(
+                        &self.state_file,
+                        &active_lease,
+                    ) {
+                        Ok(()) => (None, true),
                         Err(err) => {
                             tracing::error!(
                                 error = %err,
-                                "failed to persist shutdown lease; retaining in-memory ownership"
+                                pending_preserved = pre_write_ok,
+                                "failed to promote shutdown lease to active; retaining ownership"
                             );
-                            Some(err.to_string())
+                            (Some(err.to_string()), pre_write_ok)
                         }
                     };
                     let persisted = match read_lease_classified(&self.state_file) {
-                        LeaseRead::Found(disk) => disk,
-                        _ => lease,
+                        LeaseRead::Found(disk) if disk.is_complete() => disk,
+                        _ if pre_write_ok && lease_warn.is_some() => pending_lease,
+                        _ => active_lease,
                     };
                     let mut st = self.lock_state();
                     st.latched = true;
@@ -525,9 +582,13 @@ impl ShutdownExecutor {
                     st.cancel_command = cancel_cmd;
                     st.cancel_shell = cancel_shell;
                     st.owned_lease = Some(persisted);
+                    st.lease_persisted = lease_persisted;
                     Ok(ScheduleResult::Scheduled(lease_warn))
                 }
                 Ok(out) => {
+                    if pre_write_ok {
+                        let _ = clear_lease(&self.state_file);
+                    }
                     let detail = if out.output.is_empty() {
                         format!("退出码 {}", out.exit_code)
                     } else {
@@ -535,7 +596,29 @@ impl ShutdownExecutor {
                     };
                     Ok(ScheduleResult::Failed(detail))
                 }
-                Err(err) => Ok(ScheduleResult::Failed(err)),
+                Err(err) if is_definitive_pre_exec_error(&err) => {
+                    if pre_write_ok {
+                        let _ = clear_lease(&self.state_file);
+                    }
+                    Ok(ScheduleResult::Failed(err))
+                }
+                Err(err) => {
+                    // Post-spawn ambiguous error (e.g. command timed out): OS may have armed
+                    // the countdown, so keep the write-ahead Pending lease and adopt ownership.
+                    let persisted = match read_lease_classified(&self.state_file) {
+                        LeaseRead::Found(disk) if disk.is_complete() => disk,
+                        _ => pending_lease.clone(),
+                    };
+                    let mut st = self.lock_state();
+                    st.latched = true;
+                    st.shutdown_deadline = Some(started_instant + pending_window);
+                    st.deadline_epoch = Some(pending_lease.deadline_epoch);
+                    st.cancel_command = cancel_cmd;
+                    st.cancel_shell = cancel_shell;
+                    st.owned_lease = Some(persisted);
+                    st.lease_persisted = pre_write_ok;
+                    Ok(ScheduleResult::Ambiguous(err))
+                }
             }
         });
 
@@ -567,6 +650,24 @@ impl ShutdownExecutor {
                     level: NoticeLevel::Error,
                     title: format!("⏻ 电量低，{grace} 秒后自动关机"),
                     body,
+                    urgent: true,
+                })
+            }
+            Ok(ScheduleResult::Ambiguous(info)) => {
+                tracing::error!(
+                    error = %info,
+                    command = %display_command,
+                    "OS shutdown command outcome ambiguous; retaining pending ownership"
+                );
+                Some(Notice {
+                    scope: scope.to_string(),
+                    kind: NoticeKind::Shutdown,
+                    level: NoticeLevel::Error,
+                    title: "⏻ 关机命令状态不确定（已保留待恢复撤防记录）".to_string(),
+                    body: format!(
+                        "剩余电量：{soc:.0}%（阈值 {}%）\n关机命令执行异常：{info}\n系统可能已启动关机倒计时；已保留预写租约，若市电恢复或手动撤防将尝试取消。",
+                        self.cfg.shutdown_at_soc
+                    ),
                     urgent: true,
                 })
             }
@@ -607,7 +708,7 @@ impl ShutdownExecutor {
 
     /// Cancels an active owned OS shutdown countdown while guarding against external manual cancellation.
     pub fn cancel_pending(&mut self, reason: &str, scope: &str) -> Option<Notice> {
-        let (deadline, owned_lease, cancel_cmd, cancel_shell) = {
+        let (deadline, owned_lease, lease_persisted, cancel_cmd, cancel_shell) = {
             let mut st = self.lock_state();
             if st.shutdown_deadline.is_none() {
                 if st.latched && self.cfg.dry_run {
@@ -618,6 +719,7 @@ impl ShutdownExecutor {
             (
                 st.shutdown_deadline,
                 st.owned_lease.clone(),
+                st.lease_persisted,
                 st.cancel_command.clone(),
                 st.cancel_shell,
             )
@@ -627,9 +729,14 @@ impl ShutdownExecutor {
         let result = with_shutdown_lock(&self.state_file, || {
             match read_lease_classified(&self.state_file) {
                 LeaseRead::Missing => {
-                    let mut st = self.lock_state();
-                    st.clear();
-                    return Ok(CancelResult::AlreadyCleared);
+                    if lease_persisted {
+                        let mut st = self.lock_state();
+                        st.clear();
+                        return Ok(CancelResult::AlreadyCleared);
+                    }
+                    tracing::warn!(
+                        "shutdown lease was never persisted to disk; retaining in-memory ownership and attempting OS cancel"
+                    );
                 }
                 LeaseRead::Found(disk_lease) => {
                     if owned_lease.as_ref() != Some(&disk_lease) {
@@ -638,7 +745,7 @@ impl ShutdownExecutor {
                         return Ok(CancelResult::AlreadyCleared);
                     }
                 }
-                LeaseRead::IoError(err) => {
+                LeaseRead::Corrupt(err) | LeaseRead::IoError(err) => {
                     tracing::warn!(
                         error = %err,
                         "unreadable shutdown lease during cancel; retaining ownership and attempting OS cancel"
@@ -767,6 +874,7 @@ pub fn cancel_shutdown_manual(
 enum LeaseRead {
     Missing,
     Found(ShutdownLease),
+    Corrupt(String),
     IoError(String),
 }
 
@@ -775,17 +883,22 @@ fn read_lease_classified(state_file: &Path) -> LeaseRead {
     match fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice::<ShutdownLease>(&bytes) {
             Ok(lease) => LeaseRead::Found(lease),
-            Err(err) => LeaseRead::IoError(format!("corrupt shutdown lease JSON: {err}")),
+            Err(err) => LeaseRead::Corrupt(format!("corrupt shutdown lease JSON: {err}")),
         },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => LeaseRead::Missing,
         Err(err) => LeaseRead::IoError(err.to_string()),
     }
 }
 
+fn is_definitive_pre_exec_error(err: &str) -> bool {
+    err.starts_with("spawn failed:") || err == "empty command"
+}
+
 enum ScheduleResult {
     Aborted,
     DryRun,
     Scheduled(Option<String>),
+    Ambiguous(String),
     Failed(String),
 }
 

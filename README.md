@@ -4,7 +4,7 @@
 
 **面向 EcoFlow RIVER 3 / Plus / Max 的 Windows 原生 Rust UPS 供电监控与安全关机系统**
 
-[![Rust](https://img.shields.io/badge/Rust-1.80%2B-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x86__64-0078D6?logo=windows&logoColor=white)](https://github.com/HLenu/River3Monitor/releases)
 [![CI](https://github.com/HLenu/River3Monitor/actions/workflows/v3-rust.yml/badge.svg?branch=main)](https://github.com/HLenu/River3Monitor/actions/workflows/v3-rust.yml)
 [![Release](https://img.shields.io/github/v/release/HLenu/River3Monitor?include_prereleases&color=10B981)](https://github.com/HLenu/River3Monitor/releases)
@@ -31,10 +31,10 @@
 - **工业级安全关机与崩溃可恢复租约**
   - **独立新鲜度证据**：逐字段单调时间戳隔离 `max_age_ms` 与关机专用 `shutdown_max_age_ms = 30s`；高电量离线中间帧仅重置低电量计数，绝不打断停电防抖确认。
   - **多重防误触**：同时校验新鲜停电证据与连续低电量达标样本；`Public` OpenAPI 仅监控不触发关机；UDP 心跳在线可否决关机；提供 `only_on_outage`、`dry_run` 演练模式与自定义命令日志脱敏。
-  - **ACID 关机租约**：触发 `shutdown /s /t` 后持久化磁盘租约（兼容 V2 `.shutdown.lease.json`），守护进程重启自动接管倒计时，市电确认恢复后自动 `shutdown /a` 撤防，倒计时到期即时清理租约，并支持手动撤销抑制防复发。
+  - **两阶段崩溃可恢复关机租约**：调用 `shutdown /s /t` 前先原子预写 `pending` 租约（兼容 V2 `.shutdown.lease.json`），命令接受后再升级为 `active`；守护进程在调用窗口崩掉或二次写盘失败后重启仍可识别并接管倒计时，市电确认恢复后自动 `shutdown /a` 撤防，不完整或损坏记录则直接清理而不误撤系统其他关机任务，并支持手动撤销抑制防复发。
 - **13 种原生通知渠道与 SQLite WAL 持久化**
   - **独立 AUMID 原生通知**：纯 WinRT Windows Toast（注册独立身份 `睿3 供电监控`，无 PowerShell 子进程与标头），并内置 `console`、企业微信、钉钉、飞书、Server酱、PushPlus、Bark、ntfy、Telegram、Webhook、`lettre`（rustls）SMTP 与 Apprise URL 桥接；异步优先级调度队列支持紧急通道预留、去重、冷却、状态翻转取消过期重试与指数退避。
-  - **无缝 V2 数据兼容**：`toml_edit` 保留注释原子写盘与 3 份备份轮转、P2-11 旧键自动迁移、Windows DPAPI 双向加解密、读写分离 SQLite WAL 存储（支持 V2 `logs/history.csv` 幂等导入/导出）及 5 MiB 轮转结构化日志。
+  - **无缝 V2 数据兼容与非阻塞留存清理**：`toml_edit` 保留注释原子写盘与 3 份备份轮转、P2-11 旧键自动迁移、Windows DPAPI 双向加解密、读写分离 SQLite WAL 存储（`samples(ts_ms)` / `notify_audit(ts_ms)` 索引免全表扫描、后台分批留存清理避免阻塞遥测采样、支持 V2 `logs/history.csv` 幂等导入/导出与可观测迁移日志）及 5 MiB 轮转结构化日志。
 - **原生 Bento 桌面端、悬浮 MiniBar 与内嵌 Web/SSE 看板**
   - **宽屏无边框桌面端（`river3-desktop.exe`）**：采用 `48px` 无边框一体式胶囊导航顶栏（支持拖拽、双击最大化、8 向边缘缩放与状态呼吸灯）+ **宽屏双主角 2+3 Bento 布局**，包含 `egui::Painter` 自绘实时能量流拓扑（12 段电量环与方向感知流光粒子）、`0 W` 中轴双向镜像功率示波器（Fritsch-Carlson 单调三次样条零越轴 + `egui::Mesh` 垂直透明渐变填充）、输出负载与连续温控双圆弧仪表、48 槽无噪点 24 小时供电时间线及 3 列语义胶囊事件表。
   - **零缺字多字重与双主题体系**：通过 `include_bytes!` 内嵌静态多字重 `MiSans`（Regular / Medium）与 `GeistMono`（Regular / SemiBold）字体及 27 枚 Lucide SVG 矢量图标，深色（极暗中性 `#08090B`）与浅色（冷灰画布 `#F2F4F7` + 纯白卡片 + 去荧光工业语义色）成对设计，同步覆盖历史分析、电源保护、通知告警、设置诊断 4 个功能页、低功耗悬浮 MiniBar 及 32×32 动态托盘图标。
@@ -55,7 +55,7 @@
 | **历史查询与迁移性能** | 全量扫描 `logs/history.csv` | **SQLite WAL**：24h（8,640 点）查询 **`1.91 ms`**；20.47 MB / 226,487 行 V2 CSV 导入 **`1.03 ~ 1.76 s`** |
 | **真机停电 / 恢复识别（BLE）** | 轮询周期依赖 | 拔电确认 **`+1.36 s`**，复电确认 **`+0.99 s`**（`poll=2s, confirm=2`）；定向 `probe` 全程 **`3.87 s`** |
 | **核心计算吞吐（`river3 bench`）** | Python 解释执行 | 规则判定 **`8.54M ops/s` (117 ns)** · MQTT 解码 **`347k pkts/s` (2.88 µs)** · SECP160r1 **`402 µs`** |
-| **自动化测试覆盖** | Python pytest 套件 | **`121` 项 Rust 单元与集成测试**（9 crates 全量通过，`clippy -D warnings` 零告警） |
+| **自动化测试覆盖** | Python pytest 套件 | **`129` 项 Rust 单元与集成测试**（9 crates 全量通过，`clippy -D warnings` 零告警；含 10 万行并发采样延迟压测与 CI 安装包覆盖升级 E2E） |
 | **发布产物（零运行时依赖）** | PyInstaller 整包数百 MB | 三合一 EXE 原始 **`34.49 MB`**（含内嵌多字重 CJK/等宽字体与 SVG），发布 ZIP **`19.79 MB`**，安装包 **`16.92 MB`** |
 
 ---
@@ -64,7 +64,7 @@
 
 ```text
 .
-├── .github/workflows/v3-rust.yml   # 纯 Rust V3 CI（Windows 全量构建打包 + Linux 核心移植性校验）
+├── .github/workflows/v3-rust.yml   # 纯 Rust V3 CI（Windows 构建/安装包覆盖升级 E2E + MSRV 1.89 + Linux 核心校验）
 ├── config.example.toml             # 完整配置模板（完全兼容 V2 配置结构）
 ├── docs/
 │   ├── assets/                     # 实机深/浅色截图资源目录
@@ -108,10 +108,10 @@
 - **绿色便携方式**：解压 `river3-v3-windows-x86_64.zip`，复制 `config.example.toml` 为 `config.toml` 并填写设备信息，直接运行 `river3-desktop.exe`（或执行 `install-v3.ps1 -Install` 注册后台自启）。
 
 ### 2. 从源码构建（Windows x86_64 MSVC）
-需要 Rust 1.80+ MSVC 工具链（`rustfmt`、`clippy`）；如需同步生成安装包，安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php) 即可被脚本自动识别：
+需要 **Rust 1.89+** MSVC 工具链（`rustfmt`、`clippy`；以锁定 `Cargo.lock` 依赖与 CI 实际验证的 MSRV `1.89` 为准，当前 `uuid 1.29.3` 要求 `1.89`、`image 0.25.10` 要求 `1.88`）；如需同步生成安装包，安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php) 即可被脚本自动识别：
 
 ```powershell
-# 1. 格式校验、零告警静态检查与全工作区 121 项测试
+# 1. 格式校验、零告警静态检查与全工作区 129 项测试
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
 cargo test --manifest-path rust/Cargo.toml --workspace --locked
@@ -212,7 +212,7 @@ enabled = true
 
 详细对照矩阵见 [docs/v3-parity-matrix.md](docs/v3-parity-matrix.md)。
 
-- **自动化验证**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、**121/121 Rust 单元与集成测试**（含核心状态机、协议解码、DPAPI/SQLite、通知调度、传输层、守护进程与桌面端深/浅双主题无头渲染测试）以及 CLI 离线回放与 Windows Release 打包全量通过。
+- **自动化验证**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、**129/129 Rust 单元与集成测试**（含核心状态机、协议解码、两阶段关机租约恢复、SQLite 索引计划与 10 万行后台分批清理并发采样延迟测试、DPAPI/通知/传输/守护进程与桌面端深/浅双主题无头渲染测试），以及 Windows CI 的 **MSRV 1.89 编译校验**、CLI 离线回放与 **Inno Setup 安装包 V2 覆盖升级 E2E 验证**（DPAPI 凭据可读、历史幂等去重、计划任务自启与迁移失败诊断可见）。
 - **实体硬件验收（Windows 11 + EcoFlow RIVER 3）**：已通过 WinRT BLE 零外网直连、EcoFlow CN App TLS 1.3 MQTT、Auto 自动降级与热重载回切、实机拔电/复电时间线、真实 `shutdown /s /t 90` 触发与磁盘租约持久化、手动撤销防复发、GUI 强杀进程隔离、单实例拦截、Web/SSE、原生独立 AUMID WinRT Toast 及 226,487 行真实 V2 历史导入验收。
 - **长期与按需验证边界**：168 小时连续长稳压测（内置 [soak_sampler.ps1](rust/tools/soak_sampler.ps1)）、实机未撤销倒计时期间复电自动 `shutdown /a` 撤防（已通过自动化集成测试）、线上 OpenAPI 密钥 / 物理 USB HID UPS / 多设备并发与 SECP160r1 常量时间标量乘后续加固；如需运行跨语言差分脚本 [diff_v2_v3.py](rust/tools/diff_v2_v3.py)，请检出 `v2.2.0` 标签目录并将其加入 `PYTHONPATH`。
 

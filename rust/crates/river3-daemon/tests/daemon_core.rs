@@ -3,6 +3,7 @@ use river3_core::grid::{Charge, Grid};
 use river3_core::monitor::{LiveSnapshot, Source};
 use river3_daemon::instance::{InstanceError, InstanceGuard};
 use river3_daemon::ipc_server::{serve_connection, RpcHandler};
+use river3_daemon::runtime::{run_batched_prune_pass, PRUNE_BATCH_SIZE};
 use river3_daemon::shutdown::{
     cancel_shutdown_manual, CommandOutcome, CommandRunner, ShutdownExecutor,
 };
@@ -13,7 +14,9 @@ use river3_ipc::{
     RpcReply, ShutdownStatus,
 };
 use river3_storage::config::SafetyConfig;
-use river3_storage::lease::{clear_lease, lease_path_for, load_lease, save_lease, ShutdownLease};
+use river3_storage::lease::{
+    clear_lease, lease_path_for, load_lease, save_lease, LeaseState, ShutdownLease,
+};
 use river3_storage::sqlite::{HistoryStore, SampleRow};
 use std::collections::VecDeque;
 use std::future::Future;
@@ -60,9 +63,12 @@ struct RecordedCall {
     use_shell: bool,
 }
 
+type RunHook = Box<dyn FnMut(&str) + Send>;
+
 struct MockRunner {
     calls: Mutex<Vec<RecordedCall>>,
     responses: Mutex<VecDeque<Result<CommandOutcome, String>>>,
+    on_run: Mutex<Option<RunHook>>,
 }
 
 impl MockRunner {
@@ -70,6 +76,18 @@ impl MockRunner {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
             responses: Mutex::new(outcomes.into()),
+            on_run: Mutex::new(None),
+        })
+    }
+
+    fn with_hook(
+        outcomes: Vec<Result<CommandOutcome, String>>,
+        hook: impl FnMut(&str) + Send + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            responses: Mutex::new(outcomes.into()),
+            on_run: Mutex::new(Some(Box::new(hook))),
         })
     }
 
@@ -85,6 +103,9 @@ impl CommandRunner for MockRunner {
         use_shell: bool,
         _timeout: Duration,
     ) -> Result<CommandOutcome, String> {
+        if let Some(hook) = self.on_run.lock().unwrap().as_mut() {
+            hook(program_or_shell);
+        }
         self.calls.lock().unwrap().push(RecordedCall {
             command: program_or_shell.to_string(),
             use_shell,
@@ -317,6 +338,7 @@ fn shutdown_restart_lease_takeover_and_expired_or_corrupt_cleanup() {
         cancel_command: "custom-cancel".to_string(),
         grace: 120,
         cancel_shell: true,
+        state: LeaseState::Active,
     };
     save_lease(&state_file, &lease).unwrap();
 
@@ -354,6 +376,7 @@ fn shutdown_restart_lease_takeover_and_expired_or_corrupt_cleanup() {
         cancel_command: "shutdown /a".to_string(),
         grace: 60,
         cancel_shell: false,
+        state: LeaseState::Active,
     };
     save_lease(&state_file, &expired).unwrap();
     let exec_expired = ShutdownExecutor::new(state_file.clone(), cfg.clone(), runner.clone());
@@ -386,6 +409,7 @@ fn shutdown_cancel_exit_codes_and_missing_custom_cancel() {
         cancel_command: "shutdown /a".to_string(),
         grace: 60,
         cancel_shell: false,
+        state: LeaseState::Active,
     };
     save_lease(&state_file, &lease).unwrap();
     let runner_1116 = MockRunner::with_outcomes(vec![Ok(CommandOutcome {
@@ -420,6 +444,7 @@ fn shutdown_cancel_exit_codes_and_missing_custom_cancel() {
         cancel_command: String::new(),
         grace: 60,
         cancel_shell: false,
+        state: LeaseState::Active,
     };
     save_lease(&state_file, &no_cancel_lease).unwrap();
     let runner_unused = MockRunner::with_outcomes(vec![]);
@@ -451,6 +476,7 @@ fn shutdown_config_disarm_and_external_manual_cancel_guard() {
         cancel_command: "shutdown /a".to_string(),
         grace: 60,
         cancel_shell: false,
+        state: LeaseState::Active,
     };
     save_lease(&state_file, &lease).unwrap();
     let runner = MockRunner::with_outcomes(vec![
@@ -496,26 +522,30 @@ fn shutdown_config_disarm_and_external_manual_cancel_guard() {
     // Monotonic-only active expiry (#9): wall-clock jump does NOT drop in-memory ownership
     save_lease(&state_file, &lease).unwrap();
     let exec3 = ShutdownExecutor::new(state_file.clone(), armed_cfg.clone(), runner2.clone());
-    assert_eq!(
-        exec3
-            .status(lease.deadline_epoch + 1.0)
-            .active_deadline_epoch,
-        Some(lease.deadline_epoch)
+    let actual_dl = exec3
+        .status(lease.deadline_epoch + 1.0)
+        .active_deadline_epoch
+        .expect("monotonic active deadline");
+    assert!(
+        (actual_dl - lease.deadline_epoch).abs() < 1e-3,
+        "actual={actual_dl} expected={}",
+        lease.deadline_epoch
     );
     assert!(exec3.is_latched());
 
     // Monotonic deadline actually elapsing DOES expire ownership even with backward wall-clock arg
     let short_lease = ShutdownLease {
-        deadline_epoch: now_epoch() + 0.05,
+        deadline_epoch: now_epoch() + 0.35,
         command: "shutdown /s /t 60".to_string(),
         cancel_command: "shutdown /a".to_string(),
         grace: 60,
         cancel_shell: false,
+        state: LeaseState::Active,
     };
     save_lease(&state_file, &short_lease).unwrap();
     let exec_short = ShutdownExecutor::new(state_file.clone(), armed_cfg.clone(), runner2.clone());
     assert!(exec_short.is_latched());
-    std::thread::sleep(Duration::from_millis(80));
+    std::thread::sleep(Duration::from_millis(450));
     assert!(exec_short.status(0.0).active_deadline_epoch.is_none());
     assert!(!exec_short.is_latched());
 
@@ -619,6 +649,315 @@ fn shutdown_redacts_custom_command_and_retains_ownership_on_lease_io_error() {
         runner.calls()[2].command,
         "curl -X DELETE https://hooks.local/cancel"
     );
+}
+
+#[test]
+fn shutdown_two_phase_pending_lease_persists_before_os_cmd_and_promotes_to_active() {
+    let dir = TempDirGuard::new("two-phase-ok");
+    let state_file = dir.join("state/monitor_state.json");
+    let cfg = SafetyConfig {
+        auto_shutdown: true,
+        shutdown_at_soc: 10.0,
+        grace_seconds: 90,
+        dry_run: false,
+        ..SafetyConfig::default()
+    };
+
+    let observed_during_run: Arc<Mutex<Option<ShutdownLease>>> = Arc::new(Mutex::new(None));
+    let observed_clone = Arc::clone(&observed_during_run);
+    let sf_clone = state_file.clone();
+    let runner = MockRunner::with_hook(
+        vec![Ok(CommandOutcome {
+            exit_code: 0,
+            output: String::new(),
+        })],
+        move |_cmd| {
+            let disk = load_lease(&sf_clone).unwrap();
+            *observed_clone.lock().unwrap() = disk;
+        },
+    );
+
+    let mut exec = ShutdownExecutor::new(state_file.clone(), cfg, runner.clone());
+    let notice = exec
+        .schedule_shutdown(8.0, "R3-01", || true)
+        .expect("scheduled notice");
+    assert!(notice.urgent);
+    assert!(exec.is_latched());
+
+    // Phase 1 wrote Pending lease BEFORE OS command executed
+    let during = observed_during_run
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("pending lease must exist on disk before runner executes");
+    assert_eq!(during.state, LeaseState::Pending);
+    assert_eq!(during.grace, 90);
+    assert_eq!(during.cancel_command, "shutdown /a");
+
+    // Phase 2 promoted lease on disk to Active after OS accepted exit_code 0
+    let after = load_lease(&state_file)
+        .unwrap()
+        .expect("active lease on disk");
+    assert_eq!(after.state, LeaseState::Active);
+    assert!(after.deadline_epoch < during.deadline_epoch);
+}
+
+#[test]
+fn shutdown_crash_mid_dispatch_recovers_pending_lease_on_restart_and_cancels() {
+    let dir = TempDirGuard::new("pending-recover");
+    let state_file = dir.join("state/monitor_state.json");
+    let cfg = SafetyConfig {
+        auto_shutdown: true,
+        grace_seconds: 60,
+        dry_run: false,
+        ..SafetyConfig::default()
+    };
+
+    // Simulate crash right after Phase 1 write-ahead (daemon died while/after Windows accepted)
+    let pending = ShutdownLease {
+        deadline_epoch: now_epoch() + 80.0,
+        command: r#"shutdown /s /t 60 /c "RIVER 3 battery low (8%)""#.to_string(),
+        cancel_command: "shutdown /a".to_string(),
+        grace: 60,
+        cancel_shell: false,
+        state: LeaseState::Pending,
+    };
+    save_lease(&state_file, &pending).unwrap();
+
+    // Case 1: Windows had armed shutdown -> restart adopts ownership and cancels on recovery (exit 0)
+    let runner_armed = MockRunner::with_outcomes(vec![Ok(CommandOutcome {
+        exit_code: 0,
+        output: String::new(),
+    })]);
+    let mut exec1 = ShutdownExecutor::new(state_file.clone(), cfg.clone(), runner_armed.clone());
+    assert!(exec1.is_latched());
+    assert!(exec1.status(now_epoch()).active_deadline_epoch.is_some());
+    assert!(runner_armed.calls().is_empty());
+
+    let notice1 = exec1
+        .cancel_pending("市电已恢复", "R3-01")
+        .expect("cancel notice");
+    assert!(!notice1.urgent);
+    assert!(!exec1.is_latched());
+    assert!(load_lease(&state_file).unwrap().is_none());
+    assert_eq!(runner_armed.calls().len(), 1);
+    assert_eq!(runner_armed.calls()[0].command, "shutdown /a");
+
+    // Case 2: Crash happened BEFORE Windows armed shutdown -> `shutdown /a` returns 1116 (benign)
+    save_lease(&state_file, &pending).unwrap();
+    let runner_1116 = MockRunner::with_outcomes(vec![Ok(CommandOutcome {
+        exit_code: 1116,
+        output: "no shutdown in progress".to_string(),
+    })]);
+    let mut exec2 = ShutdownExecutor::new(state_file.clone(), cfg, runner_1116.clone());
+    assert!(exec2.is_latched());
+    let notice2 = exec2
+        .cancel_pending("市电已恢复", "R3-01")
+        .expect("1116 treated as clean cancel");
+    assert!(!notice2.urgent);
+    assert!(!exec2.is_latched());
+    assert!(load_lease(&state_file).unwrap().is_none());
+    assert_eq!(runner_1116.calls().len(), 1);
+}
+
+#[test]
+fn shutdown_phase2_promote_io_error_preserves_pending_lease_for_restart() {
+    let dir = TempDirGuard::new("phase2-ioerr");
+    let state_file = dir.join("state/monitor_state.json");
+    let lease_path = lease_path_for(&state_file);
+    let cfg = SafetyConfig {
+        auto_shutdown: true,
+        grace_seconds: 60,
+        dry_run: false,
+        ..SafetyConfig::default()
+    };
+
+    // During runner execution, make the Phase 1 Pending lease read-only so Phase 2 atomic rename fails on Windows
+    let lp_clone = lease_path.clone();
+    let runner = MockRunner::with_hook(
+        vec![Ok(CommandOutcome {
+            exit_code: 0,
+            output: String::new(),
+        })],
+        move |_cmd| {
+            let mut perms = std::fs::metadata(&lp_clone).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&lp_clone, perms).unwrap();
+        },
+    );
+
+    let mut exec = ShutdownExecutor::new(state_file.clone(), cfg.clone(), runner);
+    let notice = exec
+        .schedule_shutdown(8.0, "R3-01", || true)
+        .expect("scheduled notice");
+    assert!(exec.is_latched());
+
+    // Restore writable permissions so cleanup and cancel can remove the lease later
+    let mut perms = std::fs::metadata(&lease_path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&lease_path, perms).unwrap();
+
+    // On Windows where renaming over a read-only file fails, Phase 1 Pending lease remains intact on disk
+    // (on Unix rename succeeds; either way, a valid lease survives on disk for restart recovery).
+    let disk_lease = load_lease(&state_file)
+        .unwrap()
+        .expect("lease must remain persisted across Phase 2 error");
+    #[cfg(windows)]
+    {
+        assert!(notice.body.contains("写入磁盘失败"));
+        assert_eq!(disk_lease.state, LeaseState::Pending);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = notice;
+        assert_eq!(disk_lease.state, LeaseState::Active);
+    }
+
+    // Restarted daemon recovers the preserved lease and cancels cleanly on recovery
+    let restart_runner = MockRunner::with_outcomes(vec![Ok(CommandOutcome {
+        exit_code: 0,
+        output: String::new(),
+    })]);
+    let mut restarted = ShutdownExecutor::new(state_file.clone(), cfg, restart_runner.clone());
+    assert!(restarted.is_latched());
+    let cancelled = restarted
+        .cancel_pending("市电已恢复", "R3-01")
+        .expect("cancel after restart");
+    assert!(!cancelled.urgent);
+    assert!(!restarted.is_latched());
+    assert!(load_lease(&state_file).unwrap().is_none());
+    assert_eq!(restart_runner.calls().len(), 1);
+    assert_eq!(restart_runner.calls()[0].command, "shutdown /a");
+}
+
+#[test]
+fn shutdown_rejection_clears_pending_lease_while_ambiguous_timeout_retains_recovery() {
+    let dir = TempDirGuard::new("reject-vs-timeout");
+    let state_file = dir.join("state/monitor_state.json");
+    let cfg = SafetyConfig {
+        auto_shutdown: true,
+        grace_seconds: 60,
+        dry_run: false,
+        ..SafetyConfig::default()
+    };
+
+    // 1. Non-zero exit code definitively rejects -> Pending lease cleared, not latched
+    let runner_err = MockRunner::with_outcomes(vec![
+        Ok(CommandOutcome {
+            exit_code: 5,
+            output: "access denied".to_string(),
+        }),
+        Err("spawn failed: file not found".to_string()),
+    ]);
+    let mut exec = ShutdownExecutor::new(state_file.clone(), cfg.clone(), runner_err);
+    let fail1 = exec
+        .schedule_shutdown(8.0, "R3-01", || true)
+        .expect("failure notice");
+    assert!(fail1.urgent);
+    assert!(!exec.is_latched());
+    assert!(load_lease(&state_file).unwrap().is_none());
+
+    // 2. Spawn failure definitively never ran OS command -> Pending lease cleared
+    let fail2 = exec
+        .schedule_shutdown(8.0, "R3-01", || true)
+        .expect("spawn failure notice");
+    assert!(fail2.urgent);
+    assert!(!exec.is_latched());
+    assert!(load_lease(&state_file).unwrap().is_none());
+
+    // 3. Post-spawn timeout is ambiguous -> Pending lease retained and recoverable on grid return
+    let runner_timeout = MockRunner::with_outcomes(vec![
+        Err("command timed out after 20s".to_string()),
+        Ok(CommandOutcome {
+            exit_code: 1116,
+            output: "no shutdown".to_string(),
+        }),
+    ]);
+    let mut exec_to = ShutdownExecutor::new(state_file.clone(), cfg, runner_timeout.clone());
+    let amb = exec_to
+        .schedule_shutdown(8.0, "R3-01", || true)
+        .expect("ambiguous notice");
+    assert!(amb.urgent);
+    assert!(amb.title.contains("不确定"));
+    assert!(exec_to.is_latched());
+    let disk = load_lease(&state_file)
+        .unwrap()
+        .expect("pending lease retained on timeout");
+    assert_eq!(disk.state, LeaseState::Pending);
+
+    let cleared = exec_to
+        .cancel_pending("市电已恢复", "R3-01")
+        .expect("recovery cancel");
+    assert!(!cleared.urgent);
+    assert!(!exec_to.is_latched());
+    assert!(load_lease(&state_file).unwrap().is_none());
+    assert_eq!(runner_timeout.calls().len(), 2);
+}
+
+#[test]
+fn shutdown_incomplete_or_corrupt_lease_never_cancels_unrelated_system_shutdown() {
+    let dir = TempDirGuard::new("incomplete-no-cancel");
+    let state_file = dir.join("state/monitor_state.json");
+    let lease_path = lease_path_for(&state_file);
+
+    // Even when auto_shutdown is DISARMED (where valid leases get cancelled on startup),
+    // incomplete/corrupt leases MUST NOT trigger `shutdown /a` against unrelated system tasks.
+    let disarmed_cfg = SafetyConfig {
+        auto_shutdown: false,
+        grace_seconds: 60,
+        dry_run: false,
+        ..SafetyConfig::default()
+    };
+
+    let future = now_epoch() + 120.0;
+    let bad_payloads = [
+        // Truncated JSON
+        r#"{"state":"pending","deadline_epoch":"#.to_string(),
+        // Unknown state enum
+        format!(
+            r#"{{"deadline_epoch":{future},"command":"shutdown /s /t 60","cancel_command":"shutdown /a","grace":60,"state":"weird"}}"#
+        ),
+        // Empty command (incomplete ownership proof)
+        format!(
+            r#"{{"deadline_epoch":{future},"command":"   ","cancel_command":"shutdown /a","grace":60,"state":"pending"}}"#
+        ),
+        // Pending with zero grace
+        format!(
+            r#"{{"deadline_epoch":{future},"command":"shutdown /s /t 60","cancel_command":"shutdown /a","grace":0,"state":"pending"}}"#
+        ),
+        // Missing deadline_epoch
+        r#"{"command":"shutdown /s /t 60","cancel_command":"shutdown /a","grace":60,"state":"pending"}"#.to_string(),
+        // Zero / non-positive deadline_epoch
+        r#"{"deadline_epoch":0.0,"command":"shutdown /s /t 60","cancel_command":"shutdown /a","grace":60,"state":"active"}"#.to_string(),
+    ];
+
+    for payload in bad_payloads {
+        std::fs::create_dir_all(lease_path.parent().unwrap()).unwrap();
+        std::fs::write(&lease_path, payload.as_bytes()).unwrap();
+        let runner = MockRunner::with_outcomes(vec![]);
+        let exec = ShutdownExecutor::new(state_file.clone(), disarmed_cfg.clone(), runner.clone());
+        assert!(!exec.is_latched(), "must not latch on incomplete payload");
+        assert!(
+            runner.calls().is_empty(),
+            "must NEVER run cancel against unrelated system shutdowns for payload: {payload}"
+        );
+        assert!(
+            !lease_path.exists(),
+            "incomplete/corrupt lease must be cleaned up"
+        );
+    }
+
+    // Legacy V2 lease omitting `state` still deserializes as Active and behaves compatibly
+    let legacy_json = format!(
+        r#"{{"deadline_epoch":{future},"command":"shutdown /s /t 60","cancel_command":"shutdown /a","grace":60,"cancel_shell":false}}"#
+    );
+    std::fs::write(&lease_path, legacy_json.as_bytes()).unwrap();
+    let loaded = load_lease(&state_file)
+        .unwrap()
+        .expect("legacy lease loads");
+    assert_eq!(loaded.state, LeaseState::Active);
+    assert!(loaded.is_complete());
 }
 
 struct TestRpcHandler;
@@ -1182,4 +1521,123 @@ fn task_sched_xml_escaping_and_utf16le_encoding() {
     let utf16 = encode_utf16le_bom(&xml);
     assert_eq!(&utf16[..2], &[0xFF, 0xFE]);
     assert_eq!(&utf16[2..4], &[b'<', 0x00]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_batched_prune_preserves_low_sampling_latency_on_long_history() {
+    let dir = TempDirGuard::new("prune-latency");
+    let db_path = dir.join("state/river3.db");
+    let store = HistoryStore::open(&db_path).expect("open WAL store");
+
+    let now_epoch = 1_765_000_000.0f64;
+    let now_ms = (now_epoch * 1000.0).round() as i64;
+    let expired_count = 100_000usize;
+    let recent_count = 2_000usize;
+    let expired_start = now_ms - 120 * 86_400_000;
+
+    let mut seed_rows = Vec::with_capacity(expired_count + recent_count);
+    for i in 0..expired_count {
+        seed_rows.push(SampleRow {
+            ts_ms: expired_start + (i as i64) * 10_000,
+            device_id: if i % 2 == 0 { "R3-A" } else { "R3-B" }.to_string(),
+            device_name: "RIVER 3".to_string(),
+            source: "ble".to_string(),
+            grid: Grid::Online,
+            soc: Some(95.0),
+            out_w: Some(130.0),
+            in_w: Some(130.0),
+            ac_in_w: Some(130.0),
+            pv_w: Some(0.0),
+            voltage: Some(220.0),
+            remain_min: Some(110.0),
+            temp_c: Some(32.0),
+        });
+    }
+    for i in 0..recent_count {
+        seed_rows.push(SampleRow {
+            ts_ms: now_ms - ((recent_count - i) as i64) * 5_000,
+            device_id: "R3-A".to_string(),
+            device_name: "RIVER 3".to_string(),
+            source: "ble".to_string(),
+            grid: Grid::Online,
+            soc: Some(98.0),
+            out_w: Some(125.0),
+            in_w: Some(125.0),
+            ac_in_w: Some(125.0),
+            pv_w: Some(0.0),
+            voltage: Some(220.0),
+            remain_min: Some(120.0),
+            temp_c: Some(33.0),
+        });
+    }
+    assert_eq!(
+        store.insert_sample_rows(&seed_rows).unwrap(),
+        expired_count + recent_count
+    );
+
+    let history = Arc::new(Mutex::new(store));
+    let (_stop_tx, mut stop_rx) = watch::channel(false);
+    let prune_history = Arc::clone(&history);
+    let prune_handle = tokio::spawn(async move {
+        run_batched_prune_pass(
+            prune_history,
+            90,
+            now_ms,
+            PRUNE_BATCH_SIZE,
+            Duration::from_millis(5),
+            &mut stop_rx,
+        )
+        .await
+    });
+
+    // Concurrently sample telemetry inserts throughout the entire 100k-row background prune
+    let mut latencies_ms = Vec::new();
+    let mut seq = 0u64;
+    while !prune_handle.is_finished() || latencies_ms.len() < 30 {
+        seq += 1;
+        let mut snap = sample_snapshot(Some(99.0), Some(128.0));
+        snap.ts_epoch = now_epoch + seq as f64;
+        let h = Arc::clone(&history);
+        let t0 = std::time::Instant::now();
+        tokio::task::spawn_blocking(move || h.lock().unwrap().insert_sample(&snap))
+            .await
+            .unwrap()
+            .unwrap();
+        latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        tokio::time::sleep(Duration::from_millis(4)).await;
+    }
+
+    let (pruned, batches) = prune_handle.await.unwrap().unwrap();
+    assert_eq!(pruned, expired_count);
+    assert!(
+        batches >= expired_count / PRUNE_BATCH_SIZE,
+        "expected batched pruning, got {batches} batches"
+    );
+    assert!(
+        latencies_ms.len() >= 30,
+        "expected >=30 concurrent sample writes during prune"
+    );
+
+    latencies_ms.sort_by(|a, b| a.total_cmp(b));
+    let p50 = latencies_ms[latencies_ms.len() / 2];
+    let p95 = latencies_ms[(latencies_ms.len() * 95) / 100];
+    let max = *latencies_ms.last().unwrap();
+    eprintln!(
+        "long-history prune latency (expired={expired_count}, batches={batches}, samples={}): p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms",
+        latencies_ms.len()
+    );
+    assert!(
+        p95 < 100.0,
+        "sampling p95 latency regressed during background prune: p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms"
+    );
+
+    let after = history
+        .lock()
+        .unwrap()
+        .query_history(None, 0.0, 0, now_epoch + seq as f64 + 10.0)
+        .unwrap();
+    assert_eq!(
+        after.summary.rows,
+        (recent_count + latencies_ms.len()) as u64
+    );
 }

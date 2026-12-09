@@ -152,7 +152,7 @@ impl Policy {
             ),
             (
                 "quiet_hours",
-                self.quiet_hours.map_or(true, QuietHours::valid),
+                self.quiet_hours.is_none_or(QuietHours::valid),
             ),
             ("quiet_hours_min_soc", percent(self.quiet_hours_min_soc)),
             ("shutdown_soc", percent(self.shutdown_soc)),
@@ -294,7 +294,7 @@ fn reminder_due(now: u64, previous: u64, minutes: u32) -> bool {
 }
 
 fn newer(stamp: Option<u64>, watermark: Option<u64>) -> bool {
-    stamp.is_some_and(|at| watermark.map_or(true, |last| at > last))
+    stamp.is_some_and(|at| watermark.is_none_or(|last| at > last))
 }
 
 impl MonitorEngine {

@@ -142,6 +142,42 @@ impl HistoryStore {
         Ok(())
     }
 
+    /// Inserts multiple `SampleRow` entries in a single transaction.
+    pub fn insert_sample_rows(&self, rows: &[SampleRow]) -> Result<usize, StorageError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO samples (
+                    ts_ms, device_id, device_name, source, grid, soc, out_w, in_w,
+                    ac_in_w, pv_w, voltage, remain_min, temp_c
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?;
+            for row in rows {
+                stmt.execute(params![
+                    row.ts_ms,
+                    row.device_id,
+                    row.device_name,
+                    row.source,
+                    grid_to_sql(row.grid),
+                    finite_opt(row.soc),
+                    finite_opt(row.out_w),
+                    finite_opt(row.in_w),
+                    finite_opt(row.ac_in_w),
+                    finite_opt(row.pv_w),
+                    finite_opt(row.voltage),
+                    finite_opt(row.remain_min),
+                    finite_opt(row.temp_c),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(rows.len())
+    }
+
     /// Inserts a device/system event and returns the persisted `EventRecord`.
     pub fn insert_event(
         &self,
@@ -571,6 +607,59 @@ impl HistoryStore {
         Ok(total)
     }
 
+    /// Deletes up to `batch_size` expired rows across `samples`, `events`, and `notify_audit`
+    /// in one short transaction so concurrent telemetry sampling is never stalled.
+    /// Returns the number of rows deleted in this batch (`0` means pruning is complete).
+    pub fn prune_older_than_batch(
+        &self,
+        retention_days: u32,
+        now_ms: i64,
+        batch_size: usize,
+    ) -> Result<usize, StorageError> {
+        let budget = batch_size.max(1);
+        let cutoff_ms = now_ms.saturating_sub(i64::from(retention_days) * 86_400_000);
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let mut remaining = budget;
+        let mut deleted = 0usize;
+
+        for sql in [
+            "DELETE FROM samples WHERE id IN (
+                SELECT id FROM samples WHERE ts_ms < ?1 ORDER BY ts_ms ASC LIMIT ?2
+             )",
+            "DELETE FROM events WHERE id IN (
+                SELECT id FROM events WHERE ts_ms < ?1 ORDER BY ts_ms ASC LIMIT ?2
+             )",
+            "DELETE FROM notify_audit WHERE id IN (
+                SELECT id FROM notify_audit WHERE ts_ms < ?1 ORDER BY ts_ms ASC LIMIT ?2
+             )",
+        ] {
+            if remaining == 0 {
+                break;
+            }
+            let limit = i64::try_from(remaining).unwrap_or(i64::MAX);
+            let n = tx.execute(sql, params![cutoff_ms, limit])?;
+            deleted += n;
+            remaining = remaining.saturating_sub(n);
+        }
+
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// Returns `EXPLAIN QUERY PLAN` detail lines for `sql` (used to verify index utilization).
+    pub fn explain_query_plan(&self, sql: &str) -> Result<Vec<String>, StorageError> {
+        let conn = self.lock_conn()?;
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn.prepare(&explain)?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(3))?;
+        let mut details = Vec::new();
+        for item in rows {
+            details.push(item?);
+        }
+        Ok(details)
+    }
+
     /// Generates V2-compatible daily digest summary text.
     pub fn digest_text(
         &self,
@@ -719,6 +808,7 @@ fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             temp_c REAL
         );
         CREATE INDEX IF NOT EXISTS idx_samples_dev_ts ON samples(device_id, ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts_ms);
 
         CREATE TABLE IF NOT EXISTS events (
             id INTEGER PRIMARY KEY,
@@ -741,6 +831,7 @@ fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             success INTEGER NOT NULL,
             results_json TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_notify_audit_ts ON notify_audit(ts_ms);
 
         CREATE TABLE IF NOT EXISTS meta (
             key TEXT PRIMARY KEY,

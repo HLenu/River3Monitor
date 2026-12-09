@@ -242,7 +242,7 @@ fn choose(m: &Metrics, candidates: Vec<Vec<Field>>) -> Verdict {
     for fields in candidates {
         let stamp = fields.iter().filter_map(|f| m.stamp(*f)).max().unwrap_or(0);
         // V2 keeps the first proof on ties.
-        if best.as_ref().map_or(true, |(t, _)| stamp > *t) {
+        if best.as_ref().is_none_or(|(t, _)| stamp > *t) {
             best = Some((stamp, fields));
         }
     }

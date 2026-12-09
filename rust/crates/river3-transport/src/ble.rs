@@ -201,7 +201,7 @@ async fn scan_target(
             result = describe(&peripheral) => result?,
         };
         if info.name.to_ascii_uppercase().starts_with(&prefix)
-            && closest.as_ref().map_or(true, |(rssi, _)| info.rssi > *rssi)
+            && closest.as_ref().is_none_or(|(rssi, _)| info.rssi > *rssi)
         {
             closest = Some((info.rssi, peripheral));
         }

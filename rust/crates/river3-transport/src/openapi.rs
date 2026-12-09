@@ -110,9 +110,9 @@ impl OpenApiSource {
                 .and_then(retry_after)
                 .unwrap_or(DEFAULT_COOLDOWN);
             let mut cooldown = lock(&self.cooldown);
-            if cooldown.map_or(true, |(since, existing)| {
-                delay >= existing.saturating_sub(since.elapsed())
-            }) {
+            if cooldown
+                .is_none_or(|(since, existing)| delay >= existing.saturating_sub(since.elapsed()))
+            {
                 *cooldown = Some((Instant::now(), delay));
             }
             return Err(TransportError::RateLimited(delay));

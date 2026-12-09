@@ -105,7 +105,7 @@ fn parses_all_command_paths_and_flags() {
             "river3 doctor",
         ),
         (&["encrypt-config", "--decrypt"], "river3 encrypt-config"),
-        (&["migrate"], "river3 migrate"),
+        (&["migrate", "--log-file", "migrate.log"], "river3 migrate"),
         (
             &[
                 "heartbeat-send",
@@ -216,4 +216,106 @@ fn replay_frames_rejects_bad_input_with_line_number() {
     let output = invoke(&["replay-frames"], Some("# header\n1000 1 mqtt-hex abc\n"));
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("stdin line 2"));
+}
+
+#[test]
+fn migrate_writes_diagnostic_log_on_success_idempotency_and_failure() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("river3-cli-migrate-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(dir.join("logs")).unwrap();
+
+    let cfg_path = dir.join("config.toml");
+    let csv_path = dir.join("logs/history.csv");
+    let log_path = dir.join("logs/migrate.log");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[ecoflow]
+source = "heartbeat"
+device_name = "V2-RIVER"
+
+[monitor]
+battery_wh = 288
+history_file = "logs/history.csv"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &csv_path,
+        "ts,time,device,source,grid,soc,out_w,in_w,remain_min,temp\n\
+         1765000001,2026-12-09 10:00:01,V2-RIVER,ble,1,95.0,120,120,110,32\n\
+         1765000061,2026-12-09 10:01:01,V2-RIVER,ble,1,96.0,118,118,112,32\n",
+    )
+    .unwrap();
+
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+    let log_s = log_path.to_string_lossy().into_owned();
+
+    // First migrate imports 2 rows and writes status=OK
+    let out1 = invoke(&["--config", &cfg_s, "migrate", "--log-file", &log_s], None);
+    let stdout1 = success(&out1);
+    assert!(stdout1.contains("History rows imported        2"));
+    let log1 = std::fs::read_to_string(&log_path).unwrap();
+    assert!(log1.contains("status=OK"));
+    assert!(log1.contains("History rows imported        2"));
+
+    // Second migrate is strictly idempotent (0 duplicate rows)
+    let out2 = invoke(&["--config", &cfg_s, "migrate", "--log-file", &log_s], None);
+    let stdout2 = success(&out2);
+    assert!(stdout2.contains("History rows imported        0"));
+
+    // Failure case: corrupt DPAPI secret (or invalid TOML) surfaces concrete reason in log & stderr
+    let bad_cfg = dir.join("bad_config.toml");
+    let bad_log = dir.join("logs/migrate_fail.log");
+    std::fs::write(
+        &bad_cfg,
+        "[ecoflow]\napp_password = \"dpapi:!!!corrupt-dpapi-blob!!!\"\n",
+    )
+    .unwrap();
+    let bad_cfg_s = bad_cfg.to_string_lossy().into_owned();
+    let bad_log_s = bad_log.to_string_lossy().into_owned();
+    let out_bad = invoke(
+        &["--config", &bad_cfg_s, "migrate", "--log-file", &bad_log_s],
+        None,
+    );
+    #[cfg(windows)]
+    {
+        assert!(!out_bad.status.success());
+        let stderr = String::from_utf8_lossy(&out_bad.stderr);
+        assert!(stderr.contains("ecoflow.app_password"), "stderr={stderr}");
+        let fail_log = std::fs::read_to_string(&bad_log).unwrap();
+        assert!(fail_log.contains("status=FAILED"));
+        assert!(fail_log.contains("ecoflow.app_password"));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = out_bad;
+    }
+
+    // Syntax error in TOML also gets recorded in log_file before load_config bails
+    let broken_toml = dir.join("broken.toml");
+    let broken_log = dir.join("logs/broken_fail.log");
+    std::fs::write(&broken_toml, "[ecoflow\nnot valid toml").unwrap();
+    let broken_s = broken_toml.to_string_lossy().into_owned();
+    let broken_log_s = broken_log.to_string_lossy().into_owned();
+    let out_broken = invoke(
+        &[
+            "--config",
+            &broken_s,
+            "migrate",
+            "--log-file",
+            &broken_log_s,
+        ],
+        None,
+    );
+    assert!(!out_broken.status.success());
+    let broken_log_text = std::fs::read_to_string(&broken_log).unwrap();
+    assert!(broken_log_text.contains("status=FAILED"));
+    assert!(broken_log_text.contains("error:"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

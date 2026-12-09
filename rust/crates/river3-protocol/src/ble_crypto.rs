@@ -116,7 +116,12 @@ pub fn auth_payload(user_id: &str, serial: &str) -> [u8; 32] {
     digest.update(user_id.as_bytes());
     digest.update(serial.as_bytes());
     let mut payload = [0; 32];
-    for (pair, byte) in payload.chunks_exact_mut(2).zip(digest.finalize()) {
+    for (pair, byte) in payload
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(digest.finalize())
+    {
         pair[0] = HEX[usize::from(byte >> 4)];
         pair[1] = HEX[usize::from(byte & 0x0f)];
     }

@@ -33,7 +33,7 @@ impl HeartbeatState {
         };
         let mut fields = text.split_whitespace();
         fields.next() == Some("hb")
-            && self.token.as_ref().map_or(true, |token| {
+            && self.token.as_ref().is_none_or(|token| {
                 fields
                     .next()
                     .is_some_and(|field| bool::from(token.as_bytes().ct_eq(field.as_bytes())))

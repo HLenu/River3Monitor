@@ -98,8 +98,6 @@ Name: "{group}\卸载 {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#DesktopExe}"; Parameters: "--config ""{app}\config.toml"""; IconFilename: "{app}\app.ico"; Tasks: desktopicon
 
 [Run]
-; Idempotent V2 -> V3 config & history.csv -> SQLite WAL migration on every install/upgrade
-Filename: "{app}\{#CliExe}"; Parameters: "--config ""{app}\config.toml"" migrate"; Flags: runhidden waituntilterminated; StatusMsg: "正在迁移配置与历史数据至 SQLite…"
 ; Register/update Windows Task Scheduler autostart (non-fatal if host security policy restricts it)
 Filename: "{app}\{#CliExe}"; Parameters: "--config ""{app}\config.toml"" daemon install"; Flags: runhidden waituntilterminated; Tasks: autostart; StatusMsg: "正在注册后台监控计划任务…"
 ; Start detached headless background daemon immediately after install/upgrade
@@ -151,4 +149,67 @@ begin
   ExecSilent('taskkill.exe', '/F /IM River3Monitor.exe');
 
   Sleep(800);
+end;
+
+function ReadUtf8LogSnippet(const FileName: string): string;
+var
+  Lines: TArrayOfString;
+  I, MaxLines: Integer;
+begin
+  Result := '';
+  if not LoadStringsFromFile(FileName, Lines) then
+    Exit;
+  MaxLines := GetArrayLength(Lines);
+  if MaxLines > 12 then
+    MaxLines := 12;
+  for I := 0 to MaxLines - 1 do
+  begin
+    if I > 0 then
+      Result := Result + #13#10;
+    Result := Result + Lines[I];
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  AppDir, CliPath, CfgPath, MigrateLog, Params, ReasonText: string;
+  ResultCode: Integer;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+
+  AppDir := ExpandConstant('{app}');
+  CliPath := AddBackslash(AppDir) + '{#CliExe}';
+  CfgPath := AddBackslash(AppDir) + 'config.toml';
+  MigrateLog := AddBackslash(AppDir) + 'logs\migrate.log';
+  Params := '--config "' + CfgPath + '" migrate --log-file "' + MigrateLog + '"';
+
+  Log('Running V2/V3 migration: ' + CliPath + ' ' + Params);
+  if not Exec(CliPath, Params, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    ReasonText := '无法启动迁移程序 ' + CliPath + '（系统错误码 ' + IntToStr(ResultCode) + '）。';
+    Log('MIGRATION FAILED: ' + ReasonText);
+    SuppressibleMsgBox(
+      '配置或历史数据迁移失败：' + #13#10 + ReasonText + #13#10 + #13#10 +
+      '请安装完成后检查配置并手动运行 river3 migrate。',
+      mbError, MB_OK, IDOK
+    );
+  end
+  else if ResultCode <> 0 then
+  begin
+    ReasonText := ReadUtf8LogSnippet(MigrateLog);
+    if Trim(ReasonText) = '' then
+      ReasonText := 'river3 migrate 退出码 ' + IntToStr(ResultCode) + '（未生成诊断日志）。';
+    Log('MIGRATION FAILED (exit ' + IntToStr(ResultCode) + '): ' + ReasonText);
+    SuppressibleMsgBox(
+      '配置或历史数据迁移失败，原因如下：' + #13#10 + #13#10 +
+      ReasonText + #13#10 + #13#10 +
+      '完整诊断日志：' + MigrateLog,
+      mbError, MB_OK, IDOK
+    );
+  end
+  else
+  begin
+    Log('V2/V3 migration succeeded: ' + MigrateLog);
+  end;
 end;

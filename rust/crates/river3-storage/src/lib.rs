@@ -16,7 +16,7 @@ pub use config::{
 pub use error::StorageError;
 pub use lease::{
     active_deadline, clear_lease, lease_path_for, load_lease, load_monitor_state, save_lease,
-    save_monitor_state, MonitorStateJson, ShutdownLease,
+    save_monitor_state, LeaseState, MonitorStateJson, ShutdownLease,
 };
 pub use logging::{
     init_logging, init_logging_with_stream, LogEvent, LogHook, LogStream, RotatingFileWriter,
