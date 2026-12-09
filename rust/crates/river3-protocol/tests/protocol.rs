@@ -740,3 +740,24 @@ fn openapi_dotted_quota_projects_into_timestamped_metrics() {
     assert_eq!(m.charge.unwrap().value, Charge::Charging);
     assert!(cache.snapshot(102, 1).latest().is_none());
 }
+
+#[test]
+fn bms_heartbeat_temp_aliases_project_into_metrics() {
+    let mut cache = TelemetryCache::default();
+    let mut raw = river3_protocol::RawMetrics::new();
+    raw.insert("max_cell_temp".to_owned(), 36.0);
+    raw.insert("temp".to_owned(), 34.0);
+    raw.insert("soc".to_owned(), 98.0);
+    cache.merge(raw, 50);
+    let m = cache.snapshot(55, 100);
+    assert_eq!(m.temp_c.map(|d| d.value), Some(36.0));
+
+    let mut fallback = TelemetryCache::default();
+    let mut raw2 = river3_protocol::RawMetrics::new();
+    raw2.insert("temp".to_owned(), 33.0);
+    fallback.merge(raw2, 50);
+    assert_eq!(
+        fallback.snapshot(55, 100).temp_c.map(|d| d.value),
+        Some(33.0)
+    );
+}

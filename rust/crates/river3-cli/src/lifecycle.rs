@@ -24,6 +24,7 @@ pub(crate) enum DaemonAction {
     Start,
     Stop,
     Status,
+    Reload,
     Install {
         #[arg(long, default_value = DEFAULT_TASK_NAME)]
         task_name: String,
@@ -42,6 +43,13 @@ pub(crate) async fn daemon(path: &Path, action: DaemonAction) -> Result<()> {
     match action {
         DaemonAction::Start => start(path).await,
         DaemonAction::Stop => stop(path).await,
+        DaemonAction::Reload => match ipc_call(path, IpcRequest::ReloadConfig).await? {
+            IpcPayload::Ack { message } => {
+                println!("{message}");
+                Ok(())
+            }
+            _ => bail!("unexpected response to ReloadConfig"),
+        },
         DaemonAction::Status => {
             match running_call(path, IpcRequest::Ping).await? {
                 Some(IpcPayload::Pong {

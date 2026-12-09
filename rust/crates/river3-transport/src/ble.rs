@@ -125,6 +125,53 @@ pub async fn scan_ble_devices(timeout: Duration) -> Result<Vec<ScannedBleDevice>
     Ok(devices)
 }
 
+async fn scan_address_fast(
+    adapter: &Adapter,
+    address: &str,
+    duration: Duration,
+    stopping: &mut watch::Receiver<bool>,
+    deadline: time::Instant,
+) -> Result<Option<Peripheral>, TransportError> {
+    let scan_deadline = (time::Instant::now() + duration).min(deadline);
+    let started = time::timeout(SETUP_TIMEOUT, adapter.start_scan(ScanFilter::default())).await;
+    if !matches!(&started, Ok(Ok(()))) {
+        let _ = time::timeout(CLEANUP_TIMEOUT, adapter.stop_scan()).await;
+    }
+    started
+        .map_err(|_| TransportError::Timeout("BLE start scan"))?
+        .map_err(|error| io_error("BLE start scan", error))?;
+
+    let mut found = None;
+    loop {
+        if let Ok(Ok(peripherals)) = time::timeout(CLEANUP_TIMEOUT, adapter.peripherals()).await {
+            if let Some(device) = peripherals.into_iter().find(|peripheral| {
+                peripheral
+                    .address()
+                    .to_string()
+                    .eq_ignore_ascii_case(address)
+            }) {
+                found = Some(device);
+                break;
+            }
+        }
+        if *stopping.borrow()
+            || stopping.has_changed().is_err()
+            || time::Instant::now() >= scan_deadline
+        {
+            break;
+        }
+        let next = (time::Instant::now() + Duration::from_millis(200)).min(scan_deadline);
+        tokio::select! {
+            biased;
+            () = cancelled(stopping) => break,
+            () = time::sleep_until(next) => {}
+        }
+    }
+
+    let _ = time::timeout(CLEANUP_TIMEOUT, adapter.stop_scan()).await;
+    Ok(found)
+}
+
 async fn scan_target(
     adapter: &Adapter,
     address: Option<&str>,
@@ -133,13 +180,9 @@ async fn scan_target(
     stopping: &mut watch::Receiver<bool>,
 ) -> Result<Peripheral, TransportError> {
     if let Some(address) = address {
-        let peripherals = scan(adapter, SCAN_TIME, session_end(stopping, deadline)).await?;
-        if let Some(device) = peripherals.into_iter().find(|peripheral| {
-            peripheral
-                .address()
-                .to_string()
-                .eq_ignore_ascii_case(address)
-        }) {
+        if let Some(device) =
+            scan_address_fast(adapter, address, SCAN_TIME, stopping, deadline).await?
+        {
             return Ok(device);
         }
     }
@@ -549,7 +592,11 @@ impl BleWorker {
                 .attempt(user_id, &mut authenticated, &mut stopping)
                 .await;
             if let Err(error) = result {
-                tracing::debug!(%error, "BLE session ended");
+                tracing::warn!(
+                    %error,
+                    retry_secs = backoff.as_secs(),
+                    "BLE session ended; scheduling reconnect"
+                );
             }
             if authenticated {
                 backoff = RETRY_MIN;
@@ -592,7 +639,13 @@ impl BleWorker {
                 let mut state = lock(&self.state);
                 match event {
                     SessionEvent::Connected => state.reset(),
-                    SessionEvent::Authenticated => *authenticated = true,
+                    SessionEvent::Authenticated => {
+                        *authenticated = true;
+                        tracing::info!(
+                            generation = state.generation,
+                            "BLE session authenticated; streaming telemetry"
+                        );
+                    }
                     SessionEvent::Telemetry(raw) => {
                         *authenticated = true;
                         let at_ms = monotonic_ms(self.origin);

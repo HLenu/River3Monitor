@@ -156,16 +156,30 @@ fn acquire_platform(config_path: &Path, lock_path: &Path) -> Result<InstanceGuar
     let raw_file = lock_file.as_raw_handle() as HANDLE;
     // SAFETY: `raw_file` is a valid open file handle; locking byte `[0, 1)` is non-blocking
     // and interoperable with V2 Python's `msvcrt.locking(..., LK_NBLCK, 1)`.
-    let locked = unsafe { LockFile(raw_file, 0, 0, 1, 0) };
+    // We already own the brand-new V3 Named Mutex, so retry briefly on transient
+    // `ERROR_LOCK_VIOLATION` in case a concurrent `is_instance_active()` probe is
+    // momentarily testing the lock file.
+    let mut locked = 0;
+    let mut last_lock_err = 0;
+    for attempt in 0..5 {
+        locked = unsafe { LockFile(raw_file, 0, 0, 1, 0) };
+        if locked != 0 {
+            break;
+        }
+        last_lock_err = unsafe { GetLastError() };
+        if last_lock_err != ERROR_LOCK_VIOLATION || attempt == 4 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     if locked == 0 {
-        let code = unsafe { GetLastError() };
         drop(lock_file);
         drop(mutex);
-        if code == ERROR_LOCK_VIOLATION {
+        if last_lock_err == ERROR_LOCK_VIOLATION {
             return Err(InstanceError::AlreadyRunning);
         }
         return Err(InstanceError::Io(std::io::Error::from_raw_os_error(
-            code as i32,
+            last_lock_err as i32,
         )));
     }
 
@@ -174,12 +188,14 @@ fn acquire_platform(config_path: &Path, lock_path: &Path) -> Result<InstanceGuar
 
 #[cfg(windows)]
 fn is_active_platform(config_path: &Path) -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_LOCK_VIOLATION, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::{LockFile, UnlockFile};
     use windows_sys::Win32::System::Threading::OpenMutexW;
 
     let mutex_name = mutex_name_for_config(config_path);
     let wide = to_wide_null(&mutex_name);
-    // `SYNCHRONIZE` access right = 0x0010_0000.
+    // `SYNCHRONIZE` access right = 0x0010_0000. Read-only check; never creates the mutex.
     // SAFETY: `wide` is NUL-terminated UTF-16.
     let existing = unsafe { OpenMutexW(0x0010_0000, 0, wide.as_ptr()) };
     if !existing.is_null() {
@@ -188,14 +204,25 @@ fn is_active_platform(config_path: &Path) -> bool {
         return true;
     }
 
+    // Also probe V2 `.monitor.lock` without creating the V3 Named Mutex so concurrent
+    // `is_instance_active()` calls can never steal the mutex from a starting daemon.
     let lock_path = lock_path_for(config_path);
-    if !lock_path.exists() {
+    let Ok(lock_file) = OpenOptions::new().read(true).open(&lock_path) else {
         return false;
+    };
+    let raw_file = lock_file.as_raw_handle() as HANDLE;
+    // SAFETY: `raw_file` is a valid open file handle.
+    let locked = unsafe { LockFile(raw_file, 0, 0, 1, 0) };
+    if locked != 0 {
+        // SAFETY: immediately release the byte lock we just tested.
+        unsafe {
+            UnlockFile(raw_file, 0, 0, 1, 0);
+        }
+        false
+    } else {
+        let code = unsafe { GetLastError() };
+        code == ERROR_LOCK_VIOLATION
     }
-    matches!(
-        InstanceGuard::try_acquire(config_path),
-        Err(InstanceError::AlreadyRunning)
-    )
 }
 
 #[cfg(windows)]

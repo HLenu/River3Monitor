@@ -391,6 +391,8 @@ const PLUG_FLAGS: &[&str] = &[
 ];
 const TEMPERATURES: &[&str] = &[
     "bms_max_cell_temp",
+    "max_cell_temp",
+    "temp",
     "temperature",
     "inv_temperature",
     "cell_temp",

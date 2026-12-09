@@ -1,7 +1,8 @@
-//! Windows Task Scheduler integration using UTF-16LE XML and `schtasks.exe` (no PowerShell/COM STA).
+//! Windows Task Scheduler integration using native Windows `ITaskService` COM API
+//! (zero `schtasks.exe` subprocess, locale-independent, and no temp XML files).
 
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_TASK_NAME: &str = "EcoFlow-River3-Monitor";
 
@@ -12,6 +13,17 @@ pub struct TaskStatus {
     pub state: String,
     pub target: Option<String>,
     pub detail: String,
+}
+
+fn strip_extended_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
 }
 
 /// Escapes XML special characters for Task Scheduler 1.2 XML elements.
@@ -32,9 +44,11 @@ pub fn escape_xml(input: &str) -> String {
 
 /// Builds a Task Scheduler 1.2 XML definition matching V2 operational reliability settings.
 pub fn build_task_xml(exe_path: &Path, config_path: &Path, user_id: &str) -> String {
-    let exe_str = exe_path.to_string_lossy();
-    let cfg_str = config_path.to_string_lossy();
-    let workdir = exe_path
+    let exe_clean = strip_extended_prefix(exe_path.to_path_buf());
+    let cfg_clean = strip_extended_prefix(config_path.to_path_buf());
+    let exe_str = exe_clean.to_string_lossy();
+    let cfg_str = cfg_clean.to_string_lossy();
+    let workdir = exe_clean
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_string_lossy().into_owned())
@@ -63,6 +77,11 @@ pub fn build_task_xml(exe_path: &Path, config_path: &Path, user_id: &str) -> Str
     } else {
         format!("\n      <UserId>{}</UserId>", escape_xml(trimmed_user))
     };
+    let principal_user_xml = if trimmed_user.is_empty() {
+        String::new()
+    } else {
+        format!("\n      <UserId>{}</UserId>", escape_xml(trimmed_user))
+    };
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
@@ -77,7 +96,7 @@ pub fn build_task_xml(exe_path: &Path, config_path: &Path, user_id: &str) -> Str
     </LogonTrigger>
   </Triggers>
   <Principals>
-    <Principal id="Author">
+    <Principal id="Author">{principal_user_xml}
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
@@ -139,7 +158,7 @@ fn resolve_task_name(task_name: Option<&str>) -> Result<&str, String> {
     Ok(name)
 }
 
-/// Registers or updates the Windows logon autostart task via `schtasks /Create /XML`.
+/// Registers or updates the Windows logon autostart task via native `ITaskService` COM.
 pub fn install_autostart(
     exe_path: &Path,
     config_path: &Path,
@@ -149,37 +168,47 @@ pub fn install_autostart(
 
     #[cfg(windows)]
     {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-        let abs_exe = std::fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
-        let abs_cfg =
-            std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+        let abs_exe = strip_extended_prefix(
+            std::fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf()),
+        );
+        let abs_cfg = strip_extended_prefix(
+            std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf()),
+        );
         let user_id = current_windows_user();
         let xml = build_task_xml(&abs_exe, &abs_cfg, &user_id);
-        let payload = encode_utf16le_bom(&xml);
+        let name_owned = name.to_string();
 
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path =
-            std::env::temp_dir().join(format!("river3-task-{}-{seq}.xml", std::process::id()));
-        std::fs::write(&tmp_path, &payload)
-            .map_err(|e| format!("failed to write temporary task XML: {e}"))?;
+        run_com_task(move |folder| {
+            use windows::core::BSTR;
+            use windows::Win32::System::TaskScheduler::{
+                TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN,
+            };
+            use windows::Win32::System::Variant::VARIANT;
 
-        let tmp_str = tmp_path.to_string_lossy().into_owned();
-        let res = run_schtasks(&["/Create", "/TN", name, "/XML", &tmp_str, "/F"]);
-        let _ = std::fs::remove_file(&tmp_path);
-
-        match res {
-            Ok(out) => {
-                let _ = run_schtasks(&["/Run", "/TN", name]);
-                Ok(if out.is_empty() {
-                    format!("已注册开机自启计划任务 [{name}]")
-                } else {
-                    format!("已注册开机自启计划任务 [{name}]：{out}")
-                })
+            let empty = VARIANT::default();
+            let user_var = if user_id.trim().is_empty() {
+                VARIANT::default()
+            } else {
+                VARIANT::from(BSTR::from(user_id.trim()))
+            };
+            // SAFETY: COM is initialized on this dedicated thread; all BSTR/VARIANT args are valid.
+            let registered = unsafe {
+                folder.RegisterTask(
+                    &BSTR::from(name_owned.as_str()),
+                    &BSTR::from(xml.as_str()),
+                    TASK_CREATE_OR_UPDATE.0,
+                    &user_var,
+                    &empty,
+                    TASK_LOGON_INTERACTIVE_TOKEN,
+                    &empty,
+                )
             }
-            Err(err) => Err(format!("注册计划任务失败: {err}")),
-        }
+            .map_err(|e| format!("注册计划任务失败: {e}"))?;
+
+            // Trigger immediate start matching V2 behavior; non-fatal if already running.
+            let _ = unsafe { registered.Run(&empty) };
+            Ok(format!("已注册开机自启计划任务 [{name_owned}]"))
+        })
     }
 
     #[cfg(not(windows))]
@@ -189,16 +218,24 @@ pub fn install_autostart(
     }
 }
 
-/// Removes the Windows autostart task cleanly.
+/// Removes the Windows autostart task cleanly via native `ITaskService` COM.
 pub fn uninstall_autostart(task_name: Option<&str>) -> Result<String, String> {
     let name = resolve_task_name(task_name)?;
 
     #[cfg(windows)]
     {
-        let _ = run_schtasks(&["/End", "/TN", name]);
-        run_schtasks(&["/Delete", "/TN", name, "/F"])
-            .map(|_| format!("已注销计划任务 [{name}]"))
-            .map_err(|err| format!("注销计划任务失败: {err}"))
+        let name_owned = name.to_string();
+        run_com_task(move |folder| {
+            use windows::core::BSTR;
+
+            let bstr = BSTR::from(name_owned.as_str());
+            // SAFETY: COM is initialized on this dedicated thread.
+            if let Ok(task) = unsafe { folder.GetTask(&bstr) } {
+                let _ = unsafe { task.Stop(0) };
+            }
+            unsafe { folder.DeleteTask(&bstr, 0) }.map_err(|e| format!("注销计划任务失败: {e}"))?;
+            Ok(format!("已注销计划任务 [{name_owned}]"))
+        })
     }
 
     #[cfg(not(windows))]
@@ -208,16 +245,26 @@ pub fn uninstall_autostart(task_name: Option<&str>) -> Result<String, String> {
     }
 }
 
-/// Stops (if running) and starts the scheduled task.
+/// Stops (if running) and starts the scheduled task via native `ITaskService` COM.
 pub fn restart_autostart(task_name: Option<&str>) -> Result<String, String> {
     let name = resolve_task_name(task_name)?;
 
     #[cfg(windows)]
     {
-        let _ = run_schtasks(&["/End", "/TN", name]);
-        run_schtasks(&["/Run", "/TN", name])
-            .map(|_| format!("已触发计划任务重启 [{name}]"))
-            .map_err(|err| format!("重启计划任务失败: {err}"))
+        let name_owned = name.to_string();
+        run_com_task(move |folder| {
+            use windows::core::BSTR;
+            use windows::Win32::System::Variant::VARIANT;
+
+            let bstr = BSTR::from(name_owned.as_str());
+            // SAFETY: COM is initialized on this dedicated thread.
+            let task =
+                unsafe { folder.GetTask(&bstr) }.map_err(|e| format!("重启计划任务失败: {e}"))?;
+            let _ = unsafe { task.Stop(0) };
+            let empty = VARIANT::default();
+            unsafe { task.Run(&empty) }.map_err(|e| format!("重启计划任务失败: {e}"))?;
+            Ok(format!("已触发计划任务重启 [{name_owned}]"))
+        })
     }
 
     #[cfg(not(windows))]
@@ -227,7 +274,7 @@ pub fn restart_autostart(task_name: Option<&str>) -> Result<String, String> {
     }
 }
 
-/// Queries the current state and target command of the autostart task.
+/// Queries the current state and target command of the autostart task via native `ITaskService` COM.
 pub fn query_autostart_status(task_name: Option<&str>) -> TaskStatus {
     let name = match resolve_task_name(task_name) {
         Ok(n) => n,
@@ -243,21 +290,76 @@ pub fn query_autostart_status(task_name: Option<&str>) -> TaskStatus {
 
     #[cfg(windows)]
     {
-        match run_schtasks(&["/Query", "/TN", name, "/FO", "LIST", "/V"]) {
-            Ok(out) => parse_schtasks_query_output(&out),
-            Err(err) => {
-                let lower = err.to_ascii_lowercase();
-                let missing = lower.contains("cannot find")
-                    || lower.contains("does not exist")
-                    || err.contains("找不到")
-                    || err.contains("不存在");
-                TaskStatus {
-                    exists: false,
-                    state: if missing { "MISSING" } else { "ERROR" }.to_string(),
-                    target: None,
-                    detail: err,
+        let name_owned = name.to_string();
+        match run_com_task(move |folder| {
+            use windows::core::{Interface, BSTR};
+            use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+            use windows::Win32::System::TaskScheduler::{
+                IExecAction, TASK_STATE_DISABLED, TASK_STATE_QUEUED, TASK_STATE_READY,
+                TASK_STATE_RUNNING,
+            };
+
+            let bstr = BSTR::from(name_owned.as_str());
+            // SAFETY: COM is initialized on this dedicated thread.
+            let task = match unsafe { folder.GetTask(&bstr) } {
+                Ok(t) => t,
+                Err(err) => {
+                    let hr = err.code();
+                    let missing = hr == ERROR_FILE_NOT_FOUND.to_hresult()
+                        || hr == ERROR_PATH_NOT_FOUND.to_hresult();
+                    return Ok(TaskStatus {
+                        exists: false,
+                        state: if missing { "MISSING" } else { "ERROR" }.to_string(),
+                        target: None,
+                        detail: err.to_string(),
+                    });
+                }
+            };
+
+            let state = match unsafe { task.State() } {
+                Ok(s) if s == TASK_STATE_RUNNING => "Running",
+                Ok(s) if s == TASK_STATE_READY => "Ready",
+                Ok(s) if s == TASK_STATE_DISABLED => "Disabled",
+                Ok(s) if s == TASK_STATE_QUEUED => "Queued",
+                _ => "UNKNOWN",
+            }
+            .to_string();
+
+            let mut target = None;
+            if let Ok(def) = unsafe { task.Definition() } {
+                if let Ok(actions) = unsafe { def.Actions() } {
+                    let mut count = 0i32;
+                    if unsafe { actions.Count(&mut count) }.is_ok() && count > 0 {
+                        if let Ok(action) = unsafe { actions.get_Item(1) } {
+                            if let Ok(exec) = action.cast::<IExecAction>() {
+                                let mut p = BSTR::new();
+                                let mut a = BSTR::new();
+                                let _ = unsafe { exec.Path(&mut p) };
+                                let _ = unsafe { exec.Arguments(&mut a) };
+                                let combined = format!("{p} {a}").trim().to_string();
+                                if !combined.is_empty() {
+                                    target = Some(combined);
+                                }
+                            }
+                        }
+                    }
                 }
             }
+
+            Ok(TaskStatus {
+                exists: true,
+                state,
+                target,
+                detail: "ok".to_string(),
+            })
+        }) {
+            Ok(status) => status,
+            Err(err) => TaskStatus {
+                exists: false,
+                state: "ERROR".to_string(),
+                target: None,
+                detail: err,
+            },
         }
     }
 
@@ -273,47 +375,48 @@ pub fn query_autostart_status(task_name: Option<&str>) -> TaskStatus {
     }
 }
 
-#[cfg(any(windows, test))]
-#[allow(dead_code)]
-fn parse_schtasks_query_output(output: &str) -> TaskStatus {
-    let mut state = "UNKNOWN".to_string();
-    let mut target: Option<String> = None;
-
-    for line in output.lines() {
-        let Some((k, v)) = line.split_once(':') else {
-            continue;
+#[cfg(windows)]
+fn run_com_task<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&windows::Win32::System::TaskScheduler::ITaskFolder) -> Result<T, String>
+        + Send
+        + 'static,
+{
+    std::thread::spawn(move || {
+        use windows::core::BSTR;
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_MULTITHREADED,
         };
-        let key = k.trim();
-        let val = v.trim();
-        if key.eq_ignore_ascii_case("Status") || key == "状态" {
-            if !val.is_empty() {
-                state = normalize_task_state(val);
-            }
-        } else if (key.eq_ignore_ascii_case("Task To Run") || key == "要运行的任务")
-            && !val.is_empty()
-        {
-            target = Some(val.to_string());
+        use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
+        use windows::Win32::System::Variant::VARIANT;
+
+        // SAFETY: Dedicated worker thread initializes MTA COM and releases all COM interfaces before CoUninitialize.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let initialized = hr.is_ok();
+        if !initialized {
+            return Err(format!("COM initialization failed: {hr:?}"));
         }
-    }
 
-    TaskStatus {
-        exists: true,
-        state,
-        target,
-        detail: "ok".to_string(),
-    }
-}
+        let outcome = (|| {
+            let service: ITaskService =
+                unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
+                    .map_err(|e| format!("TaskScheduler COM create failed: {e}"))?;
+            let empty = VARIANT::default();
+            unsafe { service.Connect(&empty, &empty, &empty, &empty) }
+                .map_err(|e| format!("TaskScheduler connect failed: {e}"))?;
+            let folder = unsafe { service.GetFolder(&BSTR::from(r"\")) }
+                .map_err(|e| format!("TaskScheduler root folder failed: {e}"))?;
+            f(&folder)
+        })();
 
-#[cfg(any(windows, test))]
-#[allow(dead_code)]
-fn normalize_task_state(raw: &str) -> String {
-    match raw.trim() {
-        "正在运行" | "Running" => "Running".to_string(),
-        "就绪" | "Ready" => "Ready".to_string(),
-        "已禁用" | "Disabled" => "Disabled".to_string(),
-        "已排队" | "Queued" => "Queued".to_string(),
-        other => other.to_string(),
-    }
+        // SAFETY: All COM interfaces created inside the closure above have been dropped.
+        unsafe { CoUninitialize() };
+        outcome
+    })
+    .join()
+    .map_err(|_| "Task Scheduler COM worker panicked".to_string())?
 }
 
 #[cfg(windows)]
@@ -325,35 +428,5 @@ fn current_windows_user() -> String {
         ("", u) => u.to_string(),
         (d, "") => d.to_string(),
         (d, u) => format!("{d}\\{u}"),
-    }
-}
-
-#[cfg(windows)]
-fn run_schtasks(args: &[&str]) -> Result<String, String> {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = Command::new("schtasks")
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("failed to spawn schtasks: {e}"))?;
-
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if out.status.success() {
-        Ok(if stdout.is_empty() { stderr } else { stdout })
-    } else {
-        let msg = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("exit code {}", out.status.code().unwrap_or(-1))
-        };
-        Err(msg)
     }
 }

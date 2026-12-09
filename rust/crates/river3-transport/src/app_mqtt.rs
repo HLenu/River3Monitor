@@ -262,7 +262,11 @@ impl AppWorker {
             if connected_at.is_some_and(|at| at.elapsed() >= RETRY_MAX) {
                 backoff = RETRY_MIN;
             }
-            tracing::debug!(?failure, "App MQTT disconnected");
+            tracing::warn!(
+                ?failure,
+                retry_secs = backoff.as_secs(),
+                "App MQTT disconnected; scheduling reconnect"
+            );
             time::sleep(backoff).await;
             backoff = (backoff * 2).min(RETRY_MAX);
 
@@ -346,6 +350,11 @@ impl AppWorker {
                         return Disconnect::Network;
                     }
                     subscribed = true;
+                    tracing::info!(
+                        broker = %credentials.broker,
+                        port = credentials.port,
+                        "App MQTT subscribed; awaiting device telemetry"
+                    );
                     refresh_at = time::Instant::now() + REFRESH_INTERVAL;
                 }
                 Ok(Event::Incoming(Packet::Publish(packet))) if subscribed && !packet.retain => {
@@ -378,8 +387,14 @@ impl AppWorker {
                 Ok(_) => {}
                 Err(ConnectionError::ConnectionRefused(
                     ConnectReturnCode::BadUserNamePassword | ConnectReturnCode::NotAuthorized,
-                )) => return Disconnect::Authentication,
-                Err(_) => return Disconnect::Network,
+                )) => {
+                    tracing::warn!("App MQTT rejected credentials; will renew");
+                    return Disconnect::Authentication;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "App MQTT connection error");
+                    return Disconnect::Network;
+                }
             }
         }
     }

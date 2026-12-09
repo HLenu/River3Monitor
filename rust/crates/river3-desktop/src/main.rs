@@ -179,6 +179,7 @@ struct Desktop {
     logs: VecDeque<LogEntry>,
     log_level: &'static str,
     log_keyword: String,
+    was_minimized: bool,
 }
 
 impl Desktop {
@@ -211,6 +212,7 @@ impl Desktop {
             file_pending: false,
             initial_visibility: true,
             force_exit: false,
+            was_minimized: minimized,
             mini_visible: minibar,
             mini_overridden: minibar,
             collapsed: false,
@@ -978,6 +980,14 @@ impl eframe::App for Desktop {
                 return;
             }
         }
+        let minimized_now = ctx
+            .input(|input| input.viewport().minimized)
+            .unwrap_or(false);
+        if minimized_now && !self.was_minimized {
+            #[cfg(windows)]
+            trim_working_set();
+        }
+        self.was_minimized = minimized_now;
 
         let dark = ThemeMode::parse(&self.config.ui.theme).is_dark(ctx);
         let palette = if dark {

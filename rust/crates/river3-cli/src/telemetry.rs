@@ -1,10 +1,10 @@
 use std::{fs, path::Path, time::Instant};
 
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
 use river3_core::{
     grid::{evaluate, Metrics},
     monitor::Source,
-    runtime::fmt_minutes,
+    runtime::{estimate_remain_minutes, fmt_minutes},
 };
 use river3_ipc::BleDeviceInfo;
 use river3_notify::send_test_notify;
@@ -129,7 +129,14 @@ async fn probe_source(loaded: &LoadedConfig, source: Source) -> Result<Metrics> 
     config.devices.clear();
     let origin = Instant::now();
     let mut supervisor = SourceSupervisor::start(&config, origin).await?;
-    let wait = if source == Source::Heartbeat { 10 } else { 30 };
+    let wait = match source {
+        Source::Heartbeat => 10,
+        Source::App => 75,
+        _ => 30,
+    };
+    if source == Source::App {
+        eprintln!("Connected to App MQTT; waiting for device telemetry (up to {wait}s)...");
+    }
     let result = time::timeout(Duration::from_secs(wait), async {
         loop {
             let (reading, _) = supervisor
@@ -145,10 +152,7 @@ async fn probe_source(loaded: &LoadedConfig, source: Source) -> Result<Metrics> 
     supervisor.stop_all().await;
     match result {
         Ok(reading) => Ok(reading?),
-        Err(_) => {
-            eprintln!("No {} telemetry received within {wait}s", source.label());
-            Ok(Metrics::default())
-        }
+        Err(_) => bail!("no {} telemetry received within {wait}s", source.label()),
     }
 }
 
@@ -160,6 +164,8 @@ fn print_metrics(loaded: &LoadedConfig, source: Source, metrics: &Metrics) -> Re
         policy.voltage_threshold,
         policy.power_threshold,
     );
+    let remain = estimate_remain_minutes(metrics, policy.capacity_wh)
+        .or_else(|| metrics.remain_min.map(|m| m.value));
     println!(
         "{}  Grid {}  SOC {}  In {}  Out {}  Runtime {}",
         source.label(),
@@ -167,7 +173,7 @@ fn print_metrics(loaded: &LoadedConfig, source: Source, metrics: &Metrics) -> Re
         quantity(metrics.soc.map(|m| m.value), "%"),
         quantity(metrics.input_power(), " W"),
         quantity(metrics.output.map(|m| m.value), " W"),
-        fmt_minutes(metrics.remain_min.map(|m| m.value))
+        fmt_minutes(remain)
     );
     println!(
         "AC {}  Solar {}  Voltage {}  Temperature {}",

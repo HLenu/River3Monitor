@@ -371,6 +371,15 @@ async fn check_ble(
                         ecoflow_count
                     ),
                 )
+            } else if InstanceGuard::is_instance_active(&loaded.path) {
+                mk_check(
+                    "ble",
+                    "OK",
+                    format!(
+                        "蓝牙适配器可用（扫描到 {} 个设备）；当前监控进程已连接设备时 River 3 会停止 BLE 广播",
+                        devices.len()
+                    ),
+                )
             } else {
                 mk_check(
                     "ble",

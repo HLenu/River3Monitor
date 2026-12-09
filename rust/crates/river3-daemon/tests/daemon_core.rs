@@ -183,6 +183,40 @@ fn instance_guard_prevents_double_run_and_releases_on_drop() {
 }
 
 #[test]
+fn is_instance_active_never_steals_lock_from_try_acquire() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = TempDirGuard::new("instance-race");
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, "[ecoflow]\nsource = \"auto\"\n").unwrap();
+    // Pre-create `.monitor.lock` to exercise the V2 lock-file probe path under contention.
+    drop(InstanceGuard::try_acquire(&cfg_path).expect("seed lock file"));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut probers = Vec::new();
+    for _ in 0..4 {
+        let p = cfg_path.clone();
+        let s = Arc::clone(&stop);
+        probers.push(std::thread::spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                let _ = InstanceGuard::is_instance_active(&p);
+            }
+        }));
+    }
+
+    for _ in 0..50 {
+        let guard = InstanceGuard::try_acquire(&cfg_path)
+            .expect("probing is_instance_active must never block try_acquire");
+        assert!(InstanceGuard::is_instance_active(&cfg_path));
+        drop(guard);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for h in probers {
+        h.join().unwrap();
+    }
+}
+
+#[test]
 fn shutdown_real_schedule_writes_lease_and_latches() {
     let dir = TempDirGuard::new("sched-real");
     let state_file = dir.join("state/monitor_state.json");
