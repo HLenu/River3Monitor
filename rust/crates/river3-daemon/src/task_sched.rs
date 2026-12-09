@@ -41,7 +41,16 @@ pub fn build_task_xml(exe_path: &Path, config_path: &Path, user_id: &str) -> Str
         .unwrap_or_else(|| ".".to_string());
 
     let exe_xml = escape_xml(&exe_str);
-    let args_xml = escape_xml(&format!("daemon --config \"{cfg_str}\""));
+    let is_river3d = exe_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("river3d"));
+    let args_raw = if is_river3d {
+        format!("--config \"{cfg_str}\"")
+    } else {
+        format!("run --config \"{cfg_str}\"")
+    };
+    let args_xml = escape_xml(&args_raw);
     let workdir_xml = escape_xml(&workdir);
     let trimmed_user = user_id.trim();
     let author_xml = escape_xml(if trimmed_user.is_empty() {

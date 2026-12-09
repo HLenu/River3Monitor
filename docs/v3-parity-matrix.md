@@ -79,7 +79,7 @@ Legend: `[x]` Done & Verified | `[~]` Partial / Experimental | `[ ]` Pending | `
 | Dynamic System Tray Icon (live SOC & grid/shutdown color badge, shutdown-priority tooltip, close-to-tray) | `app/window.py:185-270` | Dynamic 32×32 RGBA icon + Win32 tray menu (`tray.rs`) | `[x]` |
 | Floating Always-on-Top MiniBar (theme-synced, draggable, click-to-restore) | `app/widgets/minibar.py` | Theme-synced compact native viewport (`minibar.rs`) | `[x]` |
 | GUI/Daemon process isolation (GUI exit/crash never affects UPS monitoring) | In-process `QThread` in V2 | Separate `river3d.exe` process via Named Pipe; GUI attaches or auto-spawns detached daemon | `[x]` |
-| Full CLI (`run`, `daemon`, `status`, `watch`, `probe`, `ble`, `cancel-shutdown`, `drill`, `test-notify`, `history`, `doctor`, `encrypt-config`, `migrate`, `heartbeat-send`, `replay`, `replay-frames`, `selftest`, `bench`) | `ecoflow/cli.py`, `ecoflow/doctor.py`, `ble_tool.py` | Single fast native `river3.exe` binary | `[~]` |
+| Full CLI (`run`, `daemon`, `status`, `watch`, `probe`, `ble`, `cancel-shutdown`, `drill`, `test-notify`, `history`, `doctor`, `encrypt-config`, `migrate`, `heartbeat-send`, `replay`, `replay-frames`, `selftest`, `bench`) | `ecoflow/cli.py`, `ecoflow/doctor.py`, `ble_tool.py` | Single fast native `river3.exe` binary (5 CLI tests passing, Clippy clean) | `[x]` |
 
 ## 8. Release, Packaging, Benchmarks & CI
 
