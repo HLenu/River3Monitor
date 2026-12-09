@@ -36,8 +36,12 @@ fn json_num(v: Option<f64>) -> String { v.filter(|n| n.is_finite()).map_or_else(
 
 /// Replay timestamp is synthetic seconds, not production epoch time.
 pub fn status(s: &Snapshot, now_ms: u64) -> String {
+    status_epoch(s, now_ms as f64 / 1000.0)
+}
+
+pub fn status_epoch(s: &Snapshot, epoch: f64) -> String {
     format!("{{\"type\":\"river3_status\",\"version\":1,\"ts\":{},\"source\":\"{}\",\"grid\":\"{}\",\"fresh\":{},\"soc\":{},\"out_w\":{},\"in_w\":{}}}",
-        now_ms as f64 / 1000.0, s.source.wire(), s.confirmed.as_str(), s.fresh,
+        epoch, s.source.wire(), s.confirmed.as_str(), s.fresh,
         json_num(s.metrics.soc.map(|d| d.value)), json_num(s.metrics.output.map(|d| d.value)),
         json_num(s.metrics.ac_power.or(s.metrics.total_power).map(|d| d.value)))
 }

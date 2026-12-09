@@ -1,29 +1,40 @@
-# River3Monitor Rust experiment (V2)
-基线：fix/v2.2.0-shutdown-safety @ 761944238b952b1025701c7727187c3c6ce024f8。不是 v1-legacy。
+# River3Monitor V3 Rust migration
 
-## 本轮范围
-独立、零第三方依赖的 Rust 领域核心 + 离线回放 CLI。旧 Python 文件不修改。不是可替换现有监控的完整产品。
+基线：V2.2.0 fix/v2.2.0-shutdown-safety @ 761944238b952b1025701c7727187c3c6ce024f8。旧 Python 代码完整保留。
 
-- grid：迁移 V2 grid_observation 的证据字段、显式规则、冲突判定、光伏扣除、充电上限歧义；输入字段附带单调时钟接收时间。
-- monitor：分离市电与 SOC 新鲜度，按连接代次隔离证据，冷启动停电需确认，缓存不能累加确认，过期字段失效；公共 API、单独心跳源与在线心跳否决关机演练。
-- replay：逐行输入时间戳化归一化遥测，输出原 river3_status v1 JSON 字段和独立事件。回放 ts 为合成时间，不是生产 epoch。
-- tests：依据 V2 源码迁移关键行为用例，并加字段过期、连接代次、演练回放用例。不是全量 Python 行为等价测试。
+## 当前可运行的范围
 
-## 验证
-在仓库根目录执行：
+- Rust 领域核心：带接收时间的遥测字段、V2 市电证据规则、独立市电/SOC 确认、缓存过期、连接代次隔离、关机演练。
+- 原生 Protobuf MQTT 报文及 BLE 解密后的内层报文解码；字段表来自原仓库 JSON，并提供可重复生成脚本。暂不处理 MQTT JSON quotaMap fallback、重复数组/字符串、未知的私有消息。
+- BLE 帧 CRC8/CRC16、分包/粘包、0x13 XOR；尚未实现 BLE 连接、ECDH/AES 或握手。
+- 原生 UDP 心跳监听（兼容 V2 hb 格式、来源地址限制、可选 token），以及 Windows GetSystemPowerStatus 本地 UPS/系统电池读取。不保证 Windows 上的电池是 RIVER3。
+- CLI 状态输出保持 river3_status v1 字段形状；离线回放使用合成时间，真实数据源使用 epoch 时间。
+- 只模拟关机，不执行系统关机，不可替代现有 V2 自动保护。
+
+## 构建与使用
 
     cargo test --manifest-path rust/Cargo.toml --locked
     cargo build --release --manifest-path rust/Cargo.toml --locked
+
     cargo run --manifest-path rust/Cargo.toml -- replay --simulate-shutdown < rust/examples/outage.csv
+    cargo run --manifest-path rust/Cargo.toml -- replay-frames < rust/examples/mqtt.frames
+    cargo run --manifest-path rust/Cargo.toml -- heartbeat 0.0.0.0:9999 3 192.168.1.50
+    cargo run --manifest-path rust/Cargo.toml -- local --once
 
-PowerShell 回放：
-    Get-Content rust/examples/outage.csv | cargo run --manifest-path rust/Cargo.toml -- replay --simulate-shutdown
+PowerShell 使用 Get-Content rust/examples/mqtt.frames | cargo run --manifest-path rust/Cargo.toml -- replay-frames。
+心跳 token 可通过 RIVER3_HEARTBEAT_TOKEN 环境变量设置；该 token 是兼容旧协议的明文校验，不是加密认证，不要暴露监听端口到公网。
+local 仅 Windows 支持。heartbeat 无 SOC，不能作为真实关机依据。使用现有 V2 作为生产 UPS 保护。
 
-每个遥测字段为 value@receipt_ms；空字段表示缺失。source 与 generation 标识连接生命周期；hb_online 仅为外部在线否决标志。适配器必须在重连后清除旧字段，并以同一单调时钟标记实际接收时间。
+## 协议和设计边界
 
-## 有意保留的差异和未迁移内容
-- 心跳否决清空关机证据，但本原型不把心跳直接计作市电恢复样本；回放以设备新证据推进显示状态。
-- 仅模拟关机意图；没有系统执行器、跨进程互斥、配置热加载、持久倒计时租约或执行前二次读取。不可用于真正的 UPS 保护。
-- 尚未迁移 BLE 加密握手、MQTT、Protobuf、OpenAPI、USB UPS、真实心跳接收、字段映射/配置、告警分级和历史/GUI/Web/通知。下一阶段先移植实际采集并用记录的原始帧做 Python/Rust 对拍，而不是先做新 GUI。
-- 当前证据字段选择沿用 V2 的最新证明字段时间语义；并非所有证明字段均需在同一次消息更新。回放接口仅接受归一化指标。
-- 性能、Windows 构建和实际睿3硬件行为需测量，不能以 Rust 语言本身作为性能结论。
+replay 每字段 value@receipt_ms，空字段为缺失；replay-frames 每行 now_ms generation encoding payload，encoding 支持 mqtt-base64、mqtt-hex、ble-inner-hex。时间戳为同一单调时钟；连接重建时丢弃缓存。当前字段为标量投影，协议未知字段按 wire type 跳过，截断或不合法 wire 严格拒绝。静态别名按 V2 规则和字段表生成，等长别名采用确定的字典序；不涵盖任意 JSON 原始字段。
+原始抓包如含账号设备 SN 等信息，应保存在本地，不提交个人数据。
+生成表：python rust/tools/generate_schema.py（开发期工具，运行时不依赖 Python）。
+
+## 未完成的 V3 里程碑
+
+1. 原生 App 登录/TLS MQTT 与重连，BLE 安全握手、OpenAPI、DPAPI 迁移；对真实帧和 V2 进行差分测试。
+2. Daemon 统一异步 I/O、跨进程互斥、权限隔离 IPC、原子配置与关机租约/重启接管。执行真实关机前必须用新鲜的设备证据、配置修订检查和命令锁重新验证。
+3. 迁移告警分级、通知、历史存储、托盘与精密仪表 GUI；Windows 安装/更新，资源占用与长稳测试。
+
+当前心跳在线只否决关机演练，不直接推进设备确认恢复；过期字段不作为新证据。V2 仍是完整产品，V3 是迁移过程中的独立实现，尚未达到功能等价。

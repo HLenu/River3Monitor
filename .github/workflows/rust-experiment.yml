@@ -15,5 +15,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python tools/generate_schema.py
+      - run: git diff --exit-code -- src/protocol/schema.rs
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: replay raw MQTT fixture
+        shell: bash
+        run: cargo run --locked -- replay-frames < examples/mqtt.frames
+      - uses: actions/upload-artifact@v4
+        with:
+          name: river3-monitor-${{ matrix.os }}
+          path: |
+            rust/target/release/river3-monitor
+            rust/target/release/river3-monitor.exe
