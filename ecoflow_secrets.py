@@ -26,5 +26,17 @@ __all__ = [
     "self_test",
 ]
 
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if not args or args == ["self-test"]:
+        return self_test()
+    if args[0] in ("encrypt-config", "--decrypt"):
+        from ecoflow.cli import main as cli_main
+
+        return cli_main(args if args[0] == "encrypt-config" else ["encrypt-config", *args])
+    print("用法：ecoflow_secrets.py [self-test | encrypt-config [--decrypt]]", file=sys.stderr)
+    return 2
+
+
 if __name__ == "__main__":
-    sys.exit(self_test())
+    sys.exit(main())

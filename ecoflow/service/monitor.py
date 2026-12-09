@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Callable
 
 from ecoflow.models import GridState, LiveSnapshot, Metrics, Notice, grid_wire_value
@@ -13,20 +13,22 @@ from ecoflow.notify.dispatcher import NotificationDispatcher
 from ecoflow.rules import (
     estimate_runtime_minutes,
     extract_metrics,
-    format_duration,
     format_minutes,
+    grid_observation,
     now_str,
     status_line,
     telemetry_line,
 )
+from ecoflow.service.instance import clear_applied, config_revision, monitor_instance, publish_applied
+from ecoflow.storage.config import Config
 from ecoflow.service.multi_device import setup_extra_device
 from ecoflow.service.safety import SafetyGuard
 from ecoflow.sources.app_mqtt import AppMqttSource
-from ecoflow.sources.base import BaseSource
+from ecoflow.sources.base import TELEMETRY_MAX_AGE, BaseSource, TelemetrySample
 from ecoflow.sources.ble import BleSource, resolve_user_id
 from ecoflow.sources.heartbeat import HeartbeatListener
-from ecoflow.sources.local_ups import LocalUpsSource, local_power_status, local_source_read
-from ecoflow.sources.openapi import EcoFlowClient, PublicOpenApiSource
+from ecoflow.sources.local_ups import local_power_status, local_source_read
+from ecoflow.sources.openapi import PublicOpenApiSource
 from ecoflow.sources.proto import ProtoDecoder, load_fieldmap
 from ecoflow.state_machine import MonitorMachine
 from ecoflow.storage import history, state
@@ -56,6 +58,11 @@ class MonitorService:
         self._stop_event = threading.Event()
         self._observers: list[Callable[[LiveSnapshot], None]] = []
         self._thread: threading.Thread | None = None
+        self._run_lock = threading.Lock()
+        self._closers: list[Callable[[], None]] = []
+        self._interrupters: list[Callable[[], None]] = []
+        self._interrupter_lock = threading.Lock()
+        self._stdout_broken = False
 
         self.machine: MonitorMachine | None = None
         self.primary_source: BaseSource | None = None
@@ -130,9 +137,72 @@ class MonitorService:
             log_fn=self.log,
         )
 
-    def run_forever(self) -> int:
-        self.is_running = True
-        self._stop_event.clear()
+    def run_forever(self, on_started: Callable[[], None] | None = None) -> int:
+        if not self._run_lock.acquire(blocking=False):
+            return 1
+        try:
+            with monitor_instance(self.cfg.config_path) as acquired:
+                if not acquired:
+                    self.log("同一配置已有监控实例运行", "WARN")
+                    return 1
+                self.is_running = True
+                try:
+                    if self._stop_event.is_set():
+                        return 0
+                    clear_applied(self.cfg.config_path)
+                    if self.cfg.revision is not None and config_revision(self.cfg.config_path) != self.cfg.revision:
+                        self.cfg = Config.load(self.cfg.config_path)
+                    self.guard = SafetyGuard(self.cfg, self.log, dry_run=self.dry_run_safety)
+                    publish_applied(self.cfg, self.guard.apply_error)
+                    if on_started is not None:
+                        on_started()
+                    return self._run()
+                finally:
+                    with self._interrupter_lock:
+                        self._interrupters.clear()
+                    for close in reversed(self._closers):
+                        try:
+                            close()
+                        except Exception as exc:
+                            self.log(f"释放监控资源失败：{exc}", "WARN")
+                    self._closers.clear()
+                    self.is_running = False
+                    clear_applied(self.cfg.config_path)
+        finally:
+            self._run_lock.release()
+
+    def _refresh_safety(self) -> bool:
+        if self.cfg.revision is None:
+            return True
+        try:
+            if config_revision(self.cfg.config_path) != self.cfg.revision:
+                updated = Config.load(self.cfg.config_path)
+                if updated.data["safety"] != self.cfg.data["safety"]:
+                    previous = self.cfg.data["safety"]
+                    self.cfg.data["safety"] = updated.data["safety"]
+                    try:
+                        guard = SafetyGuard(self.cfg, self.log, dry_run=self.dry_run_safety)
+                    except Exception:
+                        self.cfg.data["safety"] = previous
+                        raise
+                    self.guard = guard
+                publish_applied(updated, self.guard.apply_error)
+                self.cfg.revision = updated.revision
+            elif self.guard.apply_error:
+                previous_error = self.guard.apply_error
+                self.guard.reconcile_config()
+                if self.guard.apply_error != previous_error:
+                    publish_applied(self.cfg, self.guard.apply_error)
+            return not self.guard.apply_error
+        except Exception as exc:
+            self.log(f"安全关机配置应用失败：{exc}", "ERROR")
+            return False
+
+    def _register_interrupter(self, fn: Callable[[], None]) -> None:
+        with self._interrupter_lock:
+            self._interrupters.append(fn)
+
+    def _run(self) -> int:
         interval = max(3.0, float(self.cfg.get("monitor.poll_seconds", 10)))
         timeout = int(self.cfg.get("monitor.http_timeout", 20))
         source_name = self._resolve_source_name()
@@ -145,9 +215,12 @@ class MonitorService:
                 port=int(self.cfg.get("heartbeat.port", 9999)),
                 timeout=float(self.cfg.get("heartbeat.timeout_seconds", 3)),
                 log_fn=self.log,
+                allowed_senders=self.cfg.get("heartbeat.allowed_senders", []),
+                token=str(self.cfg.get("heartbeat.token", "") or ""),
             )
             try:
                 self.heartbeat.start()
+                self._closers.append(self.heartbeat.stop)
             except OSError as exc:
                 self.log(f"心跳监听端口绑定失败：{exc}", "WARN")
                 self.heartbeat = None
@@ -156,6 +229,7 @@ class MonitorService:
         device_display_name = f"睿3 ({sn or 'Local'})"
 
         # 初始化主数据源
+        peek_sample: Callable[[str], TelemetrySample | None] | None = None
         if source_name == "ble":
             if not sn:
                 self.log("蓝牙直读需要完整序列号 (ecoflow.device_sn)", "ERROR")
@@ -169,17 +243,24 @@ class MonitorService:
                 log_fn=self.log,
             )
             if user_id:
-                self.log(f"蓝牙用户凭据已就绪 (userId: {user_id})")
+                self.log("蓝牙用户凭据已就绪")
             decoder = ProtoDecoder(load_fieldmap(self.cfg.base_dir))
             ble_source = BleSource(ble_addr, sn, user_id or raw_uid, decoder=decoder, log_fn=self.log)
             ble_source.start()
             self.primary_source = ble_source
+            self._closers.append(ble_source.stop)
+            self._register_interrupter(ble_source.stop_event.set)
             device_display_name = f"睿3 蓝牙直读 ({sn})"
 
-            def read_fn() -> tuple[dict[str, Any] | None, str, int]:
-                data = ble_source.read()
-                if data:
-                    return data, "ble", ble_source.sequence_id
+            def peek_sample(channel: str) -> TelemetrySample | None:
+                if channel == "app":
+                    return fallback_cloud["app"].peek_sample(live_only=True)
+                return ble_source.read_sample()
+
+            def read_fn() -> tuple[TelemetrySample | None, str]:
+                sample = ble_source.read_sample()
+                if sample and sample.current(time.monotonic()):
+                    return sample, "ble"
                 # 检查是否允许回退到云端
                 if self.cfg.source == "auto" and self.cfg.app_email and self.cfg.app_password:
                     if time.monotonic() > fallback_cloud["deadline"]:
@@ -194,6 +275,8 @@ class MonitorService:
                                         decoder=decoder, log_fn=self.log,
                                     )
                                     app.start()
+                                    self._closers.append(app.stop)
+                                    self._register_interrupter(lambda a=app: (a._new_data.set(), a._new_live_data.set()))
                                     fallback_cloud["app"] = app
                                 except Exception as exc:
                                     delay = fallback_cloud["backoff"]
@@ -201,14 +284,15 @@ class MonitorService:
                                     fallback_cloud["backoff"] = min(delay * 2, 120.0)
                                     self.log(f"云端回退通道启动失败：{exc}", "WARN")
                         if fallback_cloud["app"] is not None:
-                            cloud_data = fallback_cloud["app"].read(wait=min(interval, 5.0))
-                            return cloud_data, "app", fallback_cloud["app"].sequence_id
-                return None, "ble", 0
+                            return fallback_cloud["app"].read_sample(
+                                wait=min(interval, 5.0), live_only=self.guard.enabled,
+                            ), "app"
+                return None, "ble"
 
         elif source_name == "heartbeat":
             device_display_name = "市电心跳（UDP）"
-            def read_fn() -> tuple[dict[str, Any] | None, str, int]:
-                return (self.heartbeat.read() if self.heartbeat else None), "heartbeat", 0
+            def read_fn() -> tuple[TelemetrySample | None, str]:
+                return TelemetrySample.polled(self.heartbeat.read() if self.heartbeat else None), "heartbeat"
 
         elif source_name == "local":
             status = local_power_status()
@@ -216,8 +300,11 @@ class MonitorService:
                 self.log(f"本机没有检测到可用的 UPS/电池信息（状态: {status}）", "ERROR")
                 return 1
             device_display_name = "本机 UPS（睿3 直读）"
-            def read_fn() -> tuple[dict[str, Any] | None, str, int]:
-                return local_source_read(), "local", 0
+            def peek_sample(_channel: str) -> TelemetrySample | None:
+                return TelemetrySample.polled(local_source_read())
+
+            def read_fn() -> tuple[TelemetrySample | None, str]:
+                return peek_sample("local"), "local"
 
         elif source_name == "app":
             if not self.cfg.app_email or not self.cfg.app_password:
@@ -235,16 +322,21 @@ class MonitorService:
                 self.log(f"App 账号通道启动失败：{exc}", "ERROR")
                 return 1
             self.primary_source = app_src
+            self._closers.append(app_src.stop)
+            self._register_interrupter(lambda: (app_src._new_data.set(), app_src._new_live_data.set()))
             device_display_name = f"睿3 ({sn})"
-            def read_fn() -> tuple[dict[str, Any] | None, str, int]:
-                return app_src.read(wait=min(interval, 10.0)), "app", app_src.sequence_id
+            def peek_sample(_channel: str) -> TelemetrySample | None:
+                return app_src.peek_sample(live_only=True)
+
+            def read_fn() -> tuple[TelemetrySample | None, str]:
+                return app_src.read_sample(wait=min(interval, 10.0), live_only=self.guard.enabled), "app"
 
         elif source_name == "public":
             pub_src = PublicOpenApiSource(self.cfg.host, self.cfg.access_key, self.cfg.secret_key, sn, timeout)
             self.primary_source = pub_src
             device_display_name = f"睿3 开放平台 ({sn})"
-            def read_fn() -> tuple[dict[str, Any] | None, str, int]:
-                return pub_src.read(), "public", 0
+            def read_fn() -> tuple[TelemetrySample | None, str]:
+                return TelemetrySample.polled(pub_src.read()), "public"
         else:
             self.log(f"未配置或未知的取数通道：{source_name}", "ERROR")
             return 1
@@ -253,23 +345,39 @@ class MonitorService:
 
         # 状态机初始化与状态恢复
         self.machine = self._create_machine(device_display_name)
+        last_grid_observed_at: float | None = None
         saved_state = state.load_state(self.cfg)
-        if saved_state.get("grid_on") is not None:
-            saved_ts = saved_state.get("updated_ts")
-            if saved_ts and (time.time() - float(saved_ts)) < 600:
-                self.machine.grid_on = bool(saved_state["grid_on"])
-                self.log(f"已恢复上次运行状态：市电{'正常' if self.machine.grid_on else '中断'}")
+        if isinstance(saved_state, dict):
+            saved_grid = saved_state.get("grid_on")
+            saved_ts = saved_state.get("grid_observed_at", saved_state.get("updated_ts"))
+            if (isinstance(saved_grid, bool) and saved_state.get("sn") == sn
+                    and saved_state.get("source") == source_name
+                    and not saved_state.get("offline")
+                    and type(saved_ts) in (float, int) and 0 <= time.time() - saved_ts < 600):
+                self.machine.grid_on = saved_grid
+                last_grid_observed_at = saved_ts
+                self.log(f"已恢复上次运行状态：市电{'正常' if saved_grid else '中断'}")
 
         self.pusher = Pusher(self.cfg, self.log)
         self.dispatcher = NotificationDispatcher(self.pusher)
-        self.guard = SafetyGuard(self.cfg, self.log, dry_run=self.dry_run_safety)
+        self._closers.append(self.dispatcher.close)
+        if self.guard.enabled and source_name == "public":
+            self.log("开放平台配额没有可验证的设备采样时间，自动关机需要 BLE、App 实时推送或本机 UPS 遥测", "WARN")
+        if self.guard.enabled and self.guard.grace <= interval * self.machine.confirm_samples:
+            self.log(
+                f"关机倒计时 ({self.guard.grace}s) 不大于防抖检测周期 ({interval * self.machine.confirm_samples:g}s)，"
+                f"建议增大 safety.grace_seconds 以留足来电取消窗口",
+                "WARN",
+            )
 
         # 局域网状态 Web 服务器（如果启用）
         if self.cfg.get("web.enabled", False):
             try:
                 from ecoflow.web.server import StatusBus, start_server
                 self.web_bus = StatusBus(self.cfg)
-                start_server(self.web_bus, self.cfg, self.log, base_dir=self.cfg.base_dir)
+                web_server = start_server(self.web_bus, self.cfg, self.log, base_dir=self.cfg.base_dir)
+                if web_server is not None:
+                    self._closers.append(lambda s=web_server: (s.shutdown(), s.server_close()))
             except Exception as exc:
                 self.log(f"局域网 Web 状态页启动失败：{exc}", "WARN")
 
@@ -286,70 +394,155 @@ class MonitorService:
                 ctx = setup_extra_device(self.cfg, entry, self.log)
                 if ctx:
                     extras.append(ctx)
+                    if ctx["close"]:
+                        self._closers.append(ctx["close"])
             except Exception as exc:
                 self.log(f"额外设备初始化失败：{exc}", "WARN")
 
-        cached_data: dict[str, Any] | None = None
+        sample: TelemetrySample | None = None
         last_read_mono: float | None = None
-        last_sample_seq = -1
+        source_watermarks: dict[str, float] = {}
+        grid_watermarks: dict[str, float] = {}
+        current_source_channel = source_name
+        source_generation: int | None = None
         is_hb_only = source_name == "heartbeat"
         tick = 1.0 if (self.heartbeat is not None or is_hb_only) else interval
         ticks_since_save = 0
         hb_verdict: bool | None = None
+        hb_seen: float | None = None
         last_digest_day = ""
 
         try:
             while not self._stop_event.is_set():
-                loop_started = time.time()
+                self._refresh_safety()
                 loop_started_mono = time.monotonic()
-                did_read = is_hb_only or last_read_mono is None or (loop_started_mono - last_read_mono >= interval)
-                fresh_sample = False
-                current_source_channel = source_name
-
+                poll_period = (
+                    (1.0 if source_name == "local" else min(interval, 5.0))
+                    if self.guard.triggered
+                    else interval
+                )
+                did_read = is_hb_only or last_read_mono is None or loop_started_mono - last_read_mono >= poll_period
                 if did_read:
                     last_read_mono = loop_started_mono
                     try:
-                        raw_sample, ch_name, seq = read_fn()
-                        current_source_channel = ch_name
-                        if raw_sample:
-                            cached_data = raw_sample
-                            fresh_sample = (seq == 0) or (seq != last_sample_seq)
-                            last_sample_seq = seq
-                        else:
-                            if not is_hb_only:
-                                cached_data = None
+                        sample, channel = read_fn()
+                        generation = sample.generation if sample else None
+                        if channel != current_source_channel or generation != source_generation:
+                            self.machine.reset_evidence()
+                            self.guard.check(None, GridState.UNKNOWN, fresh=False)
+                        current_source_channel, source_generation = channel, generation
+                        # 若两次轮询间曾到达恢复或高于关机阈值的中间实时帧，打断连续确认
+                        if sample and sample.intervening:
+                            for mid_raw in sample.intervening:
+                                mid_m = extract_metrics(mid_raw)
+                                mid_obs = mid_m.grid_on(
+                                    self.machine.grid_rule, self.machine.ac_vol_threshold, self.machine.ac_power_threshold,
+                                )
+                                if (mid_obs is True) or (mid_m.soc is not None and mid_m.soc > self.guard.threshold):
+                                    self.machine.reset_evidence()
+                                    self.guard.check(None, GridState.UNKNOWN, fresh=False)
+                                    break
                     except Exception as exc:
-                        cached_data = None
+                        sample = None
                         self.log(f"读取数据失败：{exc}", "WARN")
 
-                metrics: Metrics | None = None
-                if cached_data:
-                    try:
-                        metrics = extract_metrics(cached_data)
-                        if not metrics.used_keys:
-                            metrics = None
-                    except Exception:
-                        metrics = None
+                if self._stop_event.is_set():
+                    break
 
-                # 心跳信号判定覆盖
-                if metrics is not None and self.heartbeat is not None and not is_hb_only:
-                    hb_st = self.heartbeat.status()
-                    if hb_st is not None:
-                        if hb_verdict is not hb_st:
-                            hb_verdict = hb_st
-                            self.log(
-                                f"市电心跳：{'有信号（市电在线）' if hb_st else '已静默 → 判定停电'}",
-                                "INFO" if hb_st else "WARN",
-                            )
-                        metrics.ac_line = hb_st
-                        fresh_sample = True
+                loop_started = time.time()
+                now = time.monotonic()
+                raw = sample.current(now) if sample else {}
+                metrics = extract_metrics(raw)
+                field_times = sample.received_at if sample else {}
+                observed, grid_fields = grid_observation(
+                    metrics,
+                    self.machine.grid_rule,
+                    self.machine.ac_vol_threshold,
+                    self.machine.ac_power_threshold,
+                    field_times=field_times,
+                )
+                watermark = source_watermarks.get(current_source_channel, -math.inf)
+                latest = max((field_times[key] for key in raw), default=-math.inf)
+                grid_times = [field_times[metrics.used_keys.get(field, field)] for field in grid_fields]
+                grid_at = max(grid_times, default=-math.inf)
+                grid_fresh = (did_read and grid_at > grid_watermarks.get(current_source_channel, -math.inf)
+                              and grid_at > watermark)
+                if grid_fresh:
+                    grid_watermarks[current_source_channel] = grid_at
+                soc_at = field_times.get(metrics.used_keys.get("soc"))
+                soc_fresh = did_read and soc_at is not None and soc_at > watermark
+                fresh_sample = did_read and latest > watermark
+                if fresh_sample:
+                    source_watermarks[current_source_channel] = latest
 
-                # 驱动状态机
+                # 心跳在线可以否决关机。心跳静默也可能是网络故障，
+                # 因此关机仍须设备遥测本身确认停电。
+                if self.heartbeat is not None and not is_hb_only:
+                    hb_status, received = self.heartbeat.observation()
+                    if hb_verdict is not hb_status:
+                        hb_verdict = hb_status
+                        self.log(f"市电心跳：{'在线' if hb_status else '静默或未知'}")
+                    if hb_status is True:
+                        metrics.ac_line = True
+                        grid_fresh = received != hb_seen or (observed is True and grid_fresh)
+                        observed = True
+                    hb_seen = received
+
                 notices: list[Notice] = []
-                if metrics is not None:
-                    notices = self.machine.feed(metrics, loop_started, fresh=fresh_sample)
-                elif did_read and cached_data is None:
-                    notices = self.machine.feed(None, loop_started)
+                has_device_data = bool(metrics.used_keys) or bool(grid_fields)
+                if has_device_data or observed is True:
+                    notices.extend(self.machine.feed(
+                        metrics, loop_started, fresh=fresh_sample, grid_fresh=grid_fresh, soc_fresh=soc_fresh, mono=now,
+                    ))
+                if not has_device_data:
+                    if observed is not True:
+                        self.machine.reset_evidence()
+                        metrics = None
+                    if did_read:
+                        notices.extend(self.machine.feed_failure(loop_started, reset_evidence=observed is not True))
+
+                if grid_fresh and observed is self.machine.grid_on:
+                    last_grid_observed_at = loop_started
+
+                safety_current = self._refresh_safety()
+                def may_schedule() -> bool:
+                    # Recheck after acquiring the command lock. The GUI may have stopped
+                    # monitoring or a new mains heartbeat may have arrived while waiting.
+                    if (not safety_current or (self.cfg.revision is not None and config_revision(self.cfg.config_path) != self.cfg.revision)
+                            or self._stop_event.is_set() or current_source_channel == "public"
+                            or soc_at is None or not grid_times
+                            or time.monotonic() - min(soc_at, *grid_times) > TELEMETRY_MAX_AGE
+                            or (self.heartbeat is not None and self.heartbeat.status() is True)):
+                        self.machine.reset_evidence()
+                        return False
+                    if peek_sample is None:
+                        return True
+                    latest_sample = peek_sample(current_source_channel)
+                    if latest_sample is None or latest_sample.generation != source_generation:
+                        self.machine.reset_evidence()
+                        return False
+                    current = extract_metrics(latest_sample.current(time.monotonic()))
+                    allowed = (
+                        not self._stop_event.is_set()
+                        and current.grid_on(
+                            self.machine.grid_rule,
+                            self.machine.ac_vol_threshold,
+                            self.machine.ac_power_threshold,
+                        ) is False
+                        and current.soc is not None
+                        and current.soc <= self.guard.threshold
+                    )
+                    if not allowed:
+                        self.machine.reset_evidence()
+                    return allowed
+
+                guard_notice = self.guard.check(
+                    metrics, self.machine.grid_on, fresh=grid_fresh or soc_fresh,
+                    grid_fresh=grid_fresh, soc_fresh=soc_fresh, outage_confirmed=self.machine.outage_confirmed,
+                    may_schedule=may_schedule,
+                )
+                if guard_notice:
+                    notices.append(guard_notice)
 
                 # 剩余续航与历史记录
                 remain_minutes: float | None = None
@@ -367,12 +560,20 @@ class MonitorService:
 
                     if self.web_bus is not None:
                         self.web_bus.update(self.machine, metrics, current_source_channel, device_display_name)
-
-                # 安全关机判断
-                if metrics is not None and fresh_sample and self.guard:
-                    guard_notice = self.guard.check(metrics, self.machine.grid_on, fresh=fresh_sample)
-                    if guard_notice:
-                        notices.append(guard_notice)
+                elif self.web_bus is not None and (
+                    (self.machine.offline_streak >= 2) or (not has_device_data and not is_hb_only) or (grid_fresh and observed is True)
+                ):
+                    try:
+                        self.web_bus.update(
+                            self.machine,
+                            metrics,
+                            current_source_channel,
+                            device_display_name,
+                            offline=(self.machine.offline_streak >= 2) or (not has_device_data and not is_hb_only),
+                        )
+                    except TypeError:
+                        if metrics is not None:
+                            self.web_bus.update(self.machine, metrics, current_source_channel, device_display_name)
 
                 # 每日小结
                 digest_hour = int(self.cfg.get("monitor.digest_hour", 9) or -1)
@@ -419,7 +620,7 @@ class MonitorService:
                 ticks_since_save += 1
                 if notices or fresh_sample or ticks_since_save >= 2:
                     ticks_since_save = 0
-                    is_offline = (self.machine.offline_streak >= 2) or (cached_data is None and not is_hb_only)
+                    is_offline = (self.machine.offline_streak >= 2) or (not has_device_data and not is_hb_only)
                     state.save_state(
                         self.cfg,
                         {
@@ -427,18 +628,22 @@ class MonitorService:
                             "offline": is_offline,
                             "updated_at": now_str(loop_started),
                             "updated_ts": loop_started,
+                            "grid_observed_at": last_grid_observed_at,
                             "device": device_display_name,
                             "sn": sn,
+                            "source": current_source_channel,
                         },
                     )
 
                 # 构造 LiveSnapshot 并通知所有观察者
-                is_offline = (self.machine.offline_streak >= 2) or (cached_data is None and not is_hb_only)
-                grid_val = None if is_offline else self.machine.grid_on
+                is_offline = (self.machine.offline_streak >= 2) or (not has_device_data and not is_hb_only)
+                grid_val = None if is_offline else (
+                    GridState.UNKNOWN if observed is GridState.UNKNOWN else self.machine.grid_on
+                )
                 grid_txt = (
                     "通信中断"
                     if is_offline
-                    else ("市电正常" if self.machine.grid_on is True else ("停电中" if self.machine.grid_on is False else "未知"))
+                    else ("市电正常" if grid_val is True else ("停电中" if grid_val is False else "未知"))
                 )
                 snapshot = LiveSnapshot(
                     ts=loop_started,
@@ -461,36 +666,48 @@ class MonitorService:
                 if metrics is not None and self.verbose and did_read:
                     self.log(telemetry_line(metrics, remain_minutes=remain_minutes))
 
-                reported_grid = GridState.UNKNOWN
-                if metrics is not None and self.machine.grid_on is not GridState.UNKNOWN:
-                    reported_grid = self.machine.grid_on
-                print(status_line(metrics, reported_grid, ts=loop_started, source=current_source_channel, fresh=metrics is not None and fresh_sample), flush=True)
+                reported_grid = grid_val if grid_val is not None else GridState.UNKNOWN
+                if not self._stdout_broken:
+                    try:
+                        print(
+                            status_line(metrics, reported_grid, ts=loop_started, source=current_source_channel, fresh=metrics is not None and fresh_sample),
+                            flush=True,
+                        )
+                    except OSError as exc:
+                        self._stdout_broken = True
+                        self.log(f"状态协议输出失败（后续静默忽略）：{exc}", "WARN")
 
                 # 休眠到下一周期
                 elapsed = time.monotonic() - loop_started_mono
-                sleep_sec = max(0.0, tick - elapsed)
-                time.sleep(0)
-                self._stop_event.wait(sleep_sec)
+                next_tick = (
+                    (1.0 if source_name == "local" else min(tick, 5.0))
+                    if self.guard.triggered
+                    else tick
+                )
+                sleep_sec = max(0.0, next_tick - elapsed)
+                deadline = time.monotonic() + sleep_sec
+                while not self._stop_event.is_set() and time.monotonic() < deadline:
+                    self._stop_event.wait(min(1.0, max(0.0, deadline - time.monotonic())))
+                    if not self._stop_event.is_set():
+                        self._refresh_safety()
 
         except KeyboardInterrupt:
             self.log("收到中断信号，退出监控")
-        finally:
-            self.stop()
-            self.is_running = False
         return 0
 
     def start_in_thread(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
+        self._stop_event.clear()
         self._thread = threading.Thread(target=self.run_forever, name="monitor-service", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
-        if self.primary_source:
-            self.primary_source.stop()
-        if self.heartbeat:
-            self.heartbeat.stop()
-        if self.dispatcher:
-            self.dispatcher.close()
-        self.is_running = False
+        with self._interrupter_lock:
+            interrupters = list(self._interrupters)
+        for interrupt in interrupters:
+            try:
+                interrupt()
+            except Exception:
+                pass

@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-import json
-import shutil
+import os
+import tempfile
 import time
+import tomllib
+from copy import deepcopy
 from pathlib import Path
 
 from app import resources
 from ecoflow.storage.config import DEFAULT_CONFIG, Config, deep_merge, dump_toml
-from ecoflow.storage.secrets import encrypt_config_dict
+from ecoflow.storage.secrets import PREFIX, SECRET_PATHS, decrypt_config_dict, encrypt_config_dict
 
 
 class ConfigStore:
@@ -21,46 +23,67 @@ class ConfigStore:
         if self.path.exists():
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        merged = json.loads(json.dumps(DEFAULT_CONFIG))
-        self.path.write_text(dump_toml(merged), encoding="utf-8")
+        self._atomic_write(self.path, dump_toml(DEFAULT_CONFIG).encode("utf-8"))
 
     def load(self) -> dict:
         """返回已合并默认值且解密的配置字典。"""
         self.ensure_exists()
         cfg = Config.load(self.path)
-        return cfg.data
+        return deepcopy(cfg.data)
 
     def load_object(self) -> Config:
         self.ensure_exists()
         return Config.load(self.path)
 
-    def raw_on_disk(self) -> dict:
-        import tomllib
-
-        if not self.path.exists():
-            return {}
-        try:
-            return tomllib.loads(self.path.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-
     def save(self, data: dict, *, backup: bool = True) -> Path:
-        """保存配置：合并磁盘其它键 → DPAPI 加密敏感字段 → 写入（带时间戳备份）。"""
-        merged = deep_merge(self.raw_on_disk(), data)
         try:
-            encrypt_config_dict(merged)
-        except Exception:
-            pass
-        if backup and self.path.exists():
-            stamp = time.strftime("%Y%m%d_%H%M%S")
-            backup_path = self.path.with_suffix(f".toml.{stamp}.bak")
-            try:
-                shutil.copy2(self.path, backup_path)
-            except Exception:
-                pass
+            original = self.path.read_bytes()
+        except FileNotFoundError:
+            original = None
+        raw = tomllib.loads(original.decode("utf-8")) if original is not None else {}
+        merged = deep_merge(raw, deepcopy(data))
+        def _is_plaintext_secret(value) -> bool:
+            if isinstance(value, str):
+                return bool(value) and not value.startswith(PREFIX)
+            if isinstance(value, list):
+                return any(isinstance(item, str) and item and not item.startswith(PREFIX) for item in value)
+            return False
+
+        has_plaintext = any(
+            _is_plaintext_secret(self.get(raw, key)) for key in SECRET_PATHS
+        )
+        if original is not None and (os.name != "nt" or not has_plaintext):
+            if merged == decrypt_config_dict(deepcopy(raw)):
+                return self.path
+
+        encrypt_config_dict(merged, strict=True)
+        content = dump_toml(merged).encode("utf-8")
+        if content == original:
+            return self.path
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(dump_toml(merged), encoding="utf-8")
+        if backup and original is not None and not has_plaintext:
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            backup_path = self.path.with_suffix(f".toml.{stamp}_{time.time_ns()}.bak")
+            self._atomic_write(backup_path, original)
+        self._atomic_write(self.path, content)
+        backups = sorted(self.path.parent.glob(f"{self.path.stem}.toml.*.bak"), reverse=True)
+        for old in backups[3:]:
+            old.unlink(missing_ok=True)
         return self.path
+
+    @staticmethod
+    def _atomic_write(path: Path, content: bytes) -> None:
+        tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+        temp_path = Path(tmp.name)
+        try:
+            with tmp:
+                tmp.write(content)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(temp_path, path)
+        finally:
+            temp_path.unlink(missing_ok=True)
 
     @staticmethod
     def get(data: dict, dotted: str, default=None):

@@ -13,13 +13,16 @@ authors = [
     {name = "EcoFlow UPS Monitor Team"}
 ]
 dependencies = [
-    "pyside6>=6.5.0",
-    "qfluentwidgets>=1.5.0",
+    "PySide6>=6.5.0",
+    "PySide6-Fluent-Widgets>=1.5.0",
     "bleak>=0.21.0",
     "cryptography>=41.0.0",
+    'pywin32>=306; sys_platform == "win32"',
+    'windows-toasts>=1.1.0; sys_platform == "win32"',
 ]
 
 [project.optional-dependencies]
+apprise = ["apprise>=1.7.0"]
 test = [
     "pytest>=7.0.0",
 ]
@@ -29,6 +32,12 @@ river3-monitor = "ecoflow_monitor:main"
 river3-gui = "app.main:main"
 river3-doctor = "ecoflow_doctor:main"
 river3-ble = "ecoflow_ble:main"
+
+[tool.setuptools]
+py-modules = ["ecoflow_monitor", "ecoflow_doctor", "ecoflow_ble"]
+
+[tool.setuptools.package-data]
+app = ["assets/*"]
 
 [tool.setuptools.packages.find]
 include = ["ecoflow*", "app*"]

@@ -190,24 +190,39 @@ def evaluate_grid(
     ac_vol_threshold: float = 100.0,
     ac_power_threshold: float = 5.0,
 ) -> bool | GridState:
-    """根据优先级与规则判定市电状态。"""
-    if metrics.ac_line is not None:
-        return bool(metrics.ac_line)
+    return grid_observation(metrics, rule, ac_vol_threshold, ac_power_threshold)[0]
 
+
+def grid_observation(
+    metrics: Metrics,
+    rule: str = "auto",
+    ac_vol_threshold: float = 100.0,
+    ac_power_threshold: float = 5.0,
+    field_times: dict[str, float] | None = None,
+) -> tuple[bool | GridState, tuple[str, ...]]:
+    """返回电网判定和支持该判定的采样字段。"""
+    if isinstance(metrics.ac_line, bool):
+        return metrics.ac_line, ("ac_line",)
+
+    voltage = metrics.ac_in_vol
+    if voltage is not None and not 0 <= voltage < math.inf:
+        voltage = None
     if rule == "ac_vol":
-        return metrics.ac_in_vol >= ac_vol_threshold if metrics.ac_in_vol is not None else GridState.UNKNOWN
+        if voltage is None:
+            return GridState.UNKNOWN, ()
+        return voltage >= ac_vol_threshold, ("ac_in_vol",)
 
-    # 检查硬件充电插头状态（若存在且为 0 则必然未插市电）
-    raw = metrics.raw or {}
-    for k in ("plug_in_info_ac_charger_flag", "ac_charger_flag", "plug_in_info_ac_in_flag"):
-        if k in raw:
-            try:
-                if int(raw[k]) == 0:
-                    return False
-            except (ValueError, TypeError):
-                pass
-
-    power = metrics.ac_in_w if metrics.ac_in_w is not None else metrics.in_sum_w
+    power_field = "ac_in_w" if metrics.ac_in_w is not None else "in_sum_w"
+    power = getattr(metrics, power_field)
+    if power is not None and not 0 <= power < math.inf:
+        power = None
+    charge = metrics.chg_state
+    if charge not in (0, 1, 2):
+        charge = None
+    power_fields = (power_field,)
+    if rule == "auto" and power_field == "in_sum_w" and power is not None and metrics.pv_w:
+        power = max(0, power - metrics.pv_w)
+        power_fields += ("pv_w",)
 
     above_ceiling = (
         metrics.soc is not None
@@ -215,56 +230,98 @@ def evaluate_grid(
         and metrics.soc > metrics.max_chg_soc + 1
     )
 
+    # 显式规则严格只依据用户指定的维度，不被其他原始标志位劫持
     if rule == "ac_power":
-        if power is not None and metrics.chg_state is not None:
-            if power > ac_power_threshold:
-                return True
-            if metrics.chg_state == 1:
-                return True if above_ceiling else False
-            return True
-        if power is not None:
-            return power > ac_power_threshold
-        return GridState.UNKNOWN
+        if power is None:
+            return GridState.UNKNOWN, ()
+        if power > ac_power_threshold:
+            return True, power_fields
+        if charge is None:
+            return False, power_fields
+        return charge != 1 or above_ceiling, power_fields + ("chg_state",)
 
     if rule == "chg_state":
-        if metrics.chg_state is not None:
-            return metrics.chg_state != 1
-        return GridState.UNKNOWN
+        if charge is None:
+            return GridState.UNKNOWN, ()
+        return charge != 1, ("chg_state",)
 
-    # auto 规则：多维度协同决策
     if rule == "auto":
-        # 1. 明确的输入电压为核心第一依据
-        if metrics.ac_in_vol is not None:
-            if metrics.ac_in_vol < ac_vol_threshold:
-                return False  # 输入电压低于阈值（如断电 0V），断定停电
-            # 输入电压正常（如 220V），但处于明确放电中且无输入功率，判定停电
-            if power is not None and power <= ac_power_threshold and metrics.chg_state == 1:
-                if not above_ceiling:
-                    return False
-            return True
+        raw = metrics.raw
+        plug_zero_key = next(
+            (
+                key
+                for key in ("plug_in_info_ac_charger_flag", "ac_charger_flag", "plug_in_info_ac_in_flag")
+                if type(raw.get(key)) in (int, float, str) and raw[key] in (0, "0")
+            ),
+            None,
+        )
 
-        # 2. 无电压字段时，根据输入功率与输出负载协同判定
+        def pick_freshest(candidates: list[tuple[str, ...]]) -> tuple[str, ...]:
+            if not field_times or len(candidates) <= 1:
+                return candidates[0]
+            return max(
+                candidates,
+                key=lambda group: max(
+                    (field_times.get(metrics.used_keys.get(field, field), -math.inf) for field in group),
+                    default=-math.inf,
+                ),
+            )
+
+        if voltage is not None:
+            if voltage < ac_vol_threshold:
+                if (power_field == "ac_in_w" and power is not None and power > ac_power_threshold) or charge == 2:
+                    return GridState.UNKNOWN, ()
+                proofs: list[tuple[str, ...]] = [("ac_in_vol",)]
+                if plug_zero_key is not None:
+                    proofs.append((plug_zero_key,))
+                return False, pick_freshest(proofs)
+            if power is not None and power <= ac_power_threshold and charge == 1 and not above_ceiling:
+                proofs = [power_fields + ("chg_state",)]
+                if plug_zero_key is not None:
+                    proofs.append((plug_zero_key,))
+                return False, pick_freshest(proofs)
+            if plug_zero_key is not None:
+                return GridState.UNKNOWN, ()
+            return True, ("ac_in_vol",)
+
+        if plug_zero_key is not None and (
+            (power_field == "ac_in_w" and power is not None and power > ac_power_threshold)
+            or charge == 2
+        ):
+            return GridState.UNKNOWN, ()
+
         if power is not None:
             if power > ac_power_threshold:
-                return True
-            # 输入功率 <= 阈值（0W）：
-            # 若有负载输出（如电脑 120W 在工作），但无市电输入，必定由电池逆变供电 -> 停电！
-            if metrics.out_w is not None and metrics.out_w > ac_power_threshold:
-                return False
-            # 明确放电中
-            if metrics.chg_state == 1:
-                if above_ceiling:
-                    return GridState.UNKNOWN
-                return False
-            # 电池已满且无负载时，推断为市电旁路浮充
+                if plug_zero_key is not None:
+                    return GridState.UNKNOWN, ()
+                return True, power_fields
+            proofs = []
+            if charge == 1 and not above_ceiling:
+                proofs.append(power_fields + ("chg_state",))
+            elif charge == 2 or above_ceiling:
+                if plug_zero_key is None:
+                    return GridState.UNKNOWN, ()
+            if metrics.out_w is not None and metrics.out_w > ac_power_threshold and charge != 2 and not above_ceiling:
+                proofs.append(power_fields + ("out_w",))
+            if plug_zero_key is not None:
+                proofs.append((plug_zero_key,))
+            if proofs:
+                return False, pick_freshest(proofs)
             if metrics.soc is not None and metrics.soc >= 98:
-                return True
-            return False
+                return True, power_fields
+            return GridState.UNKNOWN, ()
 
-        if metrics.chg_state is not None:
-            return metrics.chg_state != 1
+        if plug_zero_key is not None:
+            return False, (plug_zero_key,)
 
-    return GridState.UNKNOWN
+        if charge is not None:
+            return charge != 1, ("chg_state",)
+
+    return GridState.UNKNOWN, ()
+
+
+def valid_soc(soc: float | None) -> bool:
+    return type(soc) in (int, float) and 0 <= soc <= 100
 
 
 def estimate_runtime_minutes(metrics: Metrics, capacity_wh: float, fallback_floor: float = 5.0) -> float | None:

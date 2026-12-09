@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 from typing import Any
 
@@ -53,18 +55,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "shutdown_at_soc": 10,
         "only_on_outage": True,
         "grace_seconds": 60,
+        "dry_run": False,
+        "cancel_on_power_restored": True,
         "command": "",
+        "cancel_command": "",
     },
     "web": {
         "enabled": False,
         "port": 8765,
         "token": "",
-        "bind": "0.0.0.0",
+        "bind": "127.0.0.1",
     },
     "heartbeat": {
         "enabled": False,
         "port": 9999,
         "timeout_seconds": 3,
+        "allowed_senders": [],
+        "token": "",
         "note": "",
     },
     "push": {
@@ -158,20 +165,34 @@ def dump_toml(data: dict[str, Any]) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    file = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    temp_path = Path(file.name)
+    try:
+        with file:
+            file.write(text)
+        os.replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
 class Config:
     def __init__(self, data: dict[str, Any], base_dir: Path):
         self.data = data
         self.base_dir = base_dir
+        self.config_path = (base_dir / "config.toml").resolve()
+        self.revision: tuple[int, int] | None = None
 
     @classmethod
     def load(cls, path: Path) -> Config:
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
             default_text = dump_toml(json.loads(json.dumps(DEFAULT_CONFIG)))
-            path.write_text(default_text, encoding="utf-8")
+            atomic_write_text(path, default_text)
 
         with path.open("rb") as fh:
             user_cfg = tomllib.load(fh)
+            stat = os.fstat(fh.fileno())
 
         # 解密敏感字段
         try:
@@ -179,19 +200,31 @@ class Config:
         except Exception:
             pass
 
+        # 旧配置先迁移，再合并默认值；显式新字段优先（包括空字符串）。
+        monitor = user_cfg.setdefault("monitor", {})
+        if isinstance(monitor, dict):
+            if "battery_wh" in monitor:
+                monitor.setdefault("capacity_wh", monitor["battery_wh"])
+            quiet_hours = user_cfg.get("quiet_hours", {})
+            if isinstance(quiet_hours, dict):
+                if "time_range" in quiet_hours:
+                    monitor.setdefault("quiet_hours", quiet_hours["time_range"])
+                if "min_soc" in quiet_hours:
+                    monitor.setdefault("quiet_hours_min_soc", quiet_hours["min_soc"])
+
         merged = deep_merge(DEFAULT_CONFIG, user_cfg)
-        return cls(merged, path.parent)
+        cfg = cls(merged, path.parent)
+        cfg.config_path = path.resolve()
+        cfg.revision = (stat.st_mtime_ns, stat.st_size)
+        return cfg
 
     def save(self, path: Path | None = None) -> None:
         target = path or (self.base_dir / "config.toml")
         target.parent.mkdir(parents=True, exist_ok=True)
         # 深拷贝以防修改运行期字典
         to_save = json.loads(json.dumps(self.data))
-        try:
-            secrets.encrypt_config_dict(to_save)
-        except Exception:
-            pass
-        target.write_text(dump_toml(to_save), encoding="utf-8")
+        secrets.encrypt_config_dict(to_save, strict=True)
+        atomic_write_text(target, dump_toml(to_save))
 
     def get(self, dotted_path: str, default: Any = None) -> Any:
         cur: Any = self.data

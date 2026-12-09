@@ -25,17 +25,19 @@ def main() -> int:
     parser.add_argument("--host", required=True, help="跑监控的电脑 IP（局域网地址）")
     parser.add_argument("--port", type=int, default=9999)
     parser.add_argument("--interval", type=float, default=1.0, help="发送间隔秒数")
+    parser.add_argument("--token", default="", help="与接收端 heartbeat.token 一致的口令")
     parser.add_argument("--test", action="store_true", help="只发 10 个包后退出")
     args = parser.parse_args()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     limit = 10 if args.test else 0
     sent = 0
+    prefix = f"hb {args.token} " if args.token else "hb "
     print(f"开始向 {args.host}:{args.port} 每 {args.interval:g} 秒发一个心跳（Ctrl+C 停止）")
     try:
         while True:
             try:
-                sock.sendto(f"hb {time.time():.3f}".encode(), (args.host, args.port))
+                sock.sendto(f"{prefix}{time.time():.3f}".encode(), (args.host, args.port))
                 sent += 1
                 if sent % 30 == 0:
                     print(f"已发送 {sent} 个心跳")

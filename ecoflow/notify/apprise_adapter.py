@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+import re
 
 logger = logging.getLogger("ecoflow.notify.apprise")
 
@@ -28,7 +28,9 @@ class AppriseNotifier:
                 self.urls.append(clean)
             return ok
         except Exception as exc:
-            logger.warning("添加 Apprise 目标失败 [%s]: %s", clean, exc)
+            scheme, separator, _ = clean.partition("://")
+            label = f"{scheme}://***" if separator and re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*", scheme) else "***"
+            logger.warning("添加 Apprise 目标失败 [%s]: %s", label, type(exc).__name__)
             return False
 
     def notify(self, title: str, body: str, notify_type: str = "info") -> tuple[bool, str]:
@@ -47,4 +49,4 @@ class AppriseNotifier:
             res = self.ap.notify(title=title, body=body, notify_type=nt)
             return bool(res), "ok" if res else "apprise dispatch returned False"
         except Exception as exc:
-            return False, f"apprise error: {exc}"
+            return False, f"apprise error: {type(exc).__name__}"

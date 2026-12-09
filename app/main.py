@@ -79,14 +79,11 @@ def handle_cli_and_flags(argv: list[str]) -> int | None:
         "dump",
         "test-notify",
         "selftest",
-        "simulate",
         "doctor",
         "history",
         "encrypt-config",
         "cancel-shutdown",
         "heartbeat-send",
-        "ble-scan",
-        "ble-info",
         "ble-read",
     }
     if arg1 in commands or arg1.startswith("-"):

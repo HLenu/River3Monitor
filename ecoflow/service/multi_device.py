@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from typing import Any, Callable
 
 from ecoflow.models import Metrics
@@ -21,8 +23,11 @@ def setup_extra_device(cfg: Any, entry: dict[str, Any], log_fn: Callable[[str, s
         return None
 
     timeout = int(cfg.get("monitor.http_timeout", 20))
-    closer = None
-    sequence = None
+    poll_interval = max(5.0, float(cfg.get("monitor.poll_seconds", 10)))
+    stop_event = threading.Event()
+    lock = threading.Lock()
+    state: dict[str, Any] = {"raw": None, "seq": 0}
+    underlying_close: Callable[[], None] | None = None
 
     if source == "app":
         decoder = ProtoDecoder(load_fieldmap(cfg.base_dir))
@@ -37,12 +42,54 @@ def setup_extra_device(cfg: Any, entry: dict[str, Any], log_fn: Callable[[str, s
             log_fn=log_fn,
         )
         app.start()
-        reader = lambda: app.read(wait=5.0)
-        sequence = lambda: app.sequence_id
-        closer = app.stop
+        underlying_close = app.stop
+
+        def _poll_loop() -> None:
+            last_seq = -1
+            while not stop_event.is_set():
+                try:
+                    data = app.read(wait=min(poll_interval, 5.0))
+                    seq = app.sequence_id
+                    if data and seq != last_seq:
+                        last_seq = seq
+                        with lock:
+                            state["raw"] = data
+                            state["seq"] += 1
+                except Exception:
+                    pass
+                stop_event.wait(min(poll_interval, 2.0))
     else:
         client = EcoFlowClient(cfg.host, cfg.access_key, cfg.secret_key, timeout)
-        reader = lambda: client.quota_all(sn)
+
+        def _poll_loop() -> None:
+            while not stop_event.is_set():
+                try:
+                    data = client.quota_all(sn)
+                    if data:
+                        with lock:
+                            state["raw"] = data
+                            state["seq"] += 1
+                except Exception:
+                    pass
+                stop_event.wait(poll_interval)
+
+    worker = threading.Thread(target=_poll_loop, name=f"extra-dev-{sn[-6:]}", daemon=True)
+    worker.start()
+
+    def reader() -> dict[str, Any] | None:
+        with lock:
+            return dict(state["raw"]) if isinstance(state["raw"], dict) else None
+
+    def sequence() -> int:
+        with lock:
+            return int(state["seq"])
+
+    def closer() -> None:
+        stop_event.set()
+        if underlying_close is not None:
+            underlying_close()
+        if worker.is_alive():
+            worker.join(timeout=2.0)
 
     machine = MonitorMachine(
         confirm_samples=int(cfg.get("monitor.confirm_samples", 2)),

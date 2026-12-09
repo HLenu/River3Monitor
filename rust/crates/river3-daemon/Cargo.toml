@@ -1,0 +1,35 @@
+[package]
+name = "river3-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "river3d"
+path = "src/main.rs"
+
+[dependencies]
+river3-core.workspace = true
+river3-protocol.workspace = true
+river3-ipc.workspace = true
+river3-storage.workspace = true
+river3-notify.workspace = true
+river3-transport.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-sys.workspace = true

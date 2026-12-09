@@ -6,14 +6,11 @@
 
 from __future__ import annotations
 
-import io
 from pathlib import Path
-from typing import Callable
 
 from PySide6.QtCore import QThread, Signal
 
 from ecoflow.cli import run_cli
-from ecoflow.models import LiveSnapshot
 from ecoflow.service.monitor import MonitorService
 from ecoflow.storage.config import Config
 
@@ -30,32 +27,33 @@ class MonitorThread(QThread):
         super().__init__(parent)
         self.config_path = config_path
         self._service: MonitorService | None = None
-        self._is_running = False
-
-    def is_running(self) -> bool:
-        return self._is_running
 
     def run(self) -> None:
-        self._is_running = True
-        self.startedMonitoring.emit()
         try:
             cfg = Config.load(self.config_path)
             self._service = MonitorService(
                 cfg,
-                log_fn=lambda msg, *a: self.logLine.emit(msg),
+                log_fn=lambda msg, lvl="INFO": self.logLine.emit(f"[{lvl}] {msg}"),
             )
             self._service.add_observer(lambda snap: self.snapshotReady.emit(snap))
-            self._service.run_forever()
+            if not self.isInterruptionRequested():
+                self._service.run_forever(on_started=self.startedMonitoring.emit)
         except Exception as exc:
-            self.logLine.emit(f"[MonitorThread] 异常退出: {exc}")
+            self.logLine.emit(f"[ERROR] 监控异常退出: {exc}")
         finally:
-            self._is_running = False
+            self._service = None
             self.stoppedMonitoring.emit()
 
-    def stop(self) -> None:
-        if self._service is not None:
-            self._service.stop()
-        self.wait(3000)
+    def get_notification_history(self) -> list[dict]:
+        service = self._service
+        return service.get_notification_history() if service is not None else []
+
+    def stop(self, timeout_ms: int = 5000) -> bool:
+        self.requestInterruption()
+        service = self._service
+        if service is not None:
+            service.stop()
+        return bool(self.wait(timeout_ms))
 
 
 class CliWorker(QThread):
@@ -82,5 +80,5 @@ class CliWorker(QThread):
             code = run_cli(full_argv, stdout_fn=_emit)
             self.done.emit(code)
         except BaseException as exc:
-            self.line.emit(f"[CliWorker] 执行异常: {exc}")
+            self.line.emit(f"[ERROR] 任务执行异常: {exc}")
             self.done.emit(1)

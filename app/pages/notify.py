@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import re
 import time
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QHBoxLayout, QSplitter, QVBoxLayout, QWidget
+from copy import deepcopy
+from typing import Any
+
+from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
@@ -14,11 +18,11 @@ from qfluentwidgets import (
     LineEdit,
     ListWidget,
     PasswordLineEdit,
+    PlainTextEdit,
     PrimaryPushButton,
     PushButton,
     SimpleCardWidget,
     StrongBodyLabel,
-    SubtitleLabel,
     SwitchButton,
 )
 
@@ -59,7 +63,13 @@ class NotifyPage(BasePage):
         super().__init__("notifyPage", parent)
         self.ctx = ctx
         self.cfg = ctx.cfg
-        self.editors: dict[str, dict[str, QWidget]] = {}
+        channels = ConfigStore.get(self.cfg, "push.channels", [])
+        self._drafts: dict[str, dict[str, Any]] = {
+            key: {**deepcopy(ConfigStore.get(self.cfg, f"push.{key}", {})), "_enabled": key in channels}
+            for key in CHANNELS
+        }
+        self._active_channel: str | None = None
+        self.editors: dict[str, QWidget] = {}
 
         self.add(PageHeader("通知与告警系统", "配置市电断开、供电恢复、低电量与监控异常时的通知渠道与告警记录"))
 
@@ -78,7 +88,9 @@ class NotifyPage(BasePage):
         toast_head.addStretch(1)
 
         self.toast_switch = SwitchButton(toast_card)
-        toast_enabled = bool(ConfigStore.get(self.cfg, "push.windows_toast.enabled", True))
+        toast_enabled = "windows_toast" in channels or bool(
+            ConfigStore.get(self.cfg, "push.windows_toast.enabled", False)
+        )
         self.toast_switch.setChecked(toast_enabled)
         self.toast_switch.checkedChanged.connect(self._on_toast_switch_changed)
         toast_head.addWidget(self.toast_switch)
@@ -110,7 +122,7 @@ class NotifyPage(BasePage):
         # 左侧列表
         self.channel_list = ListWidget(splitter)
         self.channel_list.setFixedWidth(220)
-        for key, (label, _) in CHANNELS.items():
+        for label, _ in CHANNELS.values():
             self.channel_list.addItem(label)
         self.channel_list.currentRowChanged.connect(self._on_channel_selected)
         split_layout.addWidget(self.channel_list)
@@ -156,11 +168,20 @@ class NotifyPage(BasePage):
 
         # 默认选中第一项
         self.channel_list.setCurrentRow(0)
+        self.ctx.notificationHistoryUpdated.connect(self.refresh_history)
         self.refresh_history()
 
     def _on_toast_switch_changed(self, checked: bool) -> None:
-        ConfigStore.set(self.cfg, "push.windows_toast.enabled", checked)
-        self.ctx.save()
+        data = deepcopy(self.cfg)
+        ConfigStore.set(data, "push.windows_toast.enabled", checked)
+        if not checked:
+            channels = ConfigStore.get(data, "push.channels", [])
+            ConfigStore.set(data, "push.channels", [
+                channel for channel in channels if channel.strip().lower() != "windows_toast"
+            ])
+        if not self.ctx.save(data):
+            with QSignalBlocker(self.toast_switch):
+                self.toast_switch.setChecked(not checked)
 
     def _test_windows_toast(self) -> None:
         from ecoflow.notify.windows_toast import show_toast
@@ -174,86 +195,114 @@ class NotifyPage(BasePage):
             self._record_local_history("test", "🔔 睿3 供电监控测试", f"Toast 失败: {info}", False)
 
     def _record_local_history(self, ev_type: str, title: str, channel: str, success: bool) -> None:
-        stamp = time.strftime("%H:%M:%S")
-        status_tag = "✅ 成功" if success else "❌ 失败"
-        line = f"[{stamp}] {status_tag} · [{channel}] {title}"
-        self.history_list.insertItem(0, line)
+        self.ctx.record_notification({
+            "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "event_type": ev_type,
+            "title": title,
+            "results": {channel: "ok" if success else "failed"},
+            "success": success,
+        })
+
+    def _flush_draft(self) -> None:
+        if self._active_channel is None:
+            return
+        draft = self._drafts[self._active_channel]
+        for key, widget in self.editors.items():
+            if isinstance(widget, CheckBox):
+                draft[key] = widget.isChecked()
+            elif isinstance(widget, PlainTextEdit):
+                draft[key] = [url.strip() for url in re.split(r"[,;\n]", widget.toPlainText()) if url.strip()]
+            else:
+                value = widget.text().strip()
+                if self._active_channel == "smtp" and key == "port" and value.isdecimal():
+                    draft[key] = int(value)
+                elif value != str(draft.get(key) or ""):
+                    draft[key] = value
 
     def _on_channel_selected(self, row: int) -> None:
+        self._flush_draft()
+        self.editors.clear()
+        self._active_channel = None
         while self.detail_layout.count():
             item = self.detail_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            if widget := item.widget():
+                widget.hide()
+                widget.deleteLater()
 
-        keys = list(CHANNELS.keys())
-        if not (0 <= row < len(keys)):
+        if not 0 <= row < len(CHANNELS):
             return
-        channel_key = keys[row]
+        channel_key = list(CHANNELS)[row]
+        self._active_channel = channel_key
         label, fields = CHANNELS[channel_key]
+        draft = self._drafts[channel_key]
 
-        title_lbl = StrongBodyLabel(f"配置：{label}", self.detail_panel)
-        self.detail_layout.addWidget(title_lbl)
+        self.detail_layout.addWidget(StrongBodyLabel(f"配置：{label}", self.detail_panel))
 
-        # 启用开关
         enabled_box = CheckBox("启用该通知渠道", self.detail_panel)
-        active_channels = self.cfg.get("push", {}).get("channels", [])
-        enabled_box.setChecked(channel_key in active_channels)
+        enabled_box.setChecked(draft["_enabled"])
         self.detail_layout.addWidget(enabled_box)
+        self.editors["_enabled"] = enabled_box
 
-        field_editors: dict[str, QWidget] = {"_enabled": enabled_box}
-        prefix = f"push.{channel_key}."
+        for key, field_label, is_secret in fields:
+            value = draft.get(key)
+            if channel_key == "apprise" and key == "urls":
+                inp = PlainTextEdit(self.detail_panel)
+                inp.setFixedHeight(80)
+                inp.setPlaceholderText("每行一个 URL，也可用逗号或分号分隔")
+                inp.setPlainText("\n".join(value) if isinstance(value, list) else str(value or ""))
+            else:
+                cls = PasswordLineEdit if is_secret else LineEdit
+                inp = make_input(cls, self.detail_panel, val=str(value or ""), placeholder=field_label)
+            self.detail_layout.addWidget(SettingRow(field_label, inp))
+            self.editors[key] = inp
 
-        for f_key, f_label, is_secret in fields:
-            val = str(ConfigStore.get(self.cfg, prefix + f_key, "") or "")
-            cls = PasswordLineEdit if is_secret else LineEdit
-            inp = make_input(cls, self.detail_panel, val=val, placeholder=f_label)
-            self.detail_layout.addWidget(SettingRow(f_label, inp))
-            field_editors[f_key] = inp
-
-        self.editors[channel_key] = field_editors
-
-        # 单项测试按钮
-        btn_box = QHBoxLayout()
-        test_btn = make_button(PushButton, f"测试当前渠道 ({channel_key})", self.detail_panel, lambda: self._test_single(channel_key))
-        btn_box.addWidget(test_btn)
-        btn_box.addStretch(1)
-        self.detail_layout.addLayout(btn_box)
+        test_btn = make_button(
+            PushButton, f"测试当前渠道 ({channel_key})", self.detail_panel,
+            lambda: self._test_single(channel_key),
+        )
+        self.detail_layout.addWidget(test_btn, alignment=Qt.AlignmentFlag.AlignLeft)
         self.detail_layout.addStretch(1)
 
-    def _save_all(self) -> None:
-        for channel_key, editors in self.editors.items():
-            en_box = editors.get("_enabled")
-            if isinstance(en_box, CheckBox):
-                channels = list(self.cfg.get("push", {}).get("channels", []))
-                if en_box.isChecked() and channel_key not in channels:
-                    channels.append(channel_key)
-                elif not en_box.isChecked() and channel_key in channels:
-                    channels.remove(channel_key)
-                ConfigStore.set(self.cfg, "push.channels", channels)
+    def _save_all(self) -> bool:
+        self._flush_draft()
+        data = deepcopy(self.cfg)
+        channels = list(ConfigStore.get(data, "push.channels", []))
+        for channel, draft in self._drafts.items():
+            if draft["_enabled"] and channel not in channels:
+                channels.append(channel)
+            elif not draft["_enabled"] and channel in channels:
+                channels.remove(channel)
+            ConfigStore.set(data, f"push.{channel}", {key: value for key, value in draft.items() if key != "_enabled"})
 
-            for f_key, widget in editors.items():
-                if f_key == "_enabled":
-                    continue
-                if isinstance(widget, LineEdit):
-                    val = widget.text().strip()
-                    if channel_key == "apprise" and f_key == "urls":
-                        ConfigStore.set(self.cfg, "push.apprise.urls", [u.strip() for u in val.splitlines() if u.strip()])
-                    else:
-                        ConfigStore.set(self.cfg, f"push.{channel_key}.{f_key}", val)
-
-        self.ctx.save()
-        self.ctx.toast.emit("success", "所有通知设置已更新并保存")
+        ConfigStore.set(data, "push.channels", channels)
+        return self.ctx.save(data)
 
     def _test_single(self, channel_key: str) -> None:
-        self._save_all()
-        self.ctx.run_task(["test-notify", f"--channel={channel_key}"], announce=f"正在测试渠道 {channel_key}")
-        self._record_local_history("test", f"测试渠道推送 {channel_key}", channel_key, True)
+        if self._save_all():
+            self.ctx.run_task(
+                ["test-notify", "--channel", channel_key], announce=f"正在测试渠道 {channel_key}",
+                on_done=lambda code: self._test_finished(f"测试渠道推送 {channel_key}", channel_key, code),
+            )
 
     def _test_all(self) -> None:
-        self._save_all()
-        self.ctx.run_task(["test-notify"], announce="正在向所有已启用的渠道发送测试告警")
-        self._record_local_history("test", "多渠道综合测试告警", "ALL", True)
+        if self._save_all():
+            self.ctx.run_task(
+                ["test-notify"], announce="正在向所有已启用的渠道发送测试告警",
+                on_done=lambda code: self._test_finished("多渠道综合测试告警", "ALL", code),
+            )
+
+    def _test_finished(self, title: str, channel: str, code: int) -> None:
+        self._record_local_history("test", title, channel, code == 0)
+        if code == 0:
+            self.ctx.toast.emit("success", f"{title}成功")
+        else:
+            self.ctx.toast.emit("error", f"{title}失败（退出码 {code}）")
 
     def refresh_history(self) -> None:
+        self.history_list.clear()
+        for record in self.ctx.get_notification_history():
+            channels = ", ".join(record["results"])
+            status = "✅ 成功" if record["success"] else "❌ 失败"
+            self.history_list.addItem(f"[{record['time']}] {status} · [{channels}] {record['title']}")
         if self.history_list.count() == 0:
             self.history_list.addItem("（暂无近期通知分发记录，系统触发告警或执行测试时将自动沉淀）")

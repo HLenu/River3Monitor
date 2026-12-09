@@ -1,6 +1,5 @@
 """V2 通知调度器优先级队列与退避重试测试。"""
 
-import time
 import unittest
 from ecoflow.models import Notice
 from ecoflow.notify.dispatcher import NotificationDispatcher
@@ -19,13 +18,35 @@ class TestDispatcher(unittest.TestCase):
         n_low = Notice(kind="digest", title="每日小结", body="内容", urgent=False)
         n_high = Notice(kind="outage", title="紧急停电", body="内容", urgent=True)
 
-        dispatcher.submit(n_low)
-        dispatcher.submit(n_high)
+        with dispatcher:
+            with dispatcher._condition:
+                self.assertTrue(dispatcher.submit(n_low))
+                self.assertTrue(dispatcher.submit(n_high))
 
-        time.sleep(0.3)
-        dispatcher.close()
+        self.assertEqual(sent_titles, [n_high.title, n_low.title])
 
-        self.assertGreater(len(sent_titles), 0)
+    def test_urgent_evicts_queued_nonurgent_at_capacity(self):
+        sent = []
+        dispatcher = NotificationDispatcher(
+            worker_fn=lambda notice: sent.append(notice.title) or {"mock": "ok"}, capacity=2,
+        )
+        with dispatcher:
+            with dispatcher._condition:
+                self.assertTrue(dispatcher.submit(Notice("digest", "normal 1")))
+                self.assertTrue(dispatcher.submit(Notice("digest", "normal 2")))
+                self.assertTrue(dispatcher.submit(Notice("outage", "urgent", urgent=True)))
+                self.assertEqual(len(dispatcher._active), 2)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0], "urgent")
+
+    def test_urgent_overflow_reserve_is_bounded(self):
+        dispatcher = NotificationDispatcher(worker_fn=lambda notice: {"mock": "ok"}, capacity=1)
+        with dispatcher:
+            with dispatcher._condition:
+                for index in range(9):
+                    self.assertTrue(dispatcher.submit(Notice("outage", str(index), urgent=True)))
+                self.assertFalse(dispatcher.submit(Notice("outage", "overflow", urgent=True)))
+                self.assertFalse(dispatcher.submit(Notice("digest", "normal")))
 
     def test_bounded_capacity(self):
         import threading

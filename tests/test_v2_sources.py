@@ -91,6 +91,79 @@ class TestSourcesAndProtocols(unittest.TestCase):
         self.assertEqual(decoded.get("plug_in_info_ac_charger_flag"), 0)
         self.assertEqual(decoded.get("bms_chg_dsg_state"), 1)
 
+    def test_ble_parse_packet_rejects_bad_crc(self):
+        pkt = bytearray(build_packet(0x20, 0x01, 0x02, 0x03, b"crc-check"))
+        self.assertIsNotNone(parse_packet(bytes(pkt)))
+        bad_hdr = bytearray(pkt)
+        bad_hdr[4] ^= 0x01
+        self.assertIsNone(parse_packet(bytes(bad_hdr)))
+        bad_tail = bytearray(pkt)
+        bad_tail[-1] ^= 0x01
+        self.assertIsNone(parse_packet(bytes(bad_tail)))
+
+    def test_app_client_rejects_error_code_with_empty_message_and_redacts_bad_json(self):
+        from unittest.mock import patch
+        from ecoflow.sources.app_mqtt import EcoFlowAppClient
+
+        class FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return self._body
+
+        client = EcoFlowAppClient("api-cn.ecoflow.com", "u@test.invalid", "pw")
+        with patch("urllib.request.urlopen", return_value=FakeResp(b'{"code":"8513","message":"","data":{}}')):
+            with self.assertRaises(RuntimeError):
+                client._request("POST", "/auth/login", b"{}", {}, retries=1)
+
+        with patch("urllib.request.urlopen", return_value=FakeResp(b"SECRET_TOKEN_LEAK_12345")):
+            with self.assertRaises(RuntimeError) as ctx:
+                client._request("POST", "/auth/login", b"{}", {}, retries=1)
+            self.assertNotIn("SECRET_TOKEN_LEAK_12345", str(ctx.exception))
+
+    def test_ble_run_forever_prunes_consumed_inbox_frames(self):
+        import asyncio
+        import threading
+        from unittest.mock import patch
+        from ecoflow.sources import ble
+
+        device = ble.River3Ble("AA:BB:CC:DD:EE:FF", "R651TEST", "uid1")
+
+        class FakeBleakClient:
+            def __init__(self, *_a, **_kw):
+                pass
+            async def connect(self):
+                pass
+            async def start_notify(self, _uuid, _cb):
+                pass
+            async def disconnect(self):
+                pass
+
+        stop = threading.Event()
+
+        async def fake_handshake():
+            for _ in range(100):
+                device.inbox.append(("inner", b"\xaa\x03\x00\x00"))
+            return True
+
+        orig_sleep = asyncio.sleep
+
+        async def stop_after_tick(_delay):
+            stop.set()
+            await orig_sleep(0)
+
+        with patch("bleak.BleakClient", FakeBleakClient), \
+             patch.object(device, "handshake", side_effect=fake_handshake), \
+             patch.object(ble.asyncio, "sleep", side_effect=stop_after_tick):
+            asyncio.run(device.run_forever(stop))
+
+        self.assertEqual(len(device.inbox), 0)
+        self.assertEqual(device.cursor, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

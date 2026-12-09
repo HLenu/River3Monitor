@@ -5,14 +5,14 @@ import base64
 import hashlib
 import json
 import logging
-import random
+import secrets
 import struct
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
-from ecoflow.sources.base import BaseSource
+from ecoflow.sources.base import BaseSource, TelemetrySample
 from ecoflow.sources.proto import ProtoDecoder, decode_river3_payload
 
 logger = logging.getLogger("ecoflow.sources.ble")
@@ -114,7 +114,7 @@ def _mul(k: int, point):
 
 def generate_keypair() -> tuple[int, bytes]:
     while True:
-        priv = int.from_bytes(bytes(random.getrandbits(8) for _ in range(20)), "big") % N
+        priv = int.from_bytes(secrets.token_bytes(20), "big") % N
         if priv:
             break
     pub = _mul(priv, (GX, GY))
@@ -158,8 +158,20 @@ def decrypt_aes_cbc(data: bytes, key: bytes, iv: bytes) -> bytes:
 
 
 def load_keydata(path: Path | None = None) -> bytes:
-    candidate = path or Path(__file__).resolve().parents[2] / "river3_ble_keydata.b64"
-    return base64.b64decode(candidate.read_text(encoding="ascii"))
+    candidates: list[Path] = []
+    if path is not None:
+        candidates.append(path)
+    try:
+        from app import resources
+
+        candidates.append(resources.resource("river3_ble_keydata.b64"))
+    except Exception:
+        pass
+    candidates.append(Path(__file__).resolve().parents[2] / "river3_ble_keydata.b64")
+    for candidate in candidates:
+        if candidate.is_file():
+            return base64.b64decode(candidate.read_text(encoding="ascii"))
+    raise FileNotFoundError(f"找不到蓝牙密钥表 river3_ble_keydata.b64（已搜索: {candidates}）")
 
 
 def generate_session_key(keydata: bytes, seed: bytes, srand: bytes) -> bytes:
@@ -197,6 +209,10 @@ def parse_packet(data: bytes, xor_payload: bool = False) -> dict[str, Any] | Non
     overhead = 13 if version >= 3 else 11
     total = 5 + overhead + payload_len + 2
     if len(data) < total:
+        return None
+    if crc8(data[:4]) != data[4]:
+        return None
+    if crc16(data[: total - 2]) != int.from_bytes(data[total - 2 : total], "little"):
         return None
     body = 5
     seq = int.from_bytes(data[body + 1 : body + 5], "little")
@@ -345,13 +361,23 @@ def decode_protobuf_fields(payload: bytes, field_map: dict[int, dict] | None = N
 class River3Ble:
     """Type 7 蓝牙驱动：ECDH 握手、会话密钥派生、只读认证与遥测流解析。"""
 
-    def __init__(self, address: str, serial: str, user_id: str, allow_auth: bool = True, decoder: Any = None, log_fn: Any = None):
+    def __init__(
+        self,
+        address: str,
+        serial: str,
+        user_id: str,
+        allow_auth: bool = True,
+        decoder: Any = None,
+        log_fn: Any = None,
+        on_connected: Callable[[], None] | None = None,
+    ):
         self.address = address
         self.serial = serial
         self.user_id = user_id
         self.allow_auth = allow_auth
         self.decoder = decoder
         self._log = log_fn
+        self._on_connected = on_connected
         self.client: Any = None
         self.frames = FrameBuffer()
         self.inbox: list[tuple[str, bytes]] = []
@@ -386,8 +412,8 @@ class River3Ble:
             await self._write(build_enc_packet(FRAME_TYPE_PROTOCOL, enc), with_response=True)
 
     async def _wait_enc_frame(self, timeout: float = 6.0) -> bytes | None:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             while self.cursor < len(self.inbox):
                 kind, frame = self.inbox[self.cursor]
                 self.cursor += 1
@@ -412,12 +438,18 @@ class River3Ble:
         frame = await self._wait_enc_frame(6.0)
         if not frame:
             return False
-        payload = parse_enc_packet(frame)["payload"]
+        enc_pub = parse_enc_packet(frame)
+        if not enc_pub:
+            return False
+        payload = enc_pub["payload"]
         if len(payload) < 3:
             return False
         curve_num = payload[2]
-        size = {1: 52, 2: 56, 3: 64, 4: 64}.get(curve_num, 40)
+        size = ecdh_type_size(curve_num)
         dev_pub = payload[3 : 3 + size]
+        if size != 40 or len(dev_pub) != size:
+            self.log(f"不支持或截断的 ECDH 公钥（curve={curve_num}, len={len(dev_pub)}）", "ERROR")
+            return False
         secret = shared_secret(priv, dev_pub)
         self.session_key = secret[:16]
         self.iv = md5(secret)
@@ -428,10 +460,16 @@ class River3Ble:
         frame = await self._wait_enc_frame(6.0)
         if not frame:
             return False
-        payload = parse_enc_packet(frame)["payload"]
+        enc_key = parse_enc_packet(frame)
+        if not enc_key:
+            return False
+        payload = enc_key["payload"]
         if payload[:1] != b"\x02":
             return False
         key_info = decrypt_aes_cbc(payload[1:], self.session_key, self.iv)
+        if len(key_info) < 18:
+            self.log(f"会话密钥数据过短（{len(key_info)} 字节）", "ERROR")
+            return False
         srand, seed = key_info[:16], key_info[16:18]
         self.session_key = generate_session_key(load_keydata(), seed, srand)
 
@@ -468,7 +506,9 @@ class River3Ble:
             if not await self.handshake():
                 raise RuntimeError(f"蓝牙认证未通过（auth_result={self.auth_result}）")
 
-            self.last_data_ts = time.time()
+            if self._on_connected is not None:
+                self._on_connected()
+            self.last_data_ts = time.monotonic()
             delivered_version = 0
             while not (stop_event is not None and stop_event.is_set()):
                 while self.cursor < len(self.inbox):
@@ -500,12 +540,19 @@ class River3Ble:
                                 now = time.monotonic()
                                 self._field_received_at.update(dict.fromkeys(fields, now))
                                 self._telemetry_version += 1
-                                self.last_data_ts = time.time()
+                                self.last_data_ts = now
 
-                if self.last_data_ts and time.time() - self.last_data_ts > 35:
+                if self.cursor:
+                    if self.cursor >= len(self.inbox):
+                        self.inbox.clear()
+                    else:
+                        del self.inbox[: self.cursor]
+                    self.cursor = 0
+
+                if self.last_data_ts and time.monotonic() - self.last_data_ts > 35:
                     raise RuntimeError("蓝牙 35 秒没有数据，触发重连")
                 if on_update and self.telemetry and self._telemetry_version != delivered_version:
-                    on_update(dict(self.telemetry))
+                    on_update(TelemetrySample(dict(self.telemetry), dict(self._field_received_at)))
                     delivered_version = self._telemetry_version
                 await asyncio.sleep(0.2)
         finally:
@@ -561,15 +608,24 @@ class BleSource(BaseSource):
                     if resolved:
                         uid = resolved
                         self.user_id = resolved
-                device = River3Ble(self.address, self.serial, uid or self.user_id, decoder=self.decoder, log_fn=self.log)
-                self.state = "已连接"
+                def on_connected() -> None:
+                    nonlocal backoff
+                    self.state = "已连接"
+                    backoff = 5
 
-                def on_update(data: dict[str, Any]) -> None:
+                device = River3Ble(
+                    self.address, self.serial, uid or self.user_id,
+                    decoder=self.decoder, log_fn=self.log, on_connected=on_connected,
+                )
+
+                def on_update(sample: TelemetrySample) -> None:
+                    nonlocal backoff
                     with self.lock:
-                        self.telemetry = dict(data)
-                        now = time.monotonic()
-                        self._field_received_at = dict.fromkeys(data, now)
+                        self.telemetry = sample.data
+                        self._field_received_at = sample.received_at
                         self._sample_sequence += 1
+                    self.state = "已连接"
+                    backoff = 5
 
                 asyncio.run(device.run_forever(self.stop_event, on_update))
                 if self.stop_event.is_set():
@@ -577,7 +633,10 @@ class BleSource(BaseSource):
             except Exception as exc:
                 if self.stop_event.is_set():
                     break
-                self.reconnects += 1
+                with self.lock:
+                    self.telemetry.clear()
+                    self._field_received_at.clear()
+                    self.reconnects += 1
                 self.state = f"重连中（{exc}）"
                 if "not found" in str(exc).lower():
                     try:
@@ -592,12 +651,15 @@ class BleSource(BaseSource):
                 backoff = min(backoff * 2, 120)
         self.state = "已停止"
 
-    def read(self, wait: float = 5.0) -> dict[str, Any] | None:
-        stale = 30.0
+    def read_sample(self) -> TelemetrySample | None:
         with self.lock:
-            now = time.monotonic()
-            snapshot = {k: v for k, v in self.telemetry.items() if now - self._field_received_at.get(k, 0) <= stale}
-        return snapshot or None
+            if not self.telemetry:
+                return None
+            return TelemetrySample(dict(self.telemetry), dict(self._field_received_at), self.reconnects)
+
+    def read(self, wait: float = 5.0) -> dict[str, Any] | None:
+        sample = self.read_sample()
+        return (sample.current(time.monotonic()) or None) if sample else None
 
     def stop(self) -> None:
         self.stop_event.set()

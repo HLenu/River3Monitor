@@ -5,6 +5,12 @@ PySideSix-Frameless-Window==0.8.2
 darkdetect==0.8.0
 bleak==3.0.2
 cryptography==50.0.1
+pywin32>=306; sys_platform == "win32"
+windows-toasts>=1.1.0; sys_platform == "win32"
+apprise>=1.7.0
+
+# 发布测试门禁
+pytest>=8.0.0
 
 # 打包依赖（仅构建机需要）
 pyinstaller==6.22.2

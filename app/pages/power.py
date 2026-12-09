@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 from PySide6.QtWidgets import QHBoxLayout, QWidget
 from qfluentwidgets import (
     CaptionLabel,
     CheckBox,
     LineEdit,
-    PasswordLineEdit,
     PrimaryPushButton,
     PushButton,
     SpinBox,
@@ -76,13 +77,22 @@ class PowerPage(BasePage):
 
         self.shutdown_dry = CheckBox(self)
         self.shutdown_dry.setText("Dry-Run 演练模式（仅记录日志与发送通知，不真关机）")
-        self.shutdown_dry.setChecked(bool(ConfigStore.get(self.cfg, "safety.dry_run", True)))
+        self.shutdown_dry.setChecked(bool(ConfigStore.get(self.cfg, "safety.dry_run", False)))
         self.add(SettingRow("演练模式", self.shutdown_dry, "首次部署建议开启演练，确认逻辑触发无误后再关闭"))
+
+        self.cancel_on_recovery = CheckBox("市电恢复后取消关机", self)
+        self.cancel_on_recovery.setChecked(bool(ConfigStore.get(self.cfg, "safety.cancel_on_power_restored", True)))
+        self.add(SettingRow("恢复供电保护", self.cancel_on_recovery))
+
+        self.custom_cmd_edit = make_input(LineEdit, self, width=300, text=str(ConfigStore.get(self.cfg, "safety.command", "")))
+        self.add(SettingRow("自定义关机命令", self.custom_cmd_edit, "留空使用系统默认命令"))
+
+        self.cancel_cmd_edit = make_input(LineEdit, self, width=300, text=str(ConfigStore.get(self.cfg, "safety.cancel_command", "")))
+        self.add(SettingRow("自定义取消关机命令", self.cancel_cmd_edit))
 
         shutdown_actions = QWidget(self)
         s_row = QHBoxLayout(shutdown_actions)
         s_row.setContentsMargins(0, 0, 0, 0)
-        s_row.addWidget(make_button(PushButton, "演练触发关机", shutdown_actions, self._dry_run_shutdown))
         s_row.addWidget(make_button(PushButton, "紧急取消关机（cancel-shutdown）", shutdown_actions, self._cancel_shutdown))
         s_row.addStretch(1)
         self.add(shutdown_actions)
@@ -127,6 +137,7 @@ class PowerPage(BasePage):
         self.close_to_tray_chk = CheckBox(self)
         self.close_to_tray_chk.setText("关闭窗口后最小化到托盘")
         self.close_to_tray_chk.setChecked(bool(ConfigStore.get(self.cfg, "ui.close_to_tray", True)))
+        self.close_to_tray_chk.toggled.connect(self._on_close_to_tray_toggled)
         self.add(SettingRow("托盘后台驻留", self.close_to_tray_chk, "点击窗口关闭按钮时不退出程序，最小化至右下角系统托盘"))
 
         # ---- 保存按钮 ----
@@ -138,44 +149,49 @@ class PowerPage(BasePage):
         self.add(actions)
         self.add_stretch()
 
-    def sync_mini_bar(self, visible: bool) -> None:
-        if self.mini_bar_chk.isChecked() != visible:
-            self.mini_bar_chk.setChecked(visible)
-
     def _on_mini_bar_toggled(self, state: int) -> None:
-        main_win = self.window()
-        if hasattr(main_win, "set_mini_bar_visible"):
-            main_win.set_mini_bar_visible(bool(state), persist=True)
+        win = self.window()
+        if hasattr(win, "set_mini_bar_visible"):
+            win.set_mini_bar_visible(bool(state), persist=True)
+
+    def _on_close_to_tray_toggled(self, checked: bool) -> None:
+        win = self.window()
+        if hasattr(win, "set_close_to_tray"):
+            win.set_close_to_tray(checked)
 
     def _save(self) -> None:
-        try:
-            th = [int(x.strip()) for x in self.th_edit.text().split(",") if x.strip().isdigit()]
-            th.sort(reverse=True)
-            ConfigStore.set(self.cfg, "monitor.low_battery_thresholds", th)
-        except Exception:
-            pass
+        data = deepcopy(self.cfg)
+        thresholds = [int(value) for x in self.th_edit.text().split(",") if (value := x.strip()).isdecimal()]
+        ConfigStore.set(data, "monitor.low_battery_thresholds", sorted(thresholds, reverse=True))
+        ConfigStore.set(data, "monitor.auto_safe_threshold", self.safe_check.isChecked())
+        ConfigStore.set(data, "monitor.low_battery_only_on_outage", self.only_outage.isChecked())
+        ConfigStore.set(data, "monitor.repeat_low_battery_minutes", int(self.repeat_low.value()))
+        ConfigStore.set(data, "monitor.quiet_hours", self.quiet_edit.text().strip())
+        ConfigStore.set(data, "monitor.digest_hour", int(self.digest_spin.value()))
 
-        ConfigStore.set(self.cfg, "monitor.auto_safe_threshold", self.safe_check.isChecked())
-        ConfigStore.set(self.cfg, "monitor.low_battery_only_on_outage", self.only_outage.isChecked())
-        ConfigStore.set(self.cfg, "monitor.repeat_low_battery_minutes", int(self.repeat_low.value()))
-        ConfigStore.set(self.cfg, "monitor.quiet_hours", self.quiet_edit.text().strip())
-        ConfigStore.set(self.cfg, "monitor.digest_hour", int(self.digest_spin.value()))
+        ConfigStore.set(data, "safety.auto_shutdown", self.shutdown_enable.isChecked())
+        ConfigStore.set(data, "safety.shutdown_at_soc", int(self.shutdown_bat.value()))
+        ConfigStore.set(data, "safety.grace_seconds", int(self.grace_spin.value()))
+        ConfigStore.set(data, "safety.dry_run", self.shutdown_dry.isChecked())
+        ConfigStore.set(data, "safety.cancel_on_power_restored", self.cancel_on_recovery.isChecked())
+        ConfigStore.set(data, "safety.command", self.custom_cmd_edit.text().strip())
+        ConfigStore.set(data, "safety.cancel_command", self.cancel_cmd_edit.text().strip())
 
-        ConfigStore.set(self.cfg, "safety.auto_shutdown", self.shutdown_enable.isChecked())
-        ConfigStore.set(self.cfg, "safety.shutdown_at_soc", int(self.shutdown_bat.value()))
-        ConfigStore.set(self.cfg, "safety.grace_seconds", int(self.grace_spin.value()))
-        ConfigStore.set(self.cfg, "safety.dry_run", self.shutdown_dry.isChecked())
+        ConfigStore.set(data, "web.enabled", self.web_check.isChecked())
+        ConfigStore.set(data, "web.port", int(self.web_port.value()))
+        ConfigStore.set(data, "web.token", self.web_token.text().strip())
 
-        ConfigStore.set(self.cfg, "web.enabled", self.web_check.isChecked())
-        ConfigStore.set(self.cfg, "web.port", int(self.web_port.value()))
-        ConfigStore.set(self.cfg, "web.token", self.web_token.text().strip())
+        web_changed = data.get("web") != self.cfg.get("web")
+        if not self.ctx.save(data):
+            return
+        if web_changed and self.ctx.monitor_running():
+            self.ctx.restart_monitor()
+        self.ctx.apply_safety_config()
 
-        ConfigStore.set(self.cfg, "ui.close_to_tray", self.close_to_tray_chk.isChecked())
-
-        self.ctx.save()
-
-    def _dry_run_shutdown(self) -> None:
-        self.ctx.toast.emit("info", "关机演练：条件触发验证通过，未执行真实关机。")
+        poll = max(3.0, float(ConfigStore.get(data, "monitor.poll_seconds", 10)))
+        samples = max(1, int(ConfigStore.get(data, "monitor.confirm_samples", 2)))
+        if self.shutdown_enable.isChecked() and self.grace_spin.value() <= poll * samples:
+            self.ctx.toast.emit("warning", f"建议将关机倒计时设为超过 {poll * samples:g} 秒，留出确认市电恢复的时间")
 
     def _cancel_shutdown(self) -> None:
         self.ctx.run_task(["cancel-shutdown"], announce="正在执行取消关机指令")

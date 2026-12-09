@@ -4,6 +4,7 @@ import base64
 import json
 import logging
 import smtplib
+import ssl
 import subprocess
 import urllib.error
 import urllib.parse
@@ -28,7 +29,7 @@ def http_post_json(url: str, payload: dict[str, Any], timeout: int = 15, headers
     req = urllib.request.Request(url, data=data, headers=hdr, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", "replace")
+            body = resp.read(262144).decode("utf-8", "replace")
         if not 200 <= resp.status < 300:
             return False, f"REJECTED: HTTP {resp.status}"
         return True, body
@@ -46,7 +47,7 @@ def http_post_form(url: str, fields: dict[str, str], timeout: int = 15) -> tuple
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", "replace")
+            body = resp.read(262144).decode("utf-8", "replace")
         if not 200 <= resp.status < 300:
             return False, f"REJECTED: HTTP {resp.status}"
         return True, body
@@ -307,9 +308,11 @@ class Pusher:
             return False, str(exc)
 
     def _send_smtp(self, title: str, body: str) -> tuple[bool, str]:
+        security = self.cfg.get("push.smtp.security", "ssl")
+        if security not in ("ssl", "starttls", "none"):
+            return False, f"REJECTED: 不支持的 SMTP security 模式 {security!r}"
         host = str(self.cfg.get("push.smtp.host", "") or "").strip()
         port = int(self.cfg.get("push.smtp.port", 465) or 465)
-        security = str(self.cfg.get("push.smtp.security", "ssl") or "ssl").lower()
         username = str(self.cfg.get("push.smtp.username", "") or "").strip()
         password = str(self.cfg.get("push.smtp.password", "") or "")
         sender = str(self.cfg.get("push.smtp.from", "") or "").strip() or username
@@ -333,12 +336,12 @@ class Pusher:
 
         try:
             if security == "ssl":
-                server = smtplib.SMTP_SSL(host, port, timeout=25)
+                server = smtplib.SMTP_SSL(host, port, timeout=25, context=ssl.create_default_context())
             else:
                 server = smtplib.SMTP(host, port, timeout=25)
-                if security == "starttls":
-                    server.starttls()
             with server:
+                if security == "starttls":
+                    server.starttls(context=ssl.create_default_context())
                 if username:
                     server.login(username, password)
                 refused = server.send_message(msg)
