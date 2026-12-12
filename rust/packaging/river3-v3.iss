@@ -8,10 +8,10 @@
 
 #define AppName "睿3 供电监控"
 #ifndef AppVersion
-  #define AppVersion "3.1.0-rc.4"
+  #define AppVersion "3.1.0-rc.5"
 #endif
 #ifndef FileVersion
-  #define FileVersion "3.1.0.4"
+  #define FileVersion "3.1.0.5"
 #endif
 #define AppPublisher "River3 Monitor"
 #define DesktopExe "river3-desktop.exe"
@@ -34,7 +34,7 @@ AppId={{8F3B1C2E-5A4D-4E77-9C3A-1E0F9A2B4C7D}
 AppName={#AppName}
 AppVersion={#AppVersion}
 #if Pos("-rc.", AppVersion) > 0
-AppVerName={#AppName} V{#AppVersion}（内部验收版）
+AppVerName={#AppName} V{#AppVersion}（预发布版）
 #else
 AppVerName={#AppName} V{#AppVersion}
 #endif
@@ -104,6 +104,7 @@ Source: "{#SourceDir}\Get-River3Support.ps1"; DestDir: "{app}"; Flags: ignorever
 Source: "{#SourceDir}\START-HERE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#SourceDir}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#SourceDir}\MiSans-License.pdf"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#SourceDir}\SUPPORT.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\PRIVACY.txt"; DestDir: "{app}"; Flags: ignoreversion
 

@@ -166,6 +166,33 @@ def exercise(proc, hwnd, out, theme, stress):
         results[name] = measure(img, dpi, theme, count, full=full)
         return results[name]
 
+    def edit_tiers(name, previous, expected, point):
+        # A repeated synthetic click at exactly the same pixel can be
+        # coalesced by the desktop. Retry only after two frames still show
+        # the known previous state, never on a new or malformed layout.
+        for attempt in range(3):
+            click(point[0] + attempt, point[1])
+            for frame in range(2):
+                img = capture(hwnd)
+                img.save(out / (prefix + "-" + name + ".png"))
+                try:
+                    measured = measure(img, dpi, theme, expected)
+                    if expected == 5 and len(previous["remove"]) == 6:
+                        assert measured["rows"] == first["rows"], "wrapped row still present"
+                except AssertionError:
+                    if frame == 0:
+                        time.sleep(0.3)
+                        continue
+                    if attempt == 2:
+                        raise
+                    old = measure(img, dpi, theme, len(previous["remove"]))
+                    assert old["rows"] == previous["rows"] and old["remove"] == previous["remove"]
+                    print(name, "unchanged after click, retrying", flush=True)
+                    break
+                results[name] = dict(measured, attempts=attempt + 1)
+                return measured
+        raise AssertionError("No verified change to the tier list")
+
     height = 1060 if stress else 970
     width = resize(1000, height)
     for _ in range(5):
@@ -179,18 +206,14 @@ def exercise(proc, hwnd, out, theme, stress):
     first = check("minimum-width", total)
     if not stress:
         assert len({y for x, y in first["remove"]}) == 1
-        click(*first["remove"][-1])
-        current = check("removed", 4)
+        current = edit_tiers("removed", first, 4, first["remove"][-1])
         # Only interact inside the top left card. Never click Save or Drill.
         x = current["columns"][0][1] - round(124 * dpi)
         y = current["rows"][0][0] + round(76 * dpi)
-        click(x, y)
-        check("restored", 5)
-        click(x, y)
-        wrapped = check("six", 6)
+        restored = edit_tiers("restored", current, 5, (x, y))
+        wrapped = edit_tiers("six", restored, 6, (x, y))
         assert wrapped["remove"][-1][1] > wrapped["remove"][0][1]
-        click(*wrapped["remove"][-1])
-        check("back-to-five", 5)
+        edit_tiers("back-to-five", wrapped, 5, wrapped["remove"][-1])
     resize(1240, height)
     check("wide", total)
     if not stress:

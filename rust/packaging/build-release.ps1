@@ -14,7 +14,7 @@
 param(
     [switch]$SkipBuild,
     [string]$OutDir = "dist",
-    [string]$Version = "3.1.0-rc.4",
+    [string]$Version = "3.1.0-rc.5",
     [string]$ReleaseDir = "",
     [Alias("ApprovedDocuments")][string]$NoticeDirectory = "",
     [switch]$CheckInstallerOnly
@@ -99,10 +99,21 @@ foreach ($doc in @('SUPPORT.txt','PRIVACY.txt')) {
     Copy-Item -LiteralPath (Join-Path $UserDocs $doc) -Destination (Join-Path $StageDir $doc)
 }
 if ($NoticeDirectory) {
+    $fontAgreement = Join-Path $NoticeDirectory 'MiSans-License.pdf'
+    if (Test-Path -LiteralPath $fontAgreement -PathType Leaf) {
+        if ((Get-FileHash -LiteralPath $fontAgreement -Algorithm SHA256).Hash -ne '4A93A27CD2BD81B3B5ECFD0A853144A876FA26938A93A68443C67D74172FCB86') {
+            throw 'MiSans agreement content changed'
+        }
+        Copy-Item -LiteralPath $fontAgreement -Destination (Join-Path $StageDir 'MiSans-License.pdf')
+    }
     foreach ($doc in $Documents) {
         $file=Join-Path $NoticeDirectory $doc
-        if ($Version -notmatch '-rc\.' -and ([IO.File]::ReadAllText((Resolve-Path -LiteralPath $file).Path) -match 'INTERNAL DRAFT')) {
+        if ($Version -notmatch '-rc\.' -and ([IO.File]::ReadAllText((Resolve-Path -LiteralPath $file).Path) -match 'INTERNAL DRAFT|PREVIEW ONLY')) {
             throw 'A review draft cannot be shipped in a final version.'
+        }
+        if ([IO.File]::ReadAllText((Resolve-Path -LiteralPath $file).Path) -match 'PREVIEW ONLY' -and
+            -not (Test-Path -LiteralPath (Join-Path $StageDir 'MiSans-License.pdf') -PathType Leaf)) {
+            throw 'The preview requires the matching MiSans agreement'
         }
         Copy-Item -LiteralPath $file -Destination (Join-Path $StageDir $doc)
     }

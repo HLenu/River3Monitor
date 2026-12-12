@@ -1,6 +1,17 @@
 # 个人免费版的发行核对
 
-目标是让 Windows 个人用户能自行安装、核实监控、排障和卸载。软件无需购买、登录项目账号或激活。厂商云服务和第三方通知服务各有独立要求。现阶段仅作本地候选验收。
+目标是让 Windows 个人用户能自行安装、核实监控、排障和卸载。软件无需购买、登录项目账号或激活。厂商云服务和第三方通知服务各有独立要求。3.1.0-rc.5 是公开预发布版，正式版验收保持独立。
+
+## 准备 Windows 预发布包
+
+从仓库根目录运行。使用现有的 Windows 依赖清单，将其路径赋给 `$Inventory`。从 [小米字体协议](https://hyperos.mi.com/font-download/MiSans%E5%AD%97%E4%BD%93%E7%9F%A5%E8%AF%86%E4%BA%A7%E6%9D%83%E8%AE%B8%E5%8F%AF%E5%8D%8F%E8%AE%AE.pdf) 下载原件，将完整路径赋给 `$FontAgreement`。生成器会校验哈希。指定新的空目录 `$Notices` 和 `$OutDir`。
+
+```powershell
+python -X utf8 -B rust/tools/prepare_review_notices.py --inventory $Inventory --home $env:CARGO_HOME --out $Notices --preview-agreement $FontAgreement
+./rust/packaging/build-release.ps1 -Version 3.1.0-rc.5 -NoticeDirectory $Notices -OutDir $OutDir
+```
+
+预发布包使用原生程序、MiSans 协议和第三方声明。预发布文档不能通过正式版验收。GitHub 必须标为 Pre-release，保留当前稳定版。开发测试文件的 360 复核仍在等待中。
 
 ## 包内与包外
 
@@ -16,7 +27,7 @@
 2. 生成许可清单，逐项审阅第三方文本、字体、图标、设备协议材料、安装器及项目本身的授权。候选清单中带有 DRAFT 的内容只供内部检查，不能当作完整许可。保留所用版本对应的来源。
 3. 在 Windows 上进行真实入口验收。只读状态用受控测试管道和真实已连接设备各测一次。核对后台停止、设备离线、自启丢失、任务异常、权限拒绝、重复样本、设备切换和时钟异常。不要用真实拔电或关机作为步骤。
 4. 正式发布前，准备审过的 LICENSE.txt、THIRD-PARTY-NOTICES.txt、PRIVACY.txt、SUPPORT.txt。用已授权的发布者身份签署正式应用和维护脚本。使用空输出目录，打包时核对 docs/personal 下用户说明和授权文本。安装器签名后重新计算最终校验清单，切勿使用签名前的摘要。
-5. 对最终字节独立运行 Test-PersonalRelease.ps1，提供源提交与已核验的签名证书 SHA-256。核对检查结果与 Windows 实证。一项未完成都不能把候选称为公开发行版。此脚本不会对外上传、签名或发布文件。
+5. 对最终字节独立运行 Test-PersonalRelease.ps1，提供源提交与已核验的签名证书 SHA-256。核对检查结果与 Windows 实证。正式版要求全部检查通过。未完成的预发布版应保留试用范围、签名与安全复核状态说明。此脚本不会对外上传、签名或发布文件。
 
 ## 从最终交付包复测
 
@@ -26,6 +37,7 @@
 $Desktop = Join-Path $App 'river3-desktop.exe'
 $Cli = Join-Path $App 'river3.exe'
 $Tests = 'rust/packaging/tests'
+python -B -X utf8 "$Tests/desktop_power.py" --binary $Desktop --sha256 $DesktopHash --example (Join-Path $App 'config.example.toml') --output (Join-Path $Proof 'power')
 python -B -X utf8 "$Tests/setup_cli.py" --binary $Cli --sha256 $CliHash
 python -B -X utf8 "$Tests/migrate_cli.py" --binary $Cli --sha256 $CliHash
 python -B -X utf8 "$Tests/desktop_dashboard.py" --binary $Desktop --sha256 $DesktopHash --output (Join-Path $Proof 'panel')

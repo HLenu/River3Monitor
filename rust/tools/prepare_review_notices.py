@@ -1,4 +1,4 @@
-"""Prepare the INTERNAL review copy of notices, never an approved license.
+"""Prepare review or release-candidate notices, never commercial approval.
 Run after notice_inventory.py. Only reads local verified archives and source.
 """
 from pathlib import Path
@@ -58,7 +58,11 @@ def held_rights(archive):
     return sorted(found)
 
 
-def prepare(source, cargo_home, out):
+# Official Xiaomi PDF. Ship the complete, unchanged agreement with the fonts.
+MISANS_SHA256 = "4a93a27cd2bd81b3b5ecfd0a853144a876fa26938a93a68443c67d74172fcb86"
+
+
+def prepare(source, cargo_home, out, preview_agreement=None):
     summary = json.loads((source/"summary.json").read_text(encoding="utf8"))
     lock = REPO / "rust/Cargo.lock"
     if digest(lock) != summary["lockfile_sha256"]:
@@ -72,6 +76,13 @@ def prepare(source, cargo_home, out):
     supplements = {r["id"]: supplement(r) for r in records}
     missing = set(summary["no_standalone_notice_found"])
     coverage = {}
+    preview = preview_agreement is not None
+    if preview:
+        version = tomllib.loads((REPO/"rust/Cargo.toml").read_text("utf8"))["workspace"]["package"]["version"]
+        if not re.fullmatch(r"\d+\.\d+\.\d+-rc\.\d+", version):
+            raise ValueError("Preview notices require an rc version")
+        if digest(preview_agreement) != MISANS_SHA256:
+            raise ValueError("Unexpected MiSans agreement")
     lines = [
         "INTERNAL DRAFT | River3Monitor | Not cleared for external distribution",
         "This inventory includes Windows build-time dependencies and candidate license texts.",
@@ -79,6 +90,12 @@ def prepare(source, cargo_home, out):
         "Package, version, reported terms, locked archive SHA-256 and source location",
         "",
     ]
+    if preview:
+        lines[:3] = [
+            "PREVIEW ONLY | River3Monitor " + version + " | Third-party notices",
+            "Windows components, including build-time tools. Some listed packages may not be linked.",
+            "Original copyright notices and terms apply to each dependency and asset.",
+        ]
     mpl = []
     used = set()
     for row in entries:
@@ -103,7 +120,7 @@ def prepare(source, cargo_home, out):
             coverage[key] = {"reference": ref, "copyright_lines": held_rights(archive)}
     if set(coverage) != missing:
         raise ValueError("Notice mapping incomplete")
-    lines += ["", "MPL 2.0 source locations to verify before release",
+    lines += ["", "MPL 2.0 source locations",
               "https://www.mozilla.org/en-US/MPL/2.0/"]
     lines.extend(f"{key}  {url}" for key, url in mpl)
     lines += ["", "Additional source references for packages without a standalone license file"]
@@ -118,21 +135,44 @@ def prepare(source, cargo_home, out):
         lines.append(" | ".join([f["filename"],f["version"],f["copyright"],f["sha256"]]))
     lines.extend(f"{name} | {sha}" for name, sha in sorted(assets["svg"].items()))
     lines += ["Inno Setup | Jordan Russell and contributors | https://jrsoftware.org/",
-              "Review installer notices in the exact compiler distribution before shipment."]
+              "Copyright (C) 1997-2026 Jordan Russell. All rights reserved.",
+              "Portions Copyright (C) 2000-2026 Martijn Laan. All rights reserved."]
+    if preview:
+        lines += ["MiSans Font Intellectual Property License Agreement | MiSans-License.pdf",
+                  "SHA-256 " + MISANS_SHA256]
     for r in records:
         lines.extend(["", "="*76, r["id"] + " | " + r["source"], supplements[r["id"]]])
-    lines.append((source/"CARGO-NOTICES-DRAFT.txt").read_text(encoding="utf8"))
+    notices = (source/"CARGO-NOTICES-DRAFT.txt").read_text(encoding="utf8")
+    if preview:
+        # The inventory starts with a maintainer checklist. Preserve every
+        # content-addressed license, including the first separator.
+        marker = "=" * 78 + "\n"
+        _, separator, texts = notices.partition(marker)
+        if not separator or not texts or not re.match(r"[a-f0-9]{64}\n", texts):
+            raise ValueError("Missing license texts")
+        notices = separator + texts
+    lines.append(notices)
     if out.exists() and any(out.iterdir()):
         raise ValueError("Choose an empty review directory")
     out.mkdir(exist_ok=True,parents=True)
     (out/"THIRD-PARTY-NOTICES.txt").write_text("\n".join(lines)+"\n",encoding="utf8",newline="\n")
-    (out/"LICENSE.txt").write_text(
-        "INTERNAL DRAFT | River3Monitor\n"
-        "本构建仅供本机验收，尚未完成对外发行复核。请勿作为正式版本分发。\n"
-        "项目元数据声明为 MIT。仍需核实版权归属、项目完整许可文本、设备协议材料与各项第三方权利。\n"
-        "这是内部工作记录，不代替项目许可，也不改变已有的上游许可。\n"
-        "https://github.com/HLenu/River3Monitor\n",
-        encoding="utf8",newline="\n")
+    if preview:
+        # The workspace declares MIT. Its scope excludes vendor materials.
+        (out/"LICENSE.txt").write_text(
+            "River3Monitor " + version + " | PREVIEW ONLY\n"
+            "项目代码按 rust/Cargo.toml 标明的 MIT 许可提供。字体、图标和依赖保留各自的许可。\n"
+            "详见 THIRD-PARTY-NOTICES.txt 及 MiSans-License.pdf。\n"
+            "https://github.com/HLenu/River3Monitor/tree/v" + version + "\n\n"
+            + (NOTICES/"Project-MIT.txt").read_text(encoding="utf8"), encoding="utf8", newline="\n")
+        (out/"MiSans-License.pdf").write_bytes(preview_agreement.read_bytes())
+    else:
+        (out/"LICENSE.txt").write_text(
+            "INTERNAL DRAFT | River3Monitor\n"
+            "本构建仅供本机验收，尚未完成对外发行复核。请勿作为正式版本分发。\n"
+            "项目元数据声明为 MIT。仍需核实版权归属、项目完整许可文本、设备协议材料与各项第三方权利。\n"
+            "这是内部工作记录，不代替项目许可，也不改变已有的上游许可。\n"
+            "https://github.com/HLenu/River3Monitor\n",
+            encoding="utf8",newline="\n")
     audit = {"components":len(entries),"verified_upstream_objects":len(supplements),
              "source_references":{k:v["reference"] for k,v in coverage.items()},
              "copyright_lines":sum(len(v["copyright_lines"]) for v in coverage.values()),
@@ -145,5 +185,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("inventory","home","out"):
         parser.add_argument("--"+key,type=Path,required=True)
+    parser.add_argument("--preview-agreement", type=Path, help="Unmodified MiSans agreement PDF for an rc build")
     args = parser.parse_args()
-    prepare(args.inventory,args.home,args.out)
+    prepare(args.inventory,args.home,args.out,args.preview_agreement)

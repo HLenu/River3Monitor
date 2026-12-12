@@ -1,6 +1,6 @@
 {
   "schema": "river3.release-review.v1",
-  "version": "3.1.0-rc.4",
+  "version": "3.1.0-rc.5",
   "decision": "hold",
   "sourceCommit": "",
   "zipSha256": "",

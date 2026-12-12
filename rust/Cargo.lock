@@ -3406,7 +3406,7 @@ dependencies = [
 
 [[package]]
 name = "river3-cli"
-version = "3.1.0-rc.4"
+version = "3.1.0-rc.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3427,7 +3427,7 @@ dependencies = [
 
 [[package]]
 name = "river3-core"
-version = "3.1.0-rc.4"
+version = "3.1.0-rc.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -3436,7 +3436,7 @@ dependencies = [
 
 [[package]]
 name = "river3-daemon"
-version = "3.1.0-rc.4"
+version = "3.1.0-rc.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -3463,7 +3463,7 @@ dependencies = [
 
 [[package]]
 name = "river3-desktop"
-version = "3.1.0-rc.4"
+version = "3.1.0-rc.5"
 dependencies = [
  "chrono",
  "clap",
@@ -3485,7 +3485,7 @@ dependencies = [
 
 [[package]]
 name = "river3-ipc"
-version = "3.1.0-rc.4"
+version = "3.1.0-rc.5"
 dependencies = [
  "river3-core",
  "serde",
@@ -3496,7 +3496,7 @@ dependencies = [
 
 [[package]]
 name = "river3-notify"
-version = "3.1.0-rc.4"
+version = "3.1.0-rc.5"
 dependencies = [
  "chrono",
  "lettre",
@@ -3514,7 +3514,7 @@ dependencies = [
 
 [[package]]
 name = "river3-protocol"
-version = "3.1.0-rc.4"
+version = "3.1.0-rc.5"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -3531,7 +3531,7 @@ dependencies = [
 
 [[package]]
 name = "river3-storage"
-version = "3.1.0-rc.4"
+version = "3.1.0-rc.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3550,7 +3550,7 @@ dependencies = [
 
 [[package]]
 name = "river3-transport"
-version = "3.1.0-rc.4"
+version = "3.1.0-rc.5"
 dependencies = [
  "btleplug",
  "futures-util",

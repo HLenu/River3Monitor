@@ -13,7 +13,7 @@ $RequiredNames = @(
     'River3-Toolkit.html','Get-River3Support.ps1','install-v3.ps1','START-HERE.txt',
     'README.md','app.ico','LICENSE.txt','THIRD-PARTY-NOTICES.txt','SUPPORT.txt','PRIVACY.txt'
 )
-$OptionalNames = @()
+$OptionalNames = @('MiSans-License.pdf')
 $Reviews = @(
     'alert360','cleanInstall','upgradeAndRollback','uninstall','bleWindows','supportPrivacy',
     'freeAccessAndRedownload','rightsAndNotices','artifactInspection','supportTerms'
@@ -69,6 +69,10 @@ function Get-River3PayloadFailures([string]$Stage,[string]$Archive) {
         $names+=$file.Name
     }
     foreach ($name in $RequiredNames) { if ($name -cnotin $names) { 'STAGE_MISSING_'+$name } }
+    if ('MiSans-License.pdf' -cin $names -and
+        (Get-River3ArtifactHash (Join-Path $Stage 'MiSans-License.pdf')) -ne '4a93a27cd2bd81b3b5ecfd0a853144a876fa26938a93a68443c67d74172fcb86') {
+        'FONT_AGREEMENT_DRIFT'
+    }
     if ('config.example.toml' -cin $names) {
         $base=Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'config.example.toml'
         if ((Get-River3ArtifactHash $base) -ne (Get-River3ArtifactHash (Join-Path $Stage 'config.example.toml'))) {
@@ -85,7 +89,7 @@ function Get-River3PayloadFailures([string]$Stage,[string]$Archive) {
             (Get-River3ArtifactHash (Join-Path $Stage $doc))) { 'GUIDE_DRIFT_'+$doc }
     }
     foreach ($legal in @('LICENSE.txt','THIRD-PARTY-NOTICES.txt')) {
-        if ($legal -cin $names -and [IO.File]::ReadAllText((Join-Path $Stage $legal)) -match 'INTERNAL DRAFT') {
+        if ($legal -cin $names -and [IO.File]::ReadAllText((Join-Path $Stage $legal)) -match 'INTERNAL DRAFT|PREVIEW ONLY') {
             'DOCUMENT_DRAFT_'+$legal
         }
     }

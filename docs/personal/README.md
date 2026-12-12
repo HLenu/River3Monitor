@@ -1,5 +1,11 @@
 # River3Monitor 个人免费版
 
+**3.1.0-rc.5 · Windows 预发布版**。本版未签名。电源保护页的两排卡片和输入框已对齐，电量百分比与删除按钮会一起换行。使用前请备份配置和历史记录。升级前请阅读 START-HERE.txt。
+
+请通过 [项目发布页](https://github.com/HLenu/River3Monitor/releases/tag/v3.1.0-rc.5) 获取安装器或便携包，并与 SHA256SUMS.txt 核对。开发环境的一个桌面单元测试程序曾被 360 拦截，尚未取得独立复核结论。包内未包含该测试程序。遇到安全软件告警请停止使用并保留隔离记录。
+
+本软件使用 MiSans 字体。协议原件见 MiSans-License.pdf。其他第三方声明见 THIRD-PARTY-NOTICES.txt。安装器使用 Inno Setup 构建。
+
 适用于 Windows x64 的独立桌面工具。无需购买、激活或注册项目账号。使用设备厂商服务时可能需要你自己的账号。
 
 ## 初次连接

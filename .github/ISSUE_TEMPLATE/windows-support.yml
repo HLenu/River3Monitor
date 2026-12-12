@@ -13,7 +13,7 @@ body:
     attributes:
       label: 软件版本
       description: 可查看“设置与工具 → 外观与托盘”中的版本，也可以填“不知道”。
-      placeholder: 例如 3.1.0-rc.4
+      placeholder: 例如 3.1.0-rc.5
     validations:
       required: true
   - type: dropdown

@@ -41,7 +41,13 @@ try {
     Set-Archive 'plain'
     $errors=@(Get-River3PayloadFailures $stage $archive)
     Test-Case ($errors.Count -eq 0) 'expected local files and exact ZIP entries'
+    $font=Join-Path $stage 'MiSans-License.pdf'
+    [IO.File]::WriteAllText($font,'not the official agreement')
+    Test-Case ('FONT_AGREEMENT_DRIFT' -in @(Get-River3PayloadFailures $stage $archive)) 'altered font agreement rejected'
+    [IO.File]::Delete($font)
     $legal=Join-Path $stage 'LICENSE.txt'
+    [IO.File]::WriteAllText($legal,'PREVIEW ONLY')
+    Test-Case ('DOCUMENT_DRAFT_LICENSE.txt' -in @(Get-River3PayloadFailures $stage $archive)) 'preview paperwork cannot be promoted to stable'
     [IO.File]::WriteAllText($legal,'INTERNAL DRAFT')
     Test-Case ('DOCUMENT_DRAFT_LICENSE.txt' -in @(Get-River3PayloadFailures $stage $archive)) 'review-only documents block release'
     [IO.File]::WriteAllText($legal,'fixture text only')
@@ -77,7 +83,7 @@ try {
     Test-Case ('CHECKSUM_MISMATCH' -in @(Get-River3SumFailures $hashFile $expected)) 'duplicate checksums'
     $file=Join-Path $pkg 'commercial-review.json'
     $review=[IO.File]::ReadAllText($file) | ConvertFrom-Json
-    Test-Case ('REVIEW_alert360' -in @(Get-River3ReviewFailures $review '3.1.0-rc.4' $commit $hashA $hashB)) 'pending alert blocks'
+    Test-Case ('REVIEW_alert360' -in @(Get-River3ReviewFailures $review $review.version $commit $hashA $hashB)) 'pending alert blocks'
     $policy=(Test-River3PersonalRelease $root $file $commit '')
     Test-Case (-not $policy.ok -and 'SIGNER_PIN_MISSING' -in $policy.failures) 'no signer pin blocks'
     Test-Case (@(Get-River3SignatureFailures $app $hashA).Count -gt 0) 'unsigned text cannot be released'
