@@ -482,6 +482,47 @@ fn sqlite_v2_csv_import_idempotent_and_export_roundtrip() {
 }
 
 #[test]
+fn sqlite_upgrade_only_accepts_unambiguous_v2_padding() {
+    let dir = TempDir::new("csv_padding");
+    let path = dir.join("history.csv");
+    let header = "ts,time,device,source,grid,soc,out_w,in_w,remain_min,temp\r\n";
+    let row = "1700000000,2023-11-14 22:13:20,R3,ble,1,90,80,0,120,30\r\n";
+    let padded = format!(
+        "{header}{}{row}{}{}",
+        "\0".repeat(96),
+        "\0".repeat(95),
+        row.replace("1700000000", "1700000060")
+    );
+    fs::write(&path, &padded).unwrap();
+    let store = HistoryStore::open_in_memory().unwrap();
+    for n in [2, 0] {
+        let report = store.import_v2_csv_for_upgrade(&path).unwrap();
+        assert_eq!(report.inserted, n);
+        assert_eq!(report.padded_timestamps, 2);
+        assert_eq!(fs::read_to_string(&path).unwrap(), padded);
+    }
+    let fresh = HistoryStore::open_in_memory().unwrap();
+    for malformed in [
+        row.replace("1700000000", "\x00000000000"),
+        row.replace("1700000000", "1700\x00000000"),
+        row.replace("R3", "R\x003"),
+        format!("\0{}", row.replace(",30\r\n", "\r\n")),
+    ] {
+        fs::write(&path, format!("{header}{row}{malformed}")).unwrap();
+        assert!(fresh.import_v2_csv_for_upgrade(&path).is_err());
+        assert!(fresh.get_meta("v2_csv_imported").unwrap().is_none());
+        assert_eq!(
+            fresh
+                .query_history(None, 0.0, 100, 1700001000.0)
+                .unwrap()
+                .summary
+                .rows,
+            0
+        );
+    }
+}
+
+#[test]
 fn sqlite_events_notify_audit_and_retention_pruning() {
     let store = HistoryStore::open_in_memory().unwrap();
     let old_ms = 1_000_000_000_000i64;
@@ -819,4 +860,27 @@ monitor = { poll_seconds = 10 }
     assert_eq!(hist.summary.rows, 1);
     assert_eq!(hist.points.len(), 1);
     assert_eq!(hist.points[0].soc, Some(88.0));
+}
+
+#[test]
+fn appearance_is_persisted_without_rewriting_non_ui_fields() {
+    let root = std::env::temp_dir().join(format!("river3-gui-prefs-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("config.toml");
+    let previous = "[monitor]\npoll_seconds = 17 # custom rate\n\n[ui]\ntheme = \"dark\"\nfuture_flag = true # unknown UI field\n";
+    std::fs::write(&path, previous).unwrap();
+    let ui = river3_storage::UiConfig {
+        theme: "light".into(),
+        mini_bar: true,
+        close_to_tray: false,
+        ..Default::default()
+    };
+    river3_storage::Config::save_ui_atomic(&path, &ui).unwrap();
+    let loaded = river3_storage::Config::load(&path).unwrap();
+    assert_eq!(loaded.config.ui, ui);
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("poll_seconds = 17 # custom rate"));
+    assert!(raw.contains("future_flag = true # unknown UI field"));
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }

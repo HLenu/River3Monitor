@@ -5,6 +5,7 @@ pub mod ble;
 pub mod heartbeat;
 pub mod local_ups;
 pub mod openapi;
+pub mod setup;
 pub mod supervisor;
 
 use std::{

@@ -1,0 +1,82 @@
+[
+  {
+    "id": "geist_old",
+    "file": "Geist-Mono-OFL.txt",
+    "source": "https://github.com/vercel/geist-font/blob/1.7.0/OFL.txt",
+    "git_blob": "61f6f4b7853081236aec6407f2dd3c7170997f84",
+    "text_sha256": "f12f59163d92084b0473315ae4566cde0c1233d940ae464f5225a69c347cc691",
+    "normalization": "LF, trim trailing spaces, final newline"
+  },
+  {
+    "id": "lucide",
+    "file": "Lucide-ISC-MIT.txt",
+    "source": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "git_blob": "718bb3f0e44153809972abed31839375804bf652",
+    "text_sha256": "b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57",
+    "normalization": "none"
+  },
+  {
+    "id": "clipboard-win",
+    "file": "Clipboard-Boost.txt",
+    "source": "https://github.com/DoumanAsh/clipboard-win/blob/a71229f8eab05000491982a0e6b4b3e66b3e0c6c/LICENSE",
+    "git_blob": "36b7cd93cdfbac762f5be4c6ce276df2ea6305c2",
+    "text_sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+    "normalization": "none"
+  },
+  {
+    "id": "egui",
+    "file": "Egui-MIT.txt",
+    "source": "https://github.com/emilk/egui/blob/1669e52a7ccfc3489c1b0999b9ed48894a0b3887/LICENSE-MIT",
+    "git_blob": "673ea5f0505d6fa65c6a2b6a753c93b8e19d11b9",
+    "text_sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+    "normalization": "none"
+  },
+  {
+    "id": "profiling",
+    "file": "Profiling-MIT.txt",
+    "source": "https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT",
+    "git_blob": "6a84e059ad8b43e03c2b06bc2af4dc1d8442808d",
+    "text_sha256": "e64891b51361725890d69bafa508ad013bc92aeef99054caecb6f5ce5f7dfd51",
+    "normalization": "LF, trim trailing spaces, final newline"
+  },
+  {
+    "id": "rumqttc",
+    "file": "Apache-2.txt",
+    "source": "https://github.com/bytebeamio/rumqtt/blob/b8766e109edf5caaa579a89aa71199638690fa11/LICENSE",
+    "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+    "text_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "normalization": "none"
+  },
+  {
+    "id": "enum-map",
+    "file": "Enum-map-MIT.txt",
+    "source": "https://codeberg.org/sugar700/enum-map/src/commit/c788a9c4bd0431308d889942719f7a38761d9884/LICENSES/MIT.txt",
+    "git_blob": "2071b23b0e08594ea6bc99ac71129ef992abf498",
+    "text_sha256": "b85dcd3e453d05982552c52b5fc9e0bdd6d23c6f8e844b984a88af32570b0cc0",
+    "normalization": "none"
+  },
+  {
+    "id": "enum-map-derive",
+    "file": "Enum-map-MIT.txt",
+    "source": "https://codeberg.org/sugar700/enum-map/src/commit/2026968c30ad14d268f3d70c618a704e22a3b980/LICENSES/MIT.txt",
+    "git_blob": "2071b23b0e08594ea6bc99ac71129ef992abf498",
+    "text_sha256": "b85dcd3e453d05982552c52b5fc9e0bdd6d23c6f8e844b984a88af32570b0cc0",
+    "normalization": "none"
+  },
+  {
+    "id": "gl_generator",
+    "file": "Apache-2.txt",
+    "source": "https://github.com/rust-windowing/gl-rs/blob/ea503e8d5fb6d73c6030e6191ce738cd3bf3433e/LICENSE",
+    "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+    "text_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "normalization": "none"
+  },
+  {
+    "id": "khronos_api",
+    "file": "Apache-2.txt",
+    "source": "https://github.com/rust-windowing/gl-rs/blob/f150967b1c44ae888e6676f93f639ebc82771bdc/LICENSE",
+    "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+    "text_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "normalization": "none"
+  }
+]

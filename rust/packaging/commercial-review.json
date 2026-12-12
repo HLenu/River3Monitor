@@ -1,0 +1,50 @@
+{
+  "schema": "river3.release-review.v1",
+  "version": "3.1.0-rc.4",
+  "decision": "hold",
+  "sourceCommit": "",
+  "zipSha256": "",
+  "installerSha256": "",
+  "checks": {
+    "alert360": {
+      "result": "pending",
+      "reference": ""
+    },
+    "cleanInstall": {
+      "result": "pending",
+      "reference": ""
+    },
+    "upgradeAndRollback": {
+      "result": "pending",
+      "reference": ""
+    },
+    "uninstall": {
+      "result": "pending",
+      "reference": ""
+    },
+    "bleWindows": {
+      "result": "pending",
+      "reference": ""
+    },
+    "supportPrivacy": {
+      "result": "pending",
+      "reference": ""
+    },
+    "freeAccessAndRedownload": {
+      "result": "pending",
+      "reference": ""
+    },
+    "rightsAndNotices": {
+      "result": "pending",
+      "reference": ""
+    },
+    "artifactInspection": {
+      "result": "pending",
+      "reference": ""
+    },
+    "supportTerms": {
+      "result": "pending",
+      "reference": ""
+    }
+  }
+}

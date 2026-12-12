@@ -10,11 +10,12 @@ use crate::{
     theme::{body_font, body_text, heading_text, kpi_font, mono_font, ThemePalette, CARD_PADDING},
 };
 
-pub fn show_energy_flow_card(
+pub fn show_energy_flow_card_with_label(
     ui: &mut Ui,
     palette: &ThemePalette,
     snapshot: Option<&LiveSnapshot>,
     connected: bool,
+    waiting_label: &str,
     card_height: f32,
     on_start_daemon: impl FnOnce(),
 ) -> bool {
@@ -28,7 +29,7 @@ pub fn show_energy_flow_card(
             ui.set_height(inner_h);
             let (label, accent) = match snapshot {
                 _ if !connected => ("守护离线", palette.accent_warn),
-                None => ("等待采样", palette.text_muted),
+                None => (waiting_label, palette.text_muted),
                 Some(s) if s.offline => ("设备离线", palette.accent_danger),
                 Some(s) => match s.grid {
                     Grid::Offline => ("电池供电 · 市电中断", palette.accent_danger),
@@ -67,15 +68,16 @@ pub fn show_energy_flow_card(
                     13.0,
                     palette.text_muted,
                 ));
-                if icons::labeled_button(
-                    &mut empty,
-                    Icon::Play,
-                    "启动后台守护",
-                    palette.accent_ok,
-                    palette.pill_bg(palette.accent_ok),
-                    palette.pill_border(palette.accent_ok),
-                )
-                .clicked()
+                if !connected
+                    && icons::labeled_button(
+                        &mut empty,
+                        Icon::Play,
+                        "启动后台守护",
+                        palette.accent_ok,
+                        palette.pill_bg(palette.accent_ok),
+                        palette.pill_border(palette.accent_ok),
+                    )
+                    .clicked()
                 {
                     on_start_daemon();
                 }

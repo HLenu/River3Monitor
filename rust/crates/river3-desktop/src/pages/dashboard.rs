@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use eframe::egui::{self, vec2, Align, Layout, Ui};
 use river3_core::grid::Grid;
 
@@ -9,7 +7,15 @@ use crate::{
     Desktop, TREND_WINDOWS,
 };
 
-pub fn show(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette, now: f64) -> bool {
+pub fn show(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette, _now: f64) -> bool {
+    if app.config_ready
+        && !app.connected
+        && app.secret_warnings.is_empty()
+        && crate::setup::unconfigured(&app.config)
+    {
+        super::settings::first_run(ui, app, palette);
+        return false;
+    }
     let gap = BENTO_GAP;
     let avail_w = ui.available_width().max(640.0);
     let avail_h = ui.available_height();
@@ -25,18 +31,19 @@ pub fn show(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette, now: f64) ->
 
     let primary = app.status.as_ref().map(|status| &status.primary);
     let connected = app.connected;
-    let stale = !connected || !primary.is_some_and(|snapshot| snapshot.fresh && !snapshot.offline);
-    let live_in_w = primary.and_then(|snapshot| snapshot.in_w);
-    let live_out_w = primary.and_then(|snapshot| snapshot.out_w);
-    let updated = match primary {
-        Some(snapshot) if !snapshot.updated_local.is_empty() => {
-            Cow::Borrowed(snapshot.updated_local.as_str())
-        }
-        Some(snapshot) if snapshot.sample_at_ms.is_some() && snapshot.ts_epoch <= now => {
-            Cow::Owned(widgets::local_time(snapshot.ts_epoch, "%H:%M:%S"))
-        }
-        _ => Cow::Borrowed("—"),
-    };
+    let view = app.live_display.view(
+        primary,
+        connected,
+        std::time::Instant::now(),
+        app.active_poll,
+    );
+    let live = view.live;
+    let stale = live.is_none();
+    let live_in_w = live.and_then(|snapshot| snapshot.in_w);
+    let live_out_w = live.and_then(|snapshot| snapshot.out_w);
+    let updated = view
+        .age
+        .map_or_else(|| "—".into(), |age| format!("{} 秒前", age.as_secs()));
     let (slots, uptime) = app.uptime.as_ref().map_or((&[][..], None), |result| {
         (result.uptime_slots.as_slice(), result.uptime_pct)
     });
@@ -54,11 +61,12 @@ pub fn show(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette, now: f64) ->
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(top_left_w);
-                    energy_flow::show_energy_flow_card(
+                    energy_flow::show_energy_flow_card_with_label(
                         ui,
                         palette,
-                        primary,
+                        live,
                         connected,
+                        view.label,
                         top_h,
                         || {
                             start_daemon_clicked = true;
@@ -100,7 +108,7 @@ pub fn show(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette, now: f64) ->
                     ui.set_width(bot_1_w);
                     let rated_w = rated_output_watts(primary, app.config.monitor.capacity_wh);
                     gauges::show_system_metrics_card(
-                        ui, palette, primary, rated_w, connected, bottom_h,
+                        ui, palette, live, rated_w, connected, bottom_h,
                     );
                 },
             );
@@ -164,16 +172,24 @@ pub fn show(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette, now: f64) ->
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for device in &status.extras {
-                    let grid = if device.offline || !connected {
-                        Grid::Unknown
-                    } else {
-                        device.grid
-                    };
+                    let current = !stale
+                        && device.fresh
+                        && !device.offline
+                        && device.sample_at_ms.is_some_and(|ms| {
+                            let delta = status.uptime_secs as f64 - ms as f64 / 1000.0;
+                            let lag = _now - device.ts_epoch;
+                            lag.is_finite()
+                                && lag >= -5.0
+                                && delta > -1.0
+                                && lag.max(0.0) + delta.max(0.0)
+                                    < app.active_poll.saturating_mul(3).max(15) as f64
+                        });
+                    let grid = if current { device.grid } else { Grid::Unknown };
                     let text = format!(
                         "{} · {} · {}",
                         device.device_name,
                         grid.zh_text(),
-                        widgets::value(device.soc, 0, "%"),
+                        widgets::value(device.soc.filter(|_| current), 0, "%"),
                     );
                     widgets::semantic_pill(
                         ui,
@@ -193,7 +209,7 @@ pub fn show(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette, now: f64) ->
         app.set_trend_window(index);
     }
     if start_daemon_clicked {
-        app.start_daemon();
+        app.start_or_review();
     }
     animating
 }

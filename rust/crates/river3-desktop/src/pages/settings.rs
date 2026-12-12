@@ -51,7 +51,135 @@ pub fn show(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
     }
 }
 
+pub(super) fn first_run(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
+    let quick = palette.pill_fg(palette.accent_ok);
+    widgets::card_with_margin(palette,Margin::same(24)).show(ui,|ui|{
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            widgets::semantic_pill(ui,palette,"个人免费版",palette.accent_output,false);
+            ui.label(body_text("无需激活",13.0,palette.text_secondary));
+        });
+        ui.add_space(12.0);
+        ui.label(heading_text("连接你的 RIVER 3",28.0,palette.text_primary));
+        ui.label(body_text("尚未接入设备。先选择连接方式，再核对实时读数。新配置默认关闭自动关机。",15.0,palette.text_secondary));
+        ui.add_space(20.0);
+        ui.columns(2,|cols| {
+            for (idx, icon, name, hint, action, tab) in [
+                (0,Icon::Bluetooth,"蓝牙直连","适合在设备旁使用。打开电脑蓝牙，暂时断开其他客户端。","前往蓝牙扫描",1),
+                (1,Icon::Sliders,"已有账号或其他数据源","使用 App 云端、OpenAPI、Windows 电池或局域网心跳。","选择数据源",0),
+            ] {
+                let col=&mut cols[idx];
+                let accent=if idx==0 {palette.accent_ok}else{palette.accent_output};
+                egui::Frame::new().fill(palette.bg_elevated).inner_margin(Margin::same(18)).corner_radius(10)
+                    .show(col,|ui|{
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui|{
+                            ui.add(icons::image(icon,20.0,palette.pill_fg(accent)));
+                            ui.label(heading_text(name,16.0,palette.text_primary));
+                        });
+                        ui.add_space(4.0);
+                        ui.allocate_ui_with_layout(vec2(ui.available_width(),42.0),Layout::top_down(Align::Min),|ui|{
+                            ui.label(body_text(hint,13.0,palette.text_secondary));
+                        });
+                        ui.add_space(6.0);
+                        if labeled_button(ui,icon,action,palette.pill_fg(accent),palette.pill_bg(accent),palette.pill_border(accent)).clicked(){
+                            app.settings_tab=tab;
+                            app.navigate(crate::Page::Settings);
+                        }
+                    });
+            }
+        });
+        ui.add_space(12.0);
+        ui.label(body_text("首次获取蓝牙用户 ID 可能需要联网登录 EcoFlow 账号。请只在本机填写自己的设备和账号信息。",13.0,palette.text_secondary));
+    });
+    card_gap(ui);
+    section(
+        ui,
+        palette,
+        "首次连接要核对什么",
+        Some(Icon::ShieldCheck),
+        |ui| {
+            for (n, title, detail) in [
+                (
+                    "01",
+                    "核对设备",
+                    "选中自己的设备，按需填写序列号。点击「保存并连接」后再检查读数。",
+                ),
+                (
+                    "02",
+                    "确认采样",
+                    "在「系统诊断」确认收到 3 个新样本，核对市电状态。请勿拔电测试。",
+                ),
+                (
+                    "03",
+                    "按需设置自启",
+                    "希望下次登录继续监控时，再启用登录自启。自动关机始终单独设置。",
+                ),
+            ] {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(mono_text(n, 13.0, quick));
+                    ui.add_sized(
+                        [106.0, 24.0],
+                        egui::Label::new(heading_text(title, 14.0, palette.text_primary))
+                            .halign(Align::Min),
+                    );
+                    ui.label(body_text(detail, 13.0, palette.text_secondary));
+                });
+            }
+            ui.add_space(8.0);
+            if ui
+                .link("以前用过或遇到问题？查看系统诊断与售后码")
+                .clicked()
+            {
+                app.settings_tab = 2;
+                app.navigate(crate::Page::Settings);
+            }
+        },
+    );
+}
+
 fn source(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
+    if !app.connected && app.config_ready {
+        section(ui, palette, "连接检查", Some(Icon::Activity), |ui| {
+            let ready = crate::setup::can_connect(&app.config, app.cached_identity);
+            let note = ready
+                .err()
+                .unwrap_or("信息已填写。保存并连接后，请等待 3 次连续新采样。");
+            ui.label(body_text(
+                note,
+                13.0,
+                if ready.is_ok() {
+                    palette.text_secondary
+                } else {
+                    palette.accent_warn
+                },
+            ));
+            if app
+                .config
+                .ecoflow
+                .source
+                .trim()
+                .eq_ignore_ascii_case("local")
+            {
+                ui.label(body_text("local 读取 Windows 电池状态，可能对应笔记本内置电池。请核对设备，勿据此直接启用自动关机。", 13.0, palette.accent_warn));
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("蓝牙工具").clicked() {
+                    app.settings_tab = 1;
+                }
+                let enabled = ready.is_ok() && app.secret_warnings.is_empty() && !app.file_pending;
+                if ui
+                    .add_enabled(enabled, egui::Button::new("保存并连接"))
+                    .clicked()
+                {
+                    app.submit_config(crate::ipc_client::SaveAction::Connect);
+                    app.settings_tab = 2;
+                }
+                app.save_button(ui);
+            });
+        });
+        card_gap(ui);
+    }
     ui.add_enabled_ui(app.config_ready, |ui| {
         if ui.available_width() >= 860.0 {
             ui.scope(|ui| {
@@ -88,6 +216,18 @@ fn source(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
     });
 }
 
+fn source_caption(key: &str) -> &str {
+    match key {
+        "auto" => "自动选择 · auto",
+        "ble" => "蓝牙直连 · ble",
+        "app" => "App 云端 · app",
+        "public" => "OpenAPI · public",
+        "local" => "Windows 电池 · local",
+        "heartbeat" => "局域网心跳 · heartbeat",
+        _ => "请重新选择",
+    }
+}
+
 fn source_device_card(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
     section(
         ui,
@@ -96,7 +236,25 @@ fn source_device_card(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
         Some(Icon::Sliders),
         |ui| {
             let ecoflow = &mut app.config.ecoflow;
-            choice(ui, palette, "数据源", &mut ecoflow.source, &SOURCES);
+            ui.horizontal(|ui| {
+                form_row_label(ui, palette, "数据源");
+                egui::ComboBox::from_id_salt("river3-source")
+                    .width(214.0)
+                    .selected_text(body_text(
+                        source_caption(&ecoflow.source),
+                        13.0,
+                        palette.text_primary,
+                    ))
+                    .show_ui(ui, |ui| {
+                        for key in SOURCES {
+                            ui.selectable_value(
+                                &mut ecoflow.source,
+                                key.to_owned(),
+                                source_caption(key),
+                            );
+                        }
+                    });
+            });
             text_field(ui, palette, "设备序列号", &mut ecoflow.device_sn, false);
             text_field(
                 ui,
@@ -105,6 +263,14 @@ fn source_device_card(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
                 &mut app.config.ble.address,
                 false,
             );
+            text_field(
+                ui,
+                palette,
+                "蓝牙用户 ID（可选）",
+                &mut app.config.ble.user_id,
+                true,
+            );
+            ui.label(body_text("蓝牙直连时，留空用户 ID 会先检查本机缓存，首次可能要用 App 账号联网获取。自动选择可切换到云端。", 12.5, palette.text_secondary));
             ui.add_space(4.0);
             ui.add_enabled_ui(app.connected, |ui| {
                 let tint = if app.connected {
@@ -198,7 +364,14 @@ fn bluetooth(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
             } else {
                 "扫描周边蓝牙设备"
             };
-            let can_scan = app.connected && !app.scan_pending;
+            if !app.connected {
+                ui.label(body_text(
+                    "后台未连接。点击后将在本机扫描约 8 秒。请核对自己的设备后再绑定。",
+                    13.0,
+                    palette.text_secondary,
+                ));
+            }
+            let can_scan = !app.scan_pending && !app.file_pending;
             ui.add_enabled_ui(can_scan, |ui| {
                 let tint = if can_scan {
                     palette.text_primary
@@ -215,8 +388,19 @@ fn bluetooth(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
                 )
                 .clicked()
                 {
-                    app.scan_pending =
-                        app.rpc(Purpose::Scan, IpcRequest::ScanBle { timeout_secs: 8 });
+                    app.ble_devices.clear();
+                    app.ble_selected = None;
+                    app.scan_pending = if app.connected {
+                        app.rpc(Purpose::Scan, IpcRequest::ScanBle { timeout_secs: 8 })
+                    } else {
+                        match app.client.scan_local() {
+                            Ok(()) => true,
+                            Err(error) => {
+                                app.tell(Err(error));
+                                false
+                            }
+                        }
+                    };
                 }
             });
 
@@ -423,7 +607,8 @@ fn bluetooth(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
                 .iter()
                 .find(|device| app.ble_selected.as_ref() == Some(&device.address))
                 .map(|device| (device.address.clone(), device.name.clone()));
-            let can_bind = app.config_ready && selected.is_some();
+            let can_bind =
+                app.config_ready && !app.scan_pending && !app.file_pending && selected.is_some();
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(can_bind, |ui| {
                     let tint = if can_bind {
@@ -442,10 +627,18 @@ fn bluetooth(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
                     .clicked()
                     {
                         if let Some((address, name)) = &selected {
+                            let first = !app.connected && crate::setup::unconfigured(&app.config);
                             app.config.ble.address.clone_from(address);
                             app.config.ble.name.clone_from(name);
                             app.config.ble.enabled = true;
-                            app.message = Some((false, "已绑定到配置草稿，请保存并重载".into()));
+                            if first {
+                                app.config.ecoflow.source = "ble".into();
+                                app.settings_tab = 0;
+                            }
+                            app.message = Some((
+                                false,
+                                "已写入草稿。请核对数据源、设备序列号和身份，再保存。".into(),
+                            ));
                         }
                     }
                 });
@@ -466,6 +659,99 @@ fn compare_ble(a: &BleDeviceInfo, b: &BleDeviceInfo, sort: BleSort, desc: bool) 
 }
 
 fn diagnostics(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
+    section(
+        ui,
+        palette,
+        "监控验收与自助排查",
+        Some(Icon::Activity),
+        |ui| {
+            let check = app.setup_check();
+            let code = app.support_code(check);
+            let view = app.live_view();
+            let source = view.live.map_or("—", |s| s.source.label());
+            let safety = match app.status.as_deref().filter(|_| app.connected) {
+                None => "未知",
+                Some(s) if s.shutdown.dry_run => "演练模式",
+                Some(s) if s.shutdown.armed => "已启用",
+                _ => "关闭",
+            };
+            ui.horizontal_wrapped(|ui| {
+                let tint = if check.count == 3 {
+                    palette.accent_ok
+                } else {
+                    palette.accent_warn
+                };
+                widgets::semantic_pill(ui, palette, view.label, tint, true);
+                ui.label(body_text(
+                    format!(
+                        "数据源 {source}    连续采样 {}/3    {}    自动关机 {safety}",
+                        check.count,
+                        view.age_text()
+                    ),
+                    13.0,
+                    palette.text_primary,
+                ));
+            });
+            ui.label(body_text(check.hint, 13.0, palette.text_secondary));
+            ui.label(body_text(
+                format!("{}  ·  {}", app.startup.label(), app.startup.detail()),
+                13.0,
+                if app.startup.healthy() {
+                    palette.text_secondary
+                } else {
+                    palette.accent_warn
+                },
+            ));
+            if app.startup.state() == Some(river3_daemon::task_sched::logon::Logon::Missing) {
+                ui.horizontal_wrapped(|ui| {
+                    let allowed = check.count == 3
+                        && !app.file_pending
+                        && !app.registering
+                        && app.config_ready
+                        && !app.config.safety.auto_shutdown
+                        && app
+                            .status
+                            .as_ref()
+                            .is_some_and(|s| !s.shutdown.armed && !s.shutdown.dry_run);
+                    if ui
+                        .add_enabled(allowed, egui::Button::new("启用登录自启"))
+                        .clicked()
+                    {
+                        match app.client.register_logon() {
+                            Ok(()) => app.registering = true,
+                            Err(error) => app.tell(Err(error)),
+                        }
+                    }
+                    ui.label(body_text(
+                        "可选。只在监控模式连续采样 3 次后注册当前用户的登录任务。",
+                        12.5,
+                        palette.text_secondary,
+                    ));
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(mono_text(&code, 14.0, palette.text_primary));
+                if ui
+                    .add_enabled(!app.startup.busy(), egui::Button::new("重新检查自启"))
+                    .on_hover_text("只读检查当前登录任务，不会启动、注册或修复任务。")
+                    .clicked()
+                {
+                    app.startup.refresh();
+                    ui.ctx().request_repaint();
+                }
+                if ui.button("复制售后码").clicked() {
+                    ui.ctx().copy_text(code.clone());
+                    app.message =
+                        Some((false, "已复制售后码。提交前请确认仅包含上方短码。".into()));
+                }
+                if !app.connected && ui.link("检查数据源").clicked() {
+                    app.settings_tab = 0;
+                }
+            });
+            ui.label(body_text("只复制上面的状态码，不含姓名、序列号、账号、设备地址和日志。不要发送完整配置或历史记录。", 12.5, palette.text_muted));
+        },
+    );
+    card_gap(ui);
     section(ui, palette, "系统体检", Some(Icon::ShieldCheck), |ui| {
         ui.horizontal_wrapped(|ui| {
             let can_doctor = app.connected && !app.doctor_pending;
@@ -493,7 +779,8 @@ fn diagnostics(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
                     }
                 }
             });
-            let can_encrypt = !app.file_pending && app.config_ready;
+            let can_encrypt =
+                !app.file_pending && app.config_ready && app.secret_warnings.is_empty();
             ui.add_enabled_ui(can_encrypt, |ui| {
                 let tint = if can_encrypt {
                     palette.text_primary
@@ -621,7 +908,14 @@ fn diagnostics(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
                 ui.add_space(4.0);
             }
             ui.horizontal_wrapped(|ui| {
-                let can_start = !app.connected;
+                let can_start = app.can_start();
+                if !app.connected && !can_start {
+                    ui.label(body_text(
+                        "请先完成数据源检查并保存配置。",
+                        13.0,
+                        palette.text_secondary,
+                    ));
+                }
                 ui.add_enabled_ui(can_start, |ui| {
                     let (tint, fill, border) = if can_start {
                         (
@@ -636,8 +930,12 @@ fn diagnostics(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
                             palette.border_hairline,
                         )
                     };
-                    if labeled_button(ui, Icon::Play, "启动后台守护", tint, fill, border).clicked()
-                    {
+                    let start_label = if app.config.safety.auto_shutdown {
+                        "按已启用自动关机的配置启动"
+                    } else {
+                        "启动后台守护"
+                    };
+                    if labeled_button(ui, Icon::Play, start_label, tint, fill, border).clicked() {
                         app.start_daemon();
                     }
                 });
@@ -668,6 +966,34 @@ fn diagnostics(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
 }
 
 fn appearance(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
+    let previous = app.config.ui.clone();
+    section(
+        ui,
+        palette,
+        "关于 River3Monitor",
+        Some(Icon::Activity),
+        |ui| {
+            ui.label(body_text(
+                format!(
+                    "个人免费版 {}  ·  独立工具，与设备厂商无隶属关系。",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                13.0,
+                palette.text_secondary,
+            ));
+            ui.label(body_text(
+                "本软件使用了 MiSans 字体、Geist Mono 字体及 Lucide 图标。",
+                12.5,
+                palette.text_secondary,
+            ));
+            ui.label(body_text(
+                "从开始菜单打开「只读检查监控」可在不启动后台的情况下核对实时状态。使用本软件无需付费或激活。",
+                12.5,
+                palette.text_muted,
+            ));
+        },
+    );
+    card_gap(ui);
     section(ui, palette, "外观与托盘", Some(Icon::Sliders), |ui| {
         egui::Frame::new()
             .fill(palette.bg_elevated)
@@ -686,7 +1012,7 @@ fn appearance(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
             });
 
         ui.add_space(6.0);
-        ui.add_enabled_ui(app.config_ready, |ui| {
+        ui.add_enabled_ui(app.config_ready && !app.file_pending, |ui| {
             let theme_idx = match app.config.ui.theme.as_str() {
                 "dark" => 1,
                 "light" => 2,
@@ -718,9 +1044,10 @@ fn appearance(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
                 app.mini_overridden = true;
             }
             ui.add_space(6.0);
-            app.save_button(ui);
+            ui.label(body_text("外观设置会自动保存", 12.0, palette.text_muted));
         });
     });
+    app.save_ui(previous);
 }
 
 fn logs(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {

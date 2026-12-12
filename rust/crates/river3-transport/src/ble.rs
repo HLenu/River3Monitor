@@ -438,7 +438,7 @@ impl State {
     }
 }
 
-fn cached_user_id(path: &Path) -> Result<Option<String>, TransportError> {
+pub(crate) fn cached_user_id(path: &Path) -> Result<Option<String>, TransportError> {
     match fs::read_to_string(path) {
         Ok(text) => {
             let id = text.trim();

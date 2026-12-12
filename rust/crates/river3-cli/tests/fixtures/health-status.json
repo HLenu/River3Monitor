@@ -1,0 +1,14 @@
+{
+  "version": "3.0.1", "pid": 111, "uptime_secs": 20,
+  "config_path": "synthetic-config.toml", "active_source": "ble",
+  "primary": {
+    "device_id": "fixture", "device_name": "test",
+    "ts_epoch": 1000.0, "sample_at_ms": 20000,
+    "source": "ble", "source_generation": 1,
+    "grid": "online", "observed_grid": "online", "grid_text": "test",
+    "fresh": true, "offline": false, "outage_confirmed": false,
+    "soc": 70.0, "out_w": 42.0, "remain_text": "--", "updated_local": ""
+  },
+  "extras": [],
+  "shutdown": {"armed": false, "dry_run": false, "grace_seconds": 60, "cancel_available": false}
+}

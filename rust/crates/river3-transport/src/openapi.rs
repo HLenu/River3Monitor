@@ -29,14 +29,18 @@ pub struct OpenApiSource {
     cooldown: Mutex<Option<(Instant, Duration)>>,
 }
 
+pub(crate) fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
+        && Url::parse(&format!("https://{host}/iot-open/sign/")).is_ok()
+}
+
 impl OpenApiSource {
     pub fn new(cfg: &EcoflowConfig, timeout: Duration) -> Result<Self, TransportError> {
         let host = cfg.host.trim();
-        if host.is_empty()
-            || !host
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
-        {
+        if !valid_host(host) {
             return Err(TransportError::Config("invalid OpenAPI host"));
         }
         let base_url = Url::parse(&format!("https://{host}/iot-open/sign/"))

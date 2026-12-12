@@ -37,26 +37,8 @@ pub fn show_oscilloscope_card(
             let response = ui.interact(axis, ui.id().with("scope-plot"), Sense::click_and_drag());
             *selected_idx = chart.selection(ui, &response, points, *selected_idx);
             let active = selected_idx.and_then(|i| points.get(i));
-            let latest = points.last();
-            let (input, output, time) = if let Some(p) = active {
-                (p.in_w, p.out_w, super::local_time(p.ts_epoch, "%H:%M:%S"))
-            } else {
-                let time = last_updated.split_whitespace().last().filter(|s| *s != "—");
-                (
-                    live_in_w
-                        .filter(|v| v.is_finite())
-                        .or_else(|| latest.and_then(|p| p.in_w)),
-                    live_out_w
-                        .filter(|v| v.is_finite())
-                        .or_else(|| latest.and_then(|p| p.out_w)),
-                    time.map(str::to_owned).unwrap_or_else(|| {
-                        latest.map_or_else(
-                            || "—".into(),
-                            |p| super::local_time(p.ts_epoch, "%H:%M:%S"),
-                        )
-                    }),
-                )
-            };
+            let (input, output, time) =
+                readout_values(active, stale, live_in_w, live_out_w, last_updated);
             let top_row = Rect::from_min_size(header.min, vec2(width, top_h));
             let mut row = ui.new_child(
                 UiBuilder::new()
@@ -98,6 +80,29 @@ pub fn show_oscilloscope_card(
             clicked
         })
         .inner
+}
+
+// History is displayed only when the user deliberately inspects a point.
+// A cached last point must never stand in for the live channel.
+fn readout_values(
+    selected: Option<&HistoryPoint>,
+    stale: bool,
+    input: Option<f64>,
+    output: Option<f64>,
+    updated: &str,
+) -> (Option<f64>, Option<f64>, String) {
+    if let Some(point) = selected {
+        let time = super::local_time(point.ts_epoch, "%H:%M:%S");
+        return (point.in_w, point.out_w, format!("历史 {time}"));
+    }
+    if stale {
+        return (None, None, updated.to_owned());
+    }
+    (
+        input.filter(|x| x.is_finite()),
+        output.filter(|x| x.is_finite()),
+        updated.to_owned(),
+    )
 }
 
 fn draw_readout(
@@ -582,6 +587,24 @@ impl Chart {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_numbers_require_an_explicit_history_selection() {
+        let stale = readout_values(None, true, Some(83.0), Some(82.0), "31 秒前");
+        assert_eq!(stale, (None, None, "31 秒前".into()));
+        let live = readout_values(None, false, Some(83.0), None, "2 秒前");
+        assert_eq!(live, (Some(83.0), None, "2 秒前".into()));
+        let point = HistoryPoint {
+            ts_epoch: 1000.0,
+            in_w: Some(83.0),
+            out_w: Some(82.0),
+            soc: None,
+            grid: river3_core::grid::Grid::Online,
+        };
+        let history = readout_values(Some(&point), true, None, None, "31 秒前");
+        assert_eq!(history.1, Some(82.0));
+        assert!(history.2.starts_with("历史 "));
+    }
 
     #[test]
     fn sharp_steps_stay_within_each_pair_of_knots() {

@@ -9,7 +9,7 @@
 #   app    = 用 EcoFlow App 的邮箱+密码（推荐；中国大陆账号也能用，不需要注册开发者平台）
 #   public = 开发者平台的 AccessKey/SecretKey（中国大陆账号目前无法注册开放平台）
 #   local  = 睿3 Plus / 睿3 Max：用 USB-B 线接到电脑，Windows 直接读 UPS 状态（零云端、秒级）
-#   ble    = 只用蓝牙直读（本地，断网也能用）
+#   ble    = 蓝牙直读。首次获取 userId 可能需要联网，单独配置的推送也可能联网。
 #   auto   = 优先蓝牙直读；蓝牙拿不到数据就自动回退到 App 云端通道（推荐）
 # ---------------------------------------------------------------------------------
 source = "auto"
@@ -34,7 +34,7 @@ secret_key = ""
 # 报错「8513」通常就是区域不对，换一个再试。
 host = "api.ecoflow.com"
 
-# 设备序列号：public 通道可留空（自动挑设备）；app / local 通道必须填。
+# 设备序列号：ble / app 需填写配对设备的 SN。public 可自动选择设备。
 # 获取方式：EcoFlow App → 选中睿3 → 右上角 ⚙ → 设备信息 → SN
 device_sn = ""
 device_name_match = "RIVER 3"
@@ -163,7 +163,8 @@ user_id = ""            # EcoFlow 账号 userId；留空会自动云端获取并
 [push]
 # 推荐：wecom（企业微信群机器人，免费、无需装 App 以外的东西）
 # 手机党 iOS 推荐再加一个 bark；Android 推荐 ntfy
-channels = ["console", "wecom"]
+# 新安装默认只写本地控制台。需要推送时在界面单独选择并测试。
+channels = ["console"]
 
 # 企业微信群机器人：群设置 → 群机器人 → 添加 → 复制 Webhook 地址
 [push.wecom]

@@ -14,14 +14,34 @@
 param(
     [switch]$SkipBuild,
     [string]$OutDir = "dist",
-    [string]$Version = "3.0.1"
+    [string]$Version = "3.1.0-rc.4",
+    [string]$ReleaseDir = "",
+    [Alias("ApprovedDocuments")][string]$NoticeDirectory = "",
+    [switch]$CheckInstallerOnly
 )
 
 $ErrorActionPreference = "Stop"
 
 $RustDir = Split-Path -Parent $PSScriptRoot
 $RepoRoot = Split-Path -Parent $RustDir
-$ReleaseDir = Join-Path (Join-Path $RustDir "target") "release"
+if (-not $ReleaseDir) {
+    $ReleaseDir = Join-Path (Join-Path $RustDir "target") "release"
+} elseif (-not $SkipBuild) {
+    throw "A custom binary directory requires -SkipBuild"
+}
+if ($CheckInstallerOnly -and -not $SkipBuild) { throw "Use -SkipBuild with -CheckInstallerOnly" }
+$manifest = Get-Content -LiteralPath (Join-Path $RustDir 'Cargo.toml') -Raw
+if ($manifest -notmatch '(?m)^version\s*=\s*"([^"]+)"' -or $Matches[1] -cne $Version) {
+    throw 'Version must match rust/Cargo.toml'
+}
+if ($Version -cnotmatch '^(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$') { throw 'Invalid package version' }
+$FileVersion = '{0}.{1}.{2}.{3}' -f $Matches[1],$Matches[2],$Matches[3],([int]$Matches[4])
+$Extras = @('River3-Toolkit.html','Get-River3Support.ps1','START-HERE.txt')
+$Documents = @('LICENSE.txt','THIRD-PARTY-NOTICES.txt')
+$UserDocs = Join-Path $RepoRoot 'docs\personal'
+if (-not $NoticeDirectory -and $Version -notmatch '-rc\.' -and -not $CheckInstallerOnly) {
+    throw 'A final version requires approved license and notice files.'
+}
 
 if ([System.IO.Path]::IsPathRooted($OutDir)) {
     $OutPath = $OutDir
@@ -32,6 +52,12 @@ if ([System.IO.Path]::IsPathRooted($OutDir)) {
 $StageDir = Join-Path $OutPath "River3Monitor-v3"
 $ZipPath = Join-Path $OutPath "river3-v3-windows-x86_64.zip"
 $IssPath = Join-Path $PSScriptRoot "river3-v3.iss"
+if (Test-Path -LiteralPath $OutPath) {
+    if (-not (Test-Path -LiteralPath $OutPath -PathType Container) -or
+        @(Get-ChildItem -LiteralPath $OutPath -Force).Count -ne 0) {
+        throw "Choose an empty output directory. Existing builds will not be removed."
+    }
+}
 
 if (-not $SkipBuild) {
     Write-Host "Building River3Monitor V3 release binaries..." -ForegroundColor Cyan
@@ -56,12 +82,8 @@ foreach ($bin in $RequiredBins) {
 
 $ConfigExample = Join-Path $RepoRoot "config.example.toml"
 $InstallScript = Join-Path $PSScriptRoot "install-v3.ps1"
-$SoakScript = Join-Path (Join-Path $RustDir "tools") "soak_sampler.ps1"
 $AppIcon = Join-Path $PSScriptRoot "app.ico"
-$ReadmePath = Join-Path $RepoRoot "README.md"
-if (-not (Test-Path -LiteralPath $ReadmePath)) {
-    $ReadmePath = Join-Path $RustDir "README.md"
-}
+$ReadmePath = Join-Path $UserDocs 'README.md'
 
 foreach ($req in @($ConfigExample, $InstallScript, $ReadmePath)) {
     if (-not (Test-Path -LiteralPath $req)) {
@@ -69,10 +91,22 @@ foreach ($req in @($ConfigExample, $InstallScript, $ReadmePath)) {
     }
 }
 
-if (Test-Path -LiteralPath $StageDir) {
-    Remove-Item -LiteralPath $StageDir -Recurse -Force
+New-Item -ItemType Directory -Path $StageDir -ErrorAction Stop | Out-Null
+foreach ($extra in $Extras) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $extra) -Destination (Join-Path $StageDir $extra)
 }
-New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+foreach ($doc in @('SUPPORT.txt','PRIVACY.txt')) {
+    Copy-Item -LiteralPath (Join-Path $UserDocs $doc) -Destination (Join-Path $StageDir $doc)
+}
+if ($NoticeDirectory) {
+    foreach ($doc in $Documents) {
+        $file=Join-Path $NoticeDirectory $doc
+        if ($Version -notmatch '-rc\.' -and ([IO.File]::ReadAllText((Resolve-Path -LiteralPath $file).Path) -match 'INTERNAL DRAFT')) {
+            throw 'A review draft cannot be shipped in a final version.'
+        }
+        Copy-Item -LiteralPath $file -Destination (Join-Path $StageDir $doc)
+    }
+}
 
 foreach ($bin in $RequiredBins) {
     Copy-Item -LiteralPath (Join-Path $ReleaseDir $bin) -Destination (Join-Path $StageDir $bin) -Force
@@ -80,17 +114,18 @@ foreach ($bin in $RequiredBins) {
 Copy-Item -LiteralPath $ConfigExample -Destination (Join-Path $StageDir "config.example.toml") -Force
 Copy-Item -LiteralPath $InstallScript -Destination (Join-Path $StageDir "install-v3.ps1") -Force
 Copy-Item -LiteralPath $ReadmePath -Destination (Join-Path $StageDir "README.md") -Force
-if (Test-Path -LiteralPath $SoakScript) {
-    Copy-Item -LiteralPath $SoakScript -Destination (Join-Path $StageDir "soak_sampler.ps1") -Force
-}
 if (Test-Path -LiteralPath $AppIcon) {
     Copy-Item -LiteralPath $AppIcon -Destination (Join-Path $StageDir "app.ico") -Force
 }
 
-if (Test-Path -LiteralPath $ZipPath) {
-    Remove-Item -LiteralPath $ZipPath -Force
+if ($CheckInstallerOnly) {
+    $compiler = Get-Command 'ISCC.exe' -CommandType Application -ErrorAction SilentlyContinue
+    if (-not $compiler) { throw 'ISCC.exe is required on PATH for a no-output syntax check' }
+    & $compiler.Source '/O-' "/DAppVersion=$Version" "/DFileVersion=$FileVersion" "/DSourceDir=$StageDir" "/DOutputDir=$OutPath" $IssPath
+    if ($LASTEXITCODE -ne 0) { throw "No-output installer compilation failed" }
+    return
 }
-Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath -Force
+Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath
 
 function Format-SizeLine([string]$Label, [long]$Bytes) {
     $mb = [Math]::Round($Bytes / 1MB, 3)
@@ -168,11 +203,12 @@ $artifacts = @($ZipPath)
 if ($isccExe -and (Test-Path -LiteralPath $IssPath)) {
     Write-Host ""
     Write-Host "Compiling Inno Setup installer with $isccExe..." -ForegroundColor Cyan
-    & $isccExe "/DAppVersion=$Version" "/DSourceDir=$StageDir" "/DOutputDir=$OutPath" $IssPath
+    & $isccExe "/DAppVersion=$Version" "/DFileVersion=$FileVersion" "/DSourceDir=$StageDir" "/DOutputDir=$OutPath" $IssPath
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC.exe failed with exit code $LASTEXITCODE"
     }
     $setupExe = Join-Path $OutPath "River3Monitor-$Version-setup.exe"
+    if (-not (Test-Path -LiteralPath $setupExe -PathType Leaf)) { throw "ISCC produced no installer" }
     if (Test-Path -LiteralPath $setupExe) {
         $setupBytes = (Get-Item -LiteralPath $setupExe).Length
         Write-Host (Format-SizeLine "Installer EXE" $setupBytes) -ForegroundColor Green

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>River3Monitor · 免费供电工具箱</title>
+<meta name="description" content="无需注册。给 Windows 和 RIVER 3 用户的本地供电报告、安装指南和状态排查工具。">
+<style>
+*{box-sizing:border-box}html{scroll-padding-top:25px}body{margin:0;background:#f6f8f5;color:#16372e;font:15px/1.68 "Segoe UI Variable","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif}
+:root{--green:#09654d;--ink:#14362e;--muted:#50695f;--line:#d6e3d9}a{color:var(--green);text-underline-offset:4px}button,select{font:inherit;cursor:pointer}a:focus-visible,button:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #457bd7;outline-offset:4px}.wrap{width:min(1152px,90%);margin:auto}p,h1,h2,h3{margin:0}header{border-bottom:1px solid var(--line);background:#fff}.top,nav,footer,.buttons,.pill,.phead,.explain,#exampleLink,.release,.release div,.over{display:flex;align-items:center;gap:12px}.top{height:78px}.mark{background:#123f34;color:#c9fb83;border-radius:13px;display:grid;place-items:center;width:40px;height:40px}.top strong{letter-spacing:-.035em;font-size:21px}.top small{color:var(--green);border-left:1px solid var(--line);padding-left:12px}.muted,.top small,small{font-size:13px}nav{margin-left:auto;gap:28px}.top a,.buttons a,.grid a,#exampleLink,.release a,.recommend a{text-decoration:none;font-weight:600}nav a{font-size:14px;color:#475d52}nav a:hover,.grid a:hover b,.release a:hover,#exampleLink:hover,.recommend a:hover{text-decoration:underline}.pill{background:#e4f4e7;padding:7px 14px;border-radius:24px;margin-left:18px;font-size:14px}
+.hero{display:grid;grid-template-columns:1.1fr minmax(422px,1fr);align-items:center;gap:60px;padding:62px 0 48px}.over{color:var(--green);font-size:13px;letter-spacing:.09em;font-weight:650}.dot,#stateDot{display:inline-block;width:8px;height:8px;background:#0a965f;border-radius:100%;box-shadow:0 0 0 4px #dbf1df;margin-left:4px}h1{font-size:clamp(43px,4.7vw,67px);line-height:1.18;letter-spacing:-.055em;margin:20px 0}em{font-style:normal;color:#0a7154}.lead{color:var(--muted);font-size:18px;max-width:26em}.buttons{margin:29px 0 15px;flex-wrap:wrap}.buttons a{padding:12px 21px;border-radius:12px;font-size:16px}.main{color:white;background:var(--green)}.main span{margin-left:10px}.main:hover{background:#074736}.ghost{color:var(--ink);background:white;border:1px solid #bfd4ca}.ghost:hover{background:#e7f4e9}.muted{color:var(--muted)}
+.save{display:inline-block;font-size:13px;margin-top:10px;font-weight:620;text-decoration:none}.save:hover{text-decoration:underline}
+.panel{border-radius:25px;background:radial-gradient(ellipse at bottom right,#174f3e00 30%,#17584480 96%),#103d34;color:#fff;box-shadow:0 12px 32px #123f3424;padding:25px 28px 15px;min-width:0}.phead,footer{justify-content:space-between}.phead strong{font-size:18px}.example{font-size:12px;border:1px solid #5f8878;color:#d1e6dc;border-radius:14px;padding:3px 9px}.lines{display:block;width:100%;margin:6px auto 11px;max-height:152px}.status{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.status div{padding-left:12px;border-left:1px solid #557e6e}.status div:first-child{border:none;padding-left:1px}.status small,.recommend small{color:#b3d3c4}.status b{display:block;font-size:clamp(18px,1.45vw,22px);font-weight:650;letter-spacing:-.03em}.explain{align-items:baseline;margin:15px 0;min-height:48px;color:#dcece4;font-size:14px}#stateDot{flex:none;width:7px;height:7px;border:none;background:#bfec87;box-shadow:none;margin-left:2px}.panel.warn #stateDot{background:#ffd19b}.panel.warn .explain{color:#ffdda9}.scenarios{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;padding:4px;background:#092f28;border-radius:12px}.scenarios button{background:none;color:#cbe3d5;font-size:14px;font-weight:550;padding:7px 1px;border:0;border-radius:9px}.scenarios button:hover{background:#225348}.scenarios [aria-pressed=true],.scenarios [aria-pressed=true]:hover{color:#143e31;background:#cbf78d}#exampleLink{margin-top:6px;padding:6px 0;color:#d6ebdc;font-size:13px}#token{margin-left:auto;font:14px/1.5 Consolas,monospace}
+.release{border-radius:14px;border:1px solid #eadac0;background:#fff8eb;font-size:14px;color:#674425;padding:17px 20px;gap:16px}.release div{gap:9px;flex:none}.release p{font-size:13px;color:#745333}.release a{margin-left:auto;color:#784318;white-space:nowrap}.tag{color:#8b4b16;background:#ffebcd;font-size:12px;padding:3px 8px;border-radius:6px;font-weight:600}.block{margin:62px auto}.block h2{font-size:clamp(24px,2.45vw,34px);letter-spacing:-.04em;margin:7px 0 18px}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}.grid a,.eligibility{border:1px solid var(--line);border-radius:18px;padding:24px;background:#fff}.grid a{display:flex;flex-direction:column;gap:9px}.grid a:hover{border-color:#85ad95}.stamp{display:grid;place-items:center;color:var(--green);background:#e4f4e7;border-radius:11px;width:37px;height:37px;font:600 15px Consolas,monospace}h3{color:var(--ink);font-size:19px}.grid p,.recommend p,details p{font-size:15px;font-weight:400;color:var(--muted)}.grid b{margin-top:auto;padding-top:11px;font-weight:600;font-size:14px}
+.eligibility{display:grid;grid-template-columns:1.3fr 1fr;gap:28px;align-items:stretch}.form{display:grid;grid-template-columns:1fr 1fr;align-content:center;gap:18px}label{font-size:13px;color:var(--muted);font-weight:600}select{padding:11px 8px;border:1px solid #b7cbbe;background:#fff;color:var(--ink);width:100%;min-width:0;font-size:14px;display:block;border-radius:8px;margin-top:7px}.recommend{padding:18px 20px;background:#eaf6ec;border-radius:12px}.recommend small{color:var(--green)}.recommend h3{margin:5px 0}.recommend a{display:inline-block;margin-top:10px;font-size:14px}details{border-top:1px solid var(--line);padding:17px 0}summary{cursor:pointer;font-size:17px;font-weight:600}details p{max-width:54em;margin-top:9px}footer{font-size:13px;color:var(--muted);border-top:1px solid var(--line);padding:22px 0 34px}
+@media(max-width:1060px){.hero{gap:26px;grid-template-columns:1.05fr minmax(350px,1fr);padding:40px 0}.panel{padding:19px 20px 12px}.buttons a{font-size:14px;padding:12px 14px}.lead{font-size:16px}.release{display:grid;grid-template-columns:1fr auto;gap:7px}.release a{grid-row:1;grid-column:2}.release p{grid-column:1/-1}.eligibility{grid-template-columns:1.6fr 1fr;gap:16px}.form{grid-template-columns:repeat(2,minmax(0,1fr))}.top{gap:9px}.pill{margin-left:7px}nav{gap:18px}.scenarios button{font-size:13px}.grid{gap:12px}.grid a{padding:18px}}
+@media(max-width:830px){nav{display:none}.pill{margin-left:auto}.hero{grid-template-columns:1fr;gap:27px}.wrap{width:min(92%,650px)}h1{font-size:clamp(40px,7vw,54px)}.grid,.eligibility{grid-template-columns:1fr}.hero{padding:32px 0}.block{margin:39px auto}.grid a,.eligibility{padding:19px}.grid b{padding-top:0}.release{display:flex;flex-direction:column;align-items:flex-start}.release a{margin-left:0}.release div{flex-wrap:wrap}.lines{max-height:135px}.explain{min-height:32px}.top{height:64px}.top strong{font-size:18px}.buttons{margin:21px 0 12px}footer{flex-wrap:wrap}.grid a{display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px 13px}.grid a .stamp{grid-row:1/4}.grid a *:not(.stamp){grid-column:2}}
+@media(max-width:530px){.wrap{width:calc(100% - 32px)}.top small{display:none}.over{font-size:12px}.mark{height:33px;width:33px;border-radius:10px}.lead{font-size:15px}h1{font-size:clamp(33px,9.7vw,46px);margin:14px 0}.hero{padding:26px 0 20px}.muted{font-size:12px;letter-spacing:-.03em}.buttons{gap:8px}.buttons a{flex:1 1 auto;text-align:center;font-size:14px;padding:10px 7px}.panel{padding:17px 16px 10px;border-radius:18px}.phead strong{font-size:16px}.status small,.example{font-size:11px}.status b{font-size:16px}.status div{padding-left:8px}.explain{font-size:13px;min-height:43px;margin:12px 0}.scenarios button{font-size:12px;padding:8px 0}.scenarios{gap:2px}.release{padding:14px}.release b{font-size:13px}.grid a,.eligibility{padding:15px}.grid p,.recommend p,details p{font-size:14px}.form{grid-template-columns:1fr;gap:12px}.recommend{padding:14px}summary{font-size:15px}.pill{font-size:13px;padding:6px 11px}}
+@media(max-width:355px){.wrap{width:calc(100% - 22px)}.buttons a{font-size:13px}.top strong{font-size:16px}.panel{padding:13px}.scenarios button{font-size:11px}.status b{font-size:15px}.explain{min-height:44px}.muted{font-size:11px}.grid a .stamp{display:none}.grid a{grid-template-columns:0 minmax(0,1fr);column-gap:0}.over{letter-spacing:0}.release div{gap:6px}}
+@media print{.top nav,.pill,.buttons,.scenarios,.release a,.grid,#exampleLink,footer a{display:none}.panel,.example,.explain,.status small{background:white!important;color:#15352e!important}.panel{box-shadow:none;border:1px solid var(--line)}.hero{display:block}.panel{margin-top:14px}.block{break-inside:avoid}}
+</style></head>
+<body>
+<header><div class="wrap top"><span class="mark"><svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2 4 14h7l-1 8L20 9h-7z" stroke="currentColor" fill="none" stroke-width="2" stroke-linejoin="round"/></svg></span><strong>River3Monitor</strong><small>个人免费版</small>
+<nav><a href="#start">使用工具</a><a href="#compat">设备自查</a><a href="#faq">常见问题</a></nav>
+<a class="pill" href="River3-Toolkit.html#support">自助排查 <span>↗</span></a></div></header>
+<main>
+<div class="wrap hero">
+<div class="copy">
+<p class="over"><span class="dot"></span> 免费工具箱 1.2　 /　可离线使用</p>
+<h1>电量还在更新吗？<br><em>登录后会自启吗？</em></h1>
+<p class="lead">核对最近读数和登录任务。导入历史记录，分清市电中断和采样空白。</p>
+<div class="buttons"><a class="main" href="River3-Toolkit.html#report" id="report">分析我的 CSV <span>→</span></a><a class="ghost" href="River3-Toolkit.html#demo" id="demo">看示例报告</a></div>
+<p class="muted">无需注册或激活　·　不上传记录　·　没有设备也能体验</p>
+<a class="save" id="saveTool" href="River3-Toolkit.html" download="River3-Toolkit.html">↓　保存离线工具箱（单个 HTML）</a>
+</div>
+<section class="panel" aria-label="界面状态演示">
+<div class="phead"><strong>监控状态</strong><span class="example">示例 · 未连接设备</span></div>
+<svg class="lines" viewBox="0 0 432 135" role="img" aria-label="示例设备和采样时间线">
+<defs><pattern id="points" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="1.6" cy="1.6" r="1" fill="#b7dcd4" opacity=".16"/></pattern>
+<linearGradient id="side"><stop stop-color="#7baca0"/><stop offset="1" stop-color="#4a8378"/></linearGradient>
+<linearGradient id="face" x2="0" y2="1"><stop stop-color="#f3fff0"/><stop offset="1" stop-color="#b4d8ca"/></linearGradient></defs>
+<rect width="432" height="135" fill="url(#points)"/>
+<g stroke-linejoin="round" stroke-linecap="round">
+<path d="M0 68h17l7-13 9 26 8-13h15M183 68h25" stroke="#c7fb91" stroke-width="2.6" fill="none"/>
+<ellipse cx="117" cy="115" rx="70" ry="7" fill="#082d28" opacity=".44"/>
+<g stroke="#123e32" stroke-width="2.1">
+<path d="M53 37 89 18h92l-38 19Z" fill="#e0efe1"/>
+<path d="M143 37 181 18l5 8v70l-39 20z" fill="url(#side)"/>
+<path d="m76 31 16-8h14l-16 8zm48 0 16-8h15l-16 8z" fill="#548676"/>
+<rect x="48" y="36" width="103" height="80" rx="10" fill="url(#face)"/>
+<rect x="56" y="46" width="87" height="29" rx="6" fill="#103e36"/>
+<circle cx="70" cy="94" r="9" fill="#6e9e92"/><circle cx="93" cy="94" r="9" fill="#6e9e92"/>
+<path d="M113 91h19m-19 7h16" stroke-width="4"/>
+<path d="m159 50 18-9m-18 16 18-9m-18 16 18-9m-18 16 18-9m-18 16 18-9m-18 16 18-9" fill="none"/>
+<rect x="65" y="54" width="23" height="12" rx="1.5" fill="none" stroke="#c9fc86"/><path d="M70 58v4m5-4v4m5-4v4m10-4v4" stroke="#c9fc86" stroke-width="2.6"/>
+<path d="M101 61h9l4-9 6 16 5-7h8" stroke="#66e9c4" stroke-width="2.5" fill="none"/>
+</g>
+<g stroke="#679289" fill="none" stroke-dasharray="3 5"><path d="M218 35h199m-199 33h199m-199 33h199"/></g>
+<path id="trend" d="M207 68 236 68 245 59 255 80 268 40 280 86 296 68H329L340 55 349 76 360 42 375 88 386 68H419" fill="none" stroke="#c7fb91" stroke-width="3"/>
+<circle id="tip" cx="419" cy="68" r="5" fill="#c7fb91"/>
+</g></svg>
+<div id="current" aria-live="polite">
+<div class="status"><div><small>设备读数</small><b id="live">连续更新</b></div><div><small>登录自启</small><b id="auto">已注册</b></div><div><small>自动关机</small><b id="power">关闭</b></div></div>
+<div class="explain"><span id="stateDot"></span><p id="meaning">已收到三次新样本。仍需在下次正常登录时验证自启。</p></div></div>
+<div class="scenarios" aria-label="切换演示场景">
+<button data-demo="running" aria-pressed="true">正常</button><button data-demo="missing" aria-pressed="false">自启缺失</button><button data-demo="stopped" aria-pressed="false">后台未连</button><button data-demo="stale" aria-pressed="false">样本过期</button>
+</div>
+<a id="exampleLink" href="River3-Toolkit.html#running">解读这个示例 <span id="token">R3S1-BRE3O</span><span>↗</span></a>
+</section></div>
+<div class="wrap"><aside class="release" id="release"><div><span class="tag">发布状态</span><b>免费网页可用　·　Windows 安装包待复核</b></div>
+<p>当前工具箱不含后台程序。候选版开发测试文件曾被安全软件拦截，结论待核实。已有告警请保留隔离，暂停安装。</p><a href="River3-Toolkit.html#safety">查看处理步骤 →</a></aside></div>
+<section class="wrap block" id="start"><p class="over">01　/　开始使用</p><h2>从你手上的信息开始</h2>
+<div class="grid">
+<a href="River3-Toolkit.html#guide"><span class="stamp">01</span><h3>准备接入设备</h3><p>按蓝牙、本机电池或 App 云端检查条件，跟着清单完成配置和验收。</p><b>打开安装指南　→</b></a>
+<a href="River3-Toolkit.html#support"><span class="stamp">02</span><h3>读数或自启有问题</h3><p>输入状态短码，或直接选择故障现象。需要帮助时再生成一份简短说明。</p><b>开始排查　→</b></a>
+<a href="River3-Toolkit.html#demo"><span class="stamp">03</span><h3>回看一段供电记录</h3><p>查看电量趋势、估算输出电量和采样空白。可用示例演练，再导入原始 CSV。</p><b>打开示例报告　→</b></a>
+</div></section>
+<section class="wrap block" id="compat"><p class="over">02　/　设备自查</p><h2>我的电脑能用哪些功能？</h2>
+<div class="eligibility">
+<div class="form">
+<label>目标功能<select id="goal"><option value="history">分析记录或自助排查</option><option value="ble">蓝牙实时监控</option><option value="local">USB 或本机电池</option><option value="cloud">App 云端读数</option></select></label>
+<label>电脑环境<select id="os"><option value="unknown">暂未确认</option><option value="windows">64 位 Windows（x64）</option><option value="other">其他系统或架构</option></select></label>
+<label>设备型号<select id="unit"><option value="unknown">暂未确认</option><option value="r3">RIVER 3</option><option value="variant">Plus、Max 或其他型号</option></select></label>
+<label>连接条件<select id="access"><option value="unknown">暂未确认</option><option value="ble">有低功耗蓝牙适配器</option><option value="local">Windows 可识别目标 UPS</option><option value="cloud">已绑定本人账号且在线</option><option value="none">暂不具备</option></select></label>
+</div><div class="recommend" aria-live="polite"><small>根据你的选择　·　仅供初筛</small><h3 id="adviceTitle">可以直接体验</h3><p id="advice">网页工具箱无需连接设备。可打开示例报告，或自行选择已有的 V3 历史 CSV。</p><a id="adviceLink" href="River3-Toolkit.html#report">打开工具箱 →</a></div></div>
+</section>
+<section class="wrap block" id="faq"><p class="over">03　/　使用须知</p><h2>常见问题</h2>
+<details><summary>需要注册、激活或绑定手机号吗？</summary><p>工具箱免费使用，无需注册或激活。选择厂商云端数据源、首次获取蓝牙身份或使用公开反馈平台时，相关第三方服务可能另需自己的账号。</p></details>
+<details><summary>本页正在监控我的设备吗？</summary><p>没有。实时监控依赖已安装且正在运行的 Windows 守护程序和持续的新样本。上方演示、历史报告和售后码都无法证明设备当前在线，也不能操作关机。</p></details>
+<details><summary>已经装过旧版，应该做什么？</summary><p>无需为体验网页更新程序。先把「历史分析 → 导出 CSV」得到的原始文件导入报告。旧版没有短码时按现象排查。保持现有数据备份，勿以拔电、重启或真实关机验收。<a href="River3-Toolkit.html#redownload">重新获取说明</a></p></details>
+<details><summary>供电报告可以代替电表或停电证明吗？</summary><p>报告依据相邻记录估算，采样空白无法判断供电。设备同名时建议单独导出。缺失功率不会被当作零。结果适合个人复盘，不能代替电表或独立停电证明。</p></details>
+<details><summary>文件留在哪里，怎样反馈问题？</summary><p>本地打开时无需联网，工具只在浏览器中处理所选文件。请自行管理导出和剪贴板。点击外部链接时浏览器将访问 GitHub。公开反馈只发已核对的短码、软件及系统版本和简要现象，不发日志、配置、账号、序列号或身份信息。</p><p><a href="https://github.com/HLenu/River3Monitor/issues" target="_blank" rel="noreferrer noopener">访问公开反馈页 ↗</a></p></details>
+</section>
+</main>
+<footer class="wrap"><span>River3Monitor　·　独立工具，与设备厂商无隶属关系</span><a href="https://github.com/HLenu/River3Monitor" target="_blank" rel="noopener noreferrer">项目源码 ↗</a></footer>
+<script>
+"use strict";
+(()=>{
+  const $=id=>document.getElementById(id);
+  if(location.protocol==="file:"){
+    $("saveTool").removeAttribute("download");
+    $("saveTool").textContent="打开单页版　·　可单独保留这个 HTML 文件 ↗";
+  }
+  const line=$("trend").getAttribute("d");
+  const cases={
+    running:["连续更新","已注册","关闭","已收到三次新样本。仍需在下次正常登录时验证自启。","R3S1-BRE3O"],
+    missing:["连续更新","任务缺失","关闭","这次仍在采样，下次登录可能无法自动启动。先核对是否需要自启。","R3S1-BRM3O"],
+    stopped:["后台未连","已注册","未知","任务还在，后台暂时联系不上。请先核对配置和自动关机状态。","R3S1-UDE0U"],
+    stale:["无新样本","已注册","关闭","后台已连接，但读数不再更新。历史电量不能代替当前状态。","R3S1-BSE0O"]
+  };
+  for(const b of document.querySelectorAll("[data-demo]"))b.addEventListener("click",()=>{
+    const key=b.dataset.demo,old=key==="stale"||key==="stopped";
+    const [live,auto,power,meaning,token]=cases[key];
+    for(const [id,v] of Object.entries({live,auto,power,meaning,token}))$(id).textContent=v;
+    document.querySelector(".panel").classList.toggle("warn",key!=="running");
+    $("exampleLink").href="River3-Toolkit.html#"+key;
+    $("trend").setAttribute("stroke",old?"#ffc789":"#c7fb91");
+    $("trend").setAttribute("d",old?"M207 68H237L246 56 256 79 270 46 283 68H306":line);
+    $("tip").setAttribute("cx",old?"306":"419");$("tip").setAttribute("fill",old?"#ffc789":"#c7fb91");
+    for(const item of document.querySelectorAll("[data-demo]"))item.setAttribute("aria-pressed",String(item===b));
+  });
+  function recommend(){
+    const goal=$("goal").value,access=$("access").value,os=$("os").value,unit=$("unit").value;
+    let t="可以直接体验",body="网页工具箱无需连接设备。可打开示例报告，或自行选择已有的 V3 历史 CSV。",link="report",next="打开工具箱";
+    if(goal!=="history"){
+      next="查看指南";link="guide";
+      if(os!=="windows"){
+        t="先核对 Windows 环境";body="桌面候选面向 Windows x64。其他系统可使用网页工具，目前不提供相应原生安装包。";
+      }else if(unit!=="r3"){
+        t="先核对具体型号";body="当前实机证据只覆盖部分 RIVER 3 场景。不能沿用到 Plus、Max 或其他型号。";
+      }else if(goal!==access){
+        t="还缺一项连接条件";body=({ble:"需要低功耗蓝牙适配器，检查 Windows 蓝牙是否打开，并断开占用该设备的其他客户端。",local:"请先确认 Windows 能识别目标 UPS。普通充电口无法提供此功能。",cloud:"需要设备与电脑在线，并已将设备绑定到本人账号。请勿分享密码。"})[goal];
+      }else{
+        t="可以先了解接入流程";body=({ble:"首次获取蓝牙身份可能需要厂商账号和网络。实际可用性还要核对设备、区域和连续新样本。",local:"请与目标设备屏幕核对，避免将笔记本自带电池误认成 UPS。此组合仍待实机验收。",cloud:"连接会访问厂商服务。请核对账号区域，云端延迟会影响更新。此组合仍待验收。"})[goal];
+      }
+      body+=" 本次 Windows 安装包待复核。";
+    }
+    $("adviceTitle").textContent=t;$("advice").textContent=body;$("adviceLink").href="River3-Toolkit.html#"+link;$("adviceLink").textContent=next+" →";
+  }
+  for(const key of ["goal","access","os","unit"])$(key).addEventListener("change",recommend);
+  recommend();
+})();
+</script>
+</body>
+</html>

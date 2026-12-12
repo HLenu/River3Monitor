@@ -9,7 +9,53 @@ use eframe::egui;
 use river3_ipc::PushEvent;
 use river3_ipc::{DaemonStatus, EventRecord, IpcPayload, IpcRequest, NotifyAuditRecord};
 use river3_storage::{Config, HistoryStore};
+use river3_transport::setup::{check_source, has_cached_identity};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+
+/// Read-only API used by the support window. Unlike IpcClient, this never
+/// loads credentials, starts the daemon, opens history, or subscribes to logs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HealthError {
+    Missing,
+    Unavailable,
+}
+
+#[cfg(windows)]
+pub fn local_path(input: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+    if !input.is_absolute() {
+        return None;
+    }
+    match input.components().next() {
+        Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
+        {
+            Some(input.to_path_buf())
+        }
+        _ => None,
+    }
+}
+
+pub async fn inspect_status(path: &Path) -> Result<Box<DaemonStatus>, HealthError> {
+    #[cfg(windows)]
+    {
+        let path = local_path(path).ok_or(HealthError::Unavailable)?;
+        let pipe = river3_ipc::pipe_name_for_config(&path);
+        let status = platform::inspect_status(&pipe).await?;
+        let Some(reported) = local_path(Path::new(&status.config_path)) else {
+            return Err(HealthError::Unavailable);
+        };
+        if status.pid == 0 || river3_ipc::pipe_name_for_config(&reported) != pipe {
+            return Err(HealthError::Unavailable);
+        }
+        Ok(status)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err(HealthError::Missing)
+    }
+}
 
 #[cfg(windows)]
 const RECORD_LIMIT: usize = 100;
@@ -36,8 +82,12 @@ pub enum Purpose {
 
 enum Command {
     Rpc(Purpose, IpcRequest),
-    Start,
-    Save(Box<Config>),
+    Start {
+        expected_armed: bool,
+    },
+    LocalScan,
+    RegisterLogon,
+    Save(Box<Config>, SaveAction),
     Encrypt,
     Export {
         device_id: Option<String>,
@@ -45,9 +95,17 @@ enum Command {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SaveAction {
+    Store,
+    Reload,
+    Connect,
+}
+
 pub enum CommandResult {
     Reply(Purpose, Box<Result<IpcPayload, String>>),
-    Saved(Result<Option<String>, String>),
+    Saved(Result<String, String>),
+    Registered(Result<String, String>),
     Encrypted(Result<String, String>),
     Message(Result<String, String>),
 }
@@ -64,10 +122,11 @@ pub struct LogEntry {
     pub message: String,
 }
 
-pub type LoadedConfigResult = Result<(Box<Config>, Vec<String>), String>;
+pub type LoadedConfigResult = Result<(Box<Config>, Vec<String>, bool), String>;
 
 #[derive(Default)]
 pub struct UiInbox {
+    wake_pending: bool,
     pub latest_status: Option<DaemonStatus>,
     pub connected: bool,
     pub reconnected: bool,
@@ -92,12 +151,20 @@ fn push_bounded<T>(queue: &mut VecDeque<T>, item: T, limit: usize) {
 struct Updates {
     inbox: Arc<Mutex<UiInbox>>,
     ctx: egui::Context,
+    root_hwnd: Option<isize>,
 }
 
 impl Updates {
     fn publish(&self, update: impl FnOnce(&mut UiInbox)) {
-        update(&mut self.inbox.lock().unwrap());
-        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+        // Queue at most one paint until the UI drains this batch. An ordinary
+        // Winit invalidation alone may not run the hidden parent on Windows.
+        let mut inbox = self.inbox.lock().unwrap();
+        update(&mut inbox);
+        if !inbox.wake_pending {
+            inbox.wake_pending = true;
+            drop(inbox);
+            crate::tray::wake_root(&self.ctx, self.root_hwnd);
+        }
     }
 
     #[cfg(windows)]
@@ -132,18 +199,21 @@ impl Updates {
 }
 
 pub struct IpcClient {
+    alarm: tokio::sync::watch::Sender<tokio::time::Instant>,
     commands: mpsc::Sender<(Command, OwnedSemaphorePermit)>,
     inbox: Arc<Mutex<UiInbox>>,
     result_slots: Arc<Semaphore>,
 }
 
 impl IpcClient {
-    pub fn new(path: PathBuf, ctx: egui::Context) -> Self {
+    pub fn new(path: PathBuf, ctx: egui::Context, root_hwnd: Option<isize>) -> Self {
+        let (alarm, alarms) = tokio::sync::watch::channel(tokio::time::Instant::now());
         let (command_tx, command_rx) = mpsc::channel(32);
         let inbox = Arc::new(Mutex::new(UiInbox::default()));
         let updates = Updates {
             inbox: Arc::clone(&inbox),
             ctx,
+            root_hwnd,
         };
         let setup_updates = updates.clone();
         let thread = std::thread::Builder::new()
@@ -153,7 +223,7 @@ impl IpcClient {
                     .enable_all()
                     .build()
                 {
-                    Ok(runtime) => runtime.block_on(run(path, updates, command_rx)),
+                    Ok(runtime) => runtime.block_on(run(path, updates, command_rx, alarms)),
                     Err(error) => {
                         updates.publish(|inbox| inbox.config = Some(Err(error.to_string())));
                     }
@@ -163,9 +233,18 @@ impl IpcClient {
             setup_updates.publish(|inbox| inbox.config = Some(Err(error.to_string())));
         }
         Self {
+            alarm,
             commands: command_tx,
             inbox,
             result_slots: Arc::new(Semaphore::new(RPC_RESULT_LIMIT)),
+        }
+    }
+
+    // Keep a single replaceable deadline on the existing IPC event loop.
+    // This also expires old tray readings during complete IPC silence.
+    pub fn wake_after(&self, delay: std::time::Duration) {
+        if let Some(when) = tokio::time::Instant::now().checked_add(delay) {
+            let _ = self.alarm.send(when);
         }
     }
 
@@ -180,12 +259,20 @@ impl IpcClient {
         self.send(Command::Rpc(purpose, request))
     }
 
-    pub fn start_daemon(&self) -> Result<(), String> {
-        self.send(Command::Start)
+    pub fn start_daemon(&self, expected_armed: bool) -> Result<(), String> {
+        self.send(Command::Start { expected_armed })
     }
 
-    pub fn save(&self, config: Config) -> Result<(), String> {
-        self.send(Command::Save(Box::new(config)))
+    pub fn register_logon(&self) -> Result<(), String> {
+        self.send(Command::RegisterLogon)
+    }
+
+    pub fn scan_local(&self) -> Result<(), String> {
+        self.send(Command::LocalScan)
+    }
+
+    pub fn save(&self, config: Config, action: SaveAction) -> Result<(), String> {
+        self.send(Command::Save(Box::new(config), action))
     }
 
     pub fn encrypt(&self) -> Result<(), String> {
@@ -215,12 +302,21 @@ async fn run(
     path: PathBuf,
     updates: Updates,
     mut commands: mpsc::Receiver<(Command, OwnedSemaphorePermit)>,
+    mut alarms: tokio::sync::watch::Receiver<tokio::time::Instant>,
 ) {
     let config = match Config::load(&path) {
-        Ok(loaded) => Ok((Box::new(loaded.config), loaded.secret_warnings)),
+        Ok(loaded) => Ok((
+            Box::new(loaded.config),
+            loaded.secret_warnings,
+            has_cached_identity(&loaded.base_dir),
+        )),
         Err(error) if !is_missing(&error) => Err(format!("读取配置失败 · {error}")),
-        Err(_) => Ok((Box::default(), Vec::new())),
+        Err(_) => Ok((Box::default(), Vec::new(), false)),
     };
+    // Always listen for an existing process, even with incomplete configuration.
+    let auto_start = config.as_ref().is_ok_and(|(cfg, warnings, cached)| {
+        warnings.is_empty() && !cfg.safety.auto_shutdown && check_source(cfg, *cached).is_ok()
+    });
     updates.publish(|inbox| inbox.config = Some(config));
 
     let pipe = river3_ipc::pipe_name_for_config(&path);
@@ -230,12 +326,22 @@ async fn run(
         path.clone(),
         updates.clone(),
         reconnect_rx,
+        auto_start,
     ));
     let mut jobs = tokio::task::JoinSet::new();
     let mut id = 1_u64;
+    let mut deadline = None;
 
     loop {
         tokio::select! {
+            changed = alarms.changed() => {
+                if changed.is_err() { break; }
+                deadline = Some(*alarms.borrow_and_update());
+            }
+            () = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
+                deadline = None;
+                crate::tray::wake_root(&updates.ctx, updates.root_hwnd);
+            }
             command = commands.recv(), if jobs.len() < 16 => {
                 let Some((command, slot)) = command else { break };
                 id = id.wrapping_add(1);
@@ -328,22 +434,89 @@ async fn execute(
             };
             CommandResult::Reply(purpose, Box::new(result))
         }
-        Command::Start => {
-            let result = platform::start_if_needed(pipe, &path).await;
+        Command::Start { expected_armed } => {
+            let result = platform::start_if_needed(pipe, &path, expected_armed).await;
             let _ = reconnect.send(());
             CommandResult::Message(result)
         }
-        Command::Save(config) => {
+        Command::RegisterLogon => CommandResult::Registered(
+            file_job(move || {
+                let loaded = Config::load(&path).map_err(|_| "无法读取配置".to_owned())?;
+                if !loaded.secret_warnings.is_empty()
+                    || loaded.config.safety.auto_shutdown
+                    || check_source(&loaded.config, has_cached_identity(&loaded.base_dir)).is_err()
+                {
+                    return Err("请核对凭据、数据源和自动关机策略。未注册登录任务。".to_owned());
+                }
+                let daemon = std::env::current_exe()
+                    .map_err(|_| "找不到安装目录".to_owned())?
+                    .with_file_name("river3d.exe");
+                if !daemon.is_file() {
+                    return Err("当前目录缺少后台程序。请检查原安装包。".to_owned());
+                }
+                river3_daemon::task_sched::register_for_setup(&daemon, &path, None)
+            })
+            .await,
+        ),
+        Command::LocalScan => {
+            // A user gesture only. Scan advertisements without connecting or writing.
+            let scan = river3_transport::ble::scan_ble_devices(std::time::Duration::from_secs(8));
+            let result = match tokio::time::timeout(std::time::Duration::from_secs(24), scan).await
+            {
+                Ok(Ok(devices)) => Ok(IpcPayload::BleScan(
+                    devices
+                        .into_iter()
+                        .map(|d| river3_ipc::BleDeviceInfo {
+                            name: d.name,
+                            address: d.address,
+                            rssi: d.rssi,
+                            is_ecoflow: d.is_ecoflow,
+                        })
+                        .collect(),
+                )),
+                Ok(Err(_)) => Err("无法扫描。请检查 Windows 蓝牙开关、适配器和应用权限。".into()),
+                Err(_) => Err("扫描超时。请检查蓝牙适配器后重试。".into()),
+            };
+            CommandResult::Reply(Purpose::Scan, Box::new(result))
+        }
+        Command::Save(config, action) => {
+            let destination = path.clone();
             let saved = file_job(move || {
                 config.validate().map_err(|error| error.to_string())?;
-                Config::save_atomic(&path, &config, true, true).map_err(|error| error.to_string())
+                if action == SaveAction::Connect {
+                    let cached = destination.parent().is_some_and(has_cached_identity);
+                    crate::setup::can_connect(&config, cached).map_err(str::to_owned)?;
+                }
+                match Config::load(&destination) {
+                    Ok(old) if !old.secret_warnings.is_empty() => {
+                        return Err("有凭据无法读取。请用原 Windows 账户打开，以免覆盖配置。".into())
+                    }
+                    Ok(old) if action == SaveAction::Connect && old.config.safety.auto_shutdown => {
+                        return Err("磁盘配置启用了自动关机。请先检查电源策略。".into())
+                    }
+                    Err(error) if !is_missing(&error) => {
+                        return Err("原配置无法读取，已取消保存。".into())
+                    }
+                    _ => {}
+                }
+                Config::save_atomic(&destination, &config, true, true)
+                    .map_err(|error| error.to_string())
             })
             .await;
-            let result = match saved {
-                Ok(()) => Ok(platform::rpc(pipe, id, &IpcRequest::ReloadConfig)
+            let result = match (saved, action) {
+                (Err(error), _) => Err(error),
+                (Ok(()), SaveAction::Store) => Ok("配置已保存。后台未连接。".into()),
+                (Ok(()), SaveAction::Reload) => platform::rpc(pipe, id, &IpcRequest::ReloadConfig)
                     .await
-                    .err()),
-                Err(error) => Err(error),
+                    .map(|_| "配置已保存并重载，请核对最新采样。".into())
+                    .map_err(|_| "已保存，但后台重载失败。请检查系统诊断。".into()),
+                (Ok(()), SaveAction::Connect) => {
+                    let launch = platform::start_if_needed(pipe, &path, false).await;
+                    let _ = reconnect.send(());
+                    launch
+                        .map(|_| "已保存，正在连接。请在系统诊断核对数据源和 3 次新采样。".into())
+                        .map_err(|_| "已保存，后台启动失败。请检查系统诊断。".into())
+                }
             };
             CommandResult::Saved(result)
         }
@@ -389,13 +562,23 @@ async fn query_database(
 }
 
 #[cfg(windows)]
-pub fn spawn_detached_daemon(config_path: &Path) -> Result<(), String> {
+fn spawn_detached_daemon(config_path: &Path, expected_armed: bool) -> Result<(), String> {
     use std::{
         os::windows::process::CommandExt,
         process::{Command, Stdio},
     };
     use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
 
+    // A draft in the editor cannot authorize a different on-disk launch.
+    let loaded = Config::load(config_path).map_err(|_| "请先保存可读取的配置。")?;
+    if !loaded.secret_warnings.is_empty()
+        || loaded.config.safety.auto_shutdown != expected_armed
+        || check_source(&loaded.config, has_cached_identity(&loaded.base_dir)).is_err()
+    {
+        return Err(
+            "磁盘配置与连接要求不符。请核对凭据、数据源与自动关机设置，保存后再启动。".into(),
+        );
+    }
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let daemon = exe.with_file_name("river3d.exe");
     let cli = exe.with_file_name("river3.exe");
@@ -474,6 +657,36 @@ mod platform {
         }
     }
 
+    pub(super) async fn inspect_status(
+        pipe: &str,
+    ) -> Result<Box<river3_ipc::DaemonStatus>, super::HealthError> {
+        use super::HealthError::{Missing, Unavailable};
+        // Report an absent local endpoint separately from a busy or denied one.
+        // A file-not-found response never enters the normal client's launch path.
+        let client = open(pipe).map_err(|error| {
+            if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+                Missing
+            } else {
+                Unavailable
+            }
+        })?;
+        timeout(Duration::from_secs(3), async {
+            let mut lines = send(client, 1, &IpcRequest::GetStatus)
+                .await
+                .map_err(|_| Unavailable)?;
+            let line = read_line(&mut lines)
+                .await
+                .map_err(|_| Unavailable)?
+                .ok_or(Unavailable)?;
+            match reply(&line, 1) {
+                Ok(IpcPayload::Status(status)) => Ok(Box::new(status)),
+                _ => Err(Unavailable),
+            }
+        })
+        .await
+        .unwrap_or(Err(Unavailable))
+    }
+
     pub(super) async fn rpc(
         pipe: &str,
         id: u64,
@@ -518,7 +731,11 @@ mod platform {
         .map_err(|_| "守护请求超时".to_owned())?
     }
 
-    pub(super) async fn start_if_needed(pipe: &str, config_path: &Path) -> Result<String, String> {
+    pub(super) async fn start_if_needed(
+        pipe: &str,
+        config_path: &Path,
+        expected_armed: bool,
+    ) -> Result<String, String> {
         let mut last_launch = LAST_LAUNCH.lock().await;
         match open(pipe) {
             Ok(_) => return Ok("后台守护已运行".into()),
@@ -532,7 +749,7 @@ mod platform {
             return Ok("后台守护正在启动…".into());
         }
         let path = config_path.to_path_buf();
-        super::file_job(move || spawn_detached_daemon(&path)).await?;
+        super::file_job(move || spawn_detached_daemon(&path, expected_armed)).await?;
         *last_launch = Some(Instant::now());
         Ok("已启动后台守护进程，正在等待连接…".into())
     }
@@ -553,8 +770,8 @@ mod platform {
         config_path: PathBuf,
         updates: Updates,
         mut reconnect: watch::Receiver<()>,
+        mut startup: bool,
     ) {
-        let mut startup = true;
         let mut delay = Duration::from_millis(300);
         loop {
             match open(&pipe) {
@@ -579,7 +796,7 @@ mod platform {
                 Err(error)
                     if startup && error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) =>
                 {
-                    if let Err(error) = start_if_needed(&pipe, &config_path).await {
+                    if let Err(error) = start_if_needed(&pipe, &config_path, false).await {
                         updates.publish(|inbox| inbox.background_error = Some(error));
                     }
                 }
@@ -610,6 +827,7 @@ mod platform {
         _config_path: PathBuf,
         updates: Updates,
         _reconnect: tokio::sync::watch::Receiver<()>,
+        _startup: bool,
     ) {
         updates.publish(|inbox| inbox.connected = false);
     }
@@ -625,6 +843,7 @@ mod platform {
     pub(super) async fn start_if_needed(
         _pipe: &str,
         _config_path: &Path,
+        _expected_armed: bool,
     ) -> Result<String, String> {
         Err(UNAVAILABLE.into())
     }

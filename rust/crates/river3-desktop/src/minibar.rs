@@ -6,6 +6,7 @@ use river3_core::{grid::Grid, runtime::fmt_minutes};
 use river3_ipc::DaemonStatus;
 
 use crate::{
+    live_display::Surface,
     theme::{self, ThemePalette},
     widgets::{active_deadline, countdown, grid_color, value},
 };
@@ -20,9 +21,11 @@ pub fn show(
     ctx: &egui::Context,
     palette: &ThemePalette,
     status: Option<&DaemonStatus>,
-    connected: bool,
+    Surface { view, startup }: Surface<'_>,
     now: f64,
-) -> MiniAction {
+    actions: std::sync::Arc<std::sync::Mutex<MiniAction>>,
+    _hwnd: Option<isize>,
+) {
     let viewport = ViewportId::from_hash_of("river3_minibar");
     let builder = ViewportBuilder::default()
         .with_title("River3Monitor V3 · 悬浮条")
@@ -31,28 +34,23 @@ pub fn show(
         .with_inner_size([310.0, 40.0])
         .with_resizable(false)
         .with_taskbar(false);
-    let (grid, soc, watts, remain, deadline) =
-        status.map_or((Grid::Unknown, None, None, None, None), |status| {
-            let snapshot = &status.primary;
-            let grid = if connected && !snapshot.offline {
-                snapshot.grid
-            } else {
-                Grid::Unknown
-            };
-            (
-                grid,
-                snapshot.soc,
-                snapshot.out_w,
-                snapshot.remain_min,
-                active_deadline(&status.shutdown, now),
-            )
-        });
-
-    ctx.show_viewport_immediate(viewport, builder, |ctx, class| {
+    let (grid, soc, watts, remain) = view.live.map_or((Grid::Unknown, None, None, None), |s| {
+        (s.grid, s.soc, s.out_w, s.remain_min)
+    });
+    let deadline = status.and_then(|s| active_deadline(&s.shutdown, now));
+    let tooltip = format!("{} · {} · {}", view.label, startup, view.age_text());
+    let caption = if view.live.is_none() {
+        view.label
+    } else if startup != crate::startup::REGISTERED {
+        startup
+    } else {
+        "RIVER 3"
+    };
+    let palette = *palette;
+    ctx.show_viewport_deferred(viewport, builder, move |ctx, class| {
         let mut action = MiniAction::default();
         if class == egui::ViewportClass::Embedded {
-            action.close = true;
-            return action;
+            return;
         }
         action.close = ctx.input(|input| input.viewport().close_requested());
         egui::CentralPanel::default()
@@ -60,6 +58,7 @@ pub fn show(
             .show(ctx, |ui| {
                 let (rect, response) =
                     ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+                let response = response.on_hover_text(&tooltip);
                 let paint = ui.painter();
                 paint.rect_stroke(
                     rect,
@@ -73,7 +72,7 @@ pub fn show(
                 let dot = if deadline.is_some() {
                     palette.accent_danger
                 } else {
-                    grid_color(palette, grid)
+                    grid_color(&palette, grid)
                 };
                 if dot != palette.text_muted {
                     if palette.is_dark {
@@ -87,7 +86,7 @@ pub fn show(
                 paint.text(
                     center(25.0),
                     Align2::LEFT_CENTER,
-                    "RIVER 3",
+                    caption,
                     theme::heading_font(12.5),
                     palette.text_primary,
                 );
@@ -148,6 +147,18 @@ pub fn show(
                     }
                 });
             });
-        action
-    })
+        if action.close || action.show_main {
+            if action.close {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            if let Ok(mut pending) = actions.lock() {
+                pending.close |= action.close;
+                pending.show_main |= action.show_main;
+            }
+            #[cfg(windows)]
+            crate::tray::wake_root(ctx, _hwnd);
+            #[cfg(not(windows))]
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    });
 }

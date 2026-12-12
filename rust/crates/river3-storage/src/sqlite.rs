@@ -23,6 +23,13 @@ pub struct HistoryStore {
     conn: Mutex<Connection>,
 }
 
+/// Aggregate counts only. Padding is counted even on duplicate rows during a retry.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct V2Import {
+    pub inserted: usize,
+    pub padded_timestamps: usize,
+}
+
 /// Raw sample row for direct insertion/testing.
 #[derive(Clone, Debug)]
 pub struct SampleRow {
@@ -448,18 +455,36 @@ impl HistoryStore {
     /// Deduplicates by `(ts_ms, device_id)` and records `v2_csv_imported` in `meta`.
     /// Returns the number of newly inserted rows.
     pub fn import_v2_csv(&self, csv_path: &Path) -> Result<usize, StorageError> {
+        self.import_v2_csv_inner(csv_path, false)
+            .map(|report| report.inserted)
+    }
+
+    /// An installer must not declare a partial history import a successful upgrade.
+    /// Interactive history queries keep the legacy best-effort reader.
+    pub fn import_v2_csv_for_upgrade(&self, csv_path: &Path) -> Result<V2Import, StorageError> {
+        self.import_v2_csv_inner(csv_path, true)
+    }
+
+    fn import_v2_csv_inner(&self, csv_path: &Path, strict: bool) -> Result<V2Import, StorageError> {
         let raw = fs::read_to_string(csv_path)?;
-        let records = parse_csv(&raw);
+        let records = parse_csv(&raw, strict)?;
         if records.is_empty() {
-            return Ok(0);
+            return Ok(V2Import::default());
         }
         let header = &records[0];
+        if strict && header.iter().any(|field| field.contains('\0')) {
+            return Err(StorageError::InvalidData("V2 CSV damaged header".into()));
+        }
+        let canonical_v2 = header.iter().map(String::as_str).eq(CSV_HEADER.split(','));
         let col_idx: HashMap<String, usize> = header
             .iter()
             .enumerate()
             .map(|(i, h)| (h.trim().to_ascii_lowercase(), i))
             .collect();
 
+        if strict && col_idx.len() != header.len() {
+            return Err(StorageError::InvalidData("V2 CSV duplicate column".into()));
+        }
         let Some(&ts_col) = col_idx.get("ts") else {
             return Err(StorageError::InvalidData(
                 "V2 CSV missing required 'ts' column".into(),
@@ -468,7 +493,7 @@ impl HistoryStore {
 
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
-        let mut inserted = 0usize;
+        let mut report = V2Import::default();
 
         {
             let mut exists_stmt =
@@ -481,14 +506,46 @@ impl HistoryStore {
             )?;
 
             for row in records.iter().skip(1) {
-                let ts_str = row.get(ts_col).map(String::as_str).unwrap_or("").trim();
-                let Ok(ts_secs) = ts_str.parse::<f64>() else {
+                let raw_ts = row.get(ts_col).map(String::as_str).unwrap_or("");
+                // Some V2 logs have a gap of NUL bytes immediately before a
+                // complete ten-digit Unix timestamp. Never splice digits, fix a
+                // short row, touch the source file or accept a damaged device ID.
+                let unpadded = raw_ts.trim_start_matches('\0');
+                let padded = unpadded.len() != raw_ts.len();
+                let invalid_gap = padded
+                    && (!canonical_v2
+                        || row.len() != header.len()
+                        || unpadded.len() != 10
+                        || unpadded.starts_with('0')
+                        || !unpadded.bytes().all(|b| b.is_ascii_digit()));
+                if invalid_gap
+                    || ((strict || padded)
+                        && row
+                            .iter()
+                            .enumerate()
+                            .any(|(i, value)| i != ts_col && value.contains('\0')))
+                {
+                    if strict {
+                        return Err(StorageError::InvalidData("V2 CSV invalid padding".into()));
+                    }
                     continue;
-                };
+                }
+                let ts_secs = unpadded.trim().parse::<f64>().unwrap_or(f64::NAN);
+                let timestamp = (ts_secs * 1000.0).round();
+                if strict
+                    && (row.len() != header.len()
+                        || !timestamp.is_finite()
+                        || chrono::DateTime::from_timestamp_millis(timestamp as i64).is_none())
+                {
+                    return Err(StorageError::InvalidData(
+                        "V2 CSV row has an invalid timestamp or column count".into(),
+                    ));
+                }
                 if !ts_secs.is_finite() {
                     continue;
                 }
-                let ts_ms = (ts_secs * 1000.0).round() as i64;
+                report.padded_timestamps += usize::from(padded);
+                let ts_ms = timestamp as i64;
                 let device = col_str(row, &col_idx, "device");
                 let source = col_str(row, &col_idx, "source");
                 let grid_sql = parse_v2_grid_str(&col_str(row, &col_idx, "grid"));
@@ -512,7 +569,7 @@ impl HistoryStore {
                     ts_ms, &device, &device, &source, grid_sql, soc, out_w, in_w, remain_min,
                     temp_c,
                 ])?;
-                inserted += 1;
+                report.inserted += 1;
             }
         }
 
@@ -521,7 +578,7 @@ impl HistoryStore {
             params![csv_path.to_string_lossy().as_ref()],
         )?;
         tx.commit()?;
-        Ok(inserted)
+        Ok(report)
     }
 
     /// Exports samples to a V2-compatible CSV file atomically, returning the row count written.
@@ -1182,7 +1239,7 @@ fn push_csv_field(out: &mut String, field: &str) {
 }
 
 /// RFC-4180 compliant CSV parser handling UTF-8 BOM, quoted multiline fields, and `""` escapes.
-fn parse_csv(input: &str) -> Vec<Vec<String>> {
+fn parse_csv(input: &str, strict: bool) -> Result<Vec<Vec<String>>, StorageError> {
     let text = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
@@ -1234,11 +1291,14 @@ fn parse_csv(input: &str) -> Vec<Vec<String>> {
         }
     }
 
+    if strict && in_quotes {
+        return Err(StorageError::InvalidData("V2 CSV unclosed quote".into()));
+    }
     if !field.is_empty() || !row.is_empty() {
         row.push(field);
         if !(row.len() == 1 && row[0].is_empty()) {
             rows.push(row);
         }
     }
-    rows
+    Ok(rows)
 }

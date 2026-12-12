@@ -2,7 +2,7 @@
 
 # River3Monitor
 
-**面向 EcoFlow RIVER 3 / Plus / Max 的 Windows 原生 Rust UPS 供电监控与安全关机系统**
+**面向 EcoFlow RIVER 3 的 Windows 桌面供电监控工具 · Rust 原生应用**
 
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x86__64-0078D6?logo=windows&logoColor=white)](https://github.com/HLenu/River3Monitor/releases)
@@ -14,7 +14,30 @@
 
 ---
 
-## 实机界面预览
+## 个人免费版 · Windows 桌面候选 3.1.0-rc.4
+
+本分支用于验证，尚未公开分发。应用本身无需付费、注册或激活。使用 EcoFlow 账号、云服务或通知渠道时，以相应服务的要求为准。项目由独立开发者维护。下文旧版体积、成绩和截图仅供参考，不能作为当前候选的验收记录。
+
+先打开开始菜单中的 **只读检查监控**，无需先启动主窗口。通过当前安装目录的本机状态接口查看后台、连续样本和 Windows 登录自启。窗口只在打开时检查，不读取账号配置、不启动后台、不接管关机。主窗口可按配置启动监控，会改变你看到的初始状态。
+
+| 看到的提示 | 接下来怎么做 |
+| --- | --- |
+| 监控运行正常 | 已收到同一数据流的 3 个新样本。分开核对市电和自动关机策略 |
+| 采样正常，自启缺失 | 当前会话有数据。需要自启时，在主窗口的设置与工具 → 系统诊断中查看 |
+| 采样正常，自启失效 | 核对任务是否启用、登录触发器、当前用户、程序与配置路径 |
+| 后台未运行 | 先确认安装目录和电源策略，再决定是否从主程序启动 |
+| 后台状态无法核实或自启未知 | 核对运行账户和权限，勿删除任务或连续启动后台 |
+| 设备离线、无新样本或市电状态待确认 | 当前读数不足以验收。检查蓝牙、网络、设备及电脑时钟，等待新样本 |
+
+首次打开主程序时按提示连接自己的设备。新配置默认关闭自动关机，通知仅在本地输出。蓝牙首次取得用户 ID 可能需要登录 EcoFlow 账号联网。旧配置会保留自己的策略。请勿通过拔电或真实关机验证。分步说明见 [首次设置](rust/packaging/START-HERE.txt)。
+
+升级前请在安装向导的目录页选择原安装目录，点击 **只读检查升级兼容性**。这一步无需退出监控。它在内存中检查旧配置和 CSV，不验证数据库的写入权限。安装时还会复查一次。出现 R3-I40 时请区分「尚未替换程序文件」和「程序文件已复制」，保留备份，暂缓重装。
+
+遇到问题可以复制窗口中的售后码。短码只概括数据源类型、采样状态、自启、样本计数和自动关机模式。不要发送原始配置、设备编号、账号、日志或包含这些内容的截屏。具体说明见 [支持说明](docs/personal/SUPPORT.txt) 和 [数据说明](docs/personal/PRIVACY.txt)。
+
+> 若安全软件提示拦截，请保留隔离和告警记录，停止尝试该文件，核对来源和发布状态。此前开发环境的一份桌面单元测试文件曾被 360 拦截，尚无独立复核结论。
+
+## 旧版实机界面预览
 
 | 深色模式（Dark Theme） | 浅色模式（Light Theme） |
 | :---: | :---: |
@@ -24,11 +47,11 @@
 
 ## 核心特性与设计亮点
 
-- **多源零外网采集与热重载回切**
+- **多源采集与热重载回切**
   - **WinRT BLE 离线直连（主源）**：纯 Rust 零 `unsafe` 实现 SECP160r1 ECDH、内嵌 65,280 B 会话密钥派生表、AES-128-CBC、MD5 认证对时与 River 3 Protobuf 静态解码；定向 MAC 早停扫描，无外网环境下（实测 `outbound_tcp=0`）4 秒内输出实时遥测。
   - **App TLS 1.3 MQTT（云端备源）**：自动复用 V2 账号与 DPAPI 加密密码登录 EcoFlow 云端，支持 64 帧实时中间帧缓冲、60 秒节流自动续期与连接代次隔离。
-  - **智能主备与全协议覆盖**：`source = "auto"` 在 BLE 不可达 60 秒后自动降级至 App MQTT，BLE 恢复或 `river3 daemon reload` 后在同一守护进程 PID 下热回切；同时支持 EcoFlow OpenAPI（HMAC-SHA256 + `429 Retry-After`）、Windows 本地 USB UPS（`GetSystemPowerStatus`）、局域网 UDP 供电心跳（配套 [esp8266_heartbeat.ino](esp8266_heartbeat.ino) / [hb_sender.ps1](hb_sender.ps1)）与 `[[device]]` 多设备独立状态机。
-- **工业级安全关机与崩溃可恢复租约**
+  - **智能主备与多种连接方式**：`source = "auto"` 在 BLE 不可达 60 秒后自动降级至 App MQTT，BLE 恢复或 `river3 daemon reload` 后在同一守护进程 PID 下热回切；同时支持 EcoFlow OpenAPI（HMAC-SHA256 + `429 Retry-After`）、Windows 本地 USB UPS（`GetSystemPowerStatus`）、局域网 UDP 供电心跳（配套 [esp8266_heartbeat.ino](esp8266_heartbeat.ino) / [hb_sender.ps1](hb_sender.ps1)）与 `[[device]]` 多设备独立状态机。
+- **电源保护策略与倒计时恢复**
   - **独立新鲜度证据**：逐字段单调时间戳隔离 `max_age_ms` 与关机专用 `shutdown_max_age_ms = 30s`；高电量离线中间帧仅重置低电量计数，绝不打断停电防抖确认。
   - **多重防误触**：同时校验新鲜停电证据与连续低电量达标样本；`Public` OpenAPI 仅监控不触发关机；UDP 心跳在线可否决关机；提供 `only_on_outage`、`dry_run` 演练模式与自定义命令日志脱敏。
   - **两阶段崩溃可恢复关机租约**：调用 `shutdown /s /t` 前先原子预写 `pending` 租约（兼容 V2 `.shutdown.lease.json`），命令接受后再升级为 `active`；守护进程在调用窗口崩掉或二次写盘失败后重启仍可识别并接管倒计时，市电确认恢复后自动 `shutdown /a` 撤防，不完整或损坏记录则直接清理而不误撤系统其他关机任务，并支持手动撤销抑制防复发。
@@ -42,7 +65,7 @@
 
 ---
 
-## 真机实测基准（V2 vs V3）
+## 旧版实测基准（V2 vs V3）
 
 在同一台 Windows 11 主机直连实体 **EcoFlow RIVER 3** 的实测对比数据（Rust 1.99 MSVC Release）：
 
@@ -88,7 +111,7 @@
     └── tools/                      # 长稳采样器 (soak_sampler.ps1) 与历史 V2 对照脚本 (diff_v2_v3.py / generate_schema.py)
 ```
 
-### 原生二进制产物（Windows x86_64 MSVC Release）
+### 3.0.1 的原生二进制产物（Windows x86_64 MSVC Release）
 
 | 产物 | 实测体积 | 职责说明 |
 | :--- | :---: | :--- |
@@ -100,44 +123,32 @@
 
 ---
 
-## 快速开始
+## 运行和检查
 
-### 1. 从 Releases 下载安装（推荐）
-前往 [GitHub Releases](https://github.com/HLenu/River3Monitor/releases) 下载：
-- **安装包方式**：运行 `River3Monitor-3.0.1-setup.exe`，向导会自动完成旧版迁移、WinRT Toast 身份注册、可选开机自启计划任务与后台守护进程拉起。
-- **绿色便携方式**：解压 `river3-v3-windows-x86_64.zip`，复制 `config.example.toml` 为 `config.toml` 并填写设备信息，直接运行 `river3-desktop.exe`（或执行 `install-v3.ps1 -Install` 注册后台自启）。
+### 在已有候选目录中复查
 
-### 2. 从源码构建（Windows x86_64 MSVC）
-需要 **Rust 1.89+** MSVC 工具链（`rustfmt`、`clippy`；以锁定 `Cargo.lock` 依赖与 CI 实际验证的 MSRV `1.89` 为准，当前 `uuid 1.29.3` 要求 `1.89`、`image 0.25.10` 要求 `1.88`）；如需同步生成安装包，安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php) 即可被脚本自动识别：
+在经过核验的个人测试目录运行。只读窗口从同目录定位配置。自定义位置可传入绝对路径。默认按 10 秒采样间隔判断，实际间隔不同时传入 `--poll-seconds`，有效期为三倍间隔且至少 15 秒。多台设备时只检查主设备。自启独立于当前数据，自启已注册也无法证明下一次登录一定成功。
 
 ```powershell
-# 1. 格式校验、零告警静态检查与全工作区 129 项测试
+.\river3-desktop.exe --health --config .\config.toml
+.\river3.exe --config .\config.toml health --json
+.\install-v3.ps1 -Health -ObserveSeconds 35
+```
+
+维护脚本默认只观察一次。希望检查 3 个新样本时，请留出至少三个采样间隔的观察时间。自定义任务可以用 `--task-name` 或 PowerShell 的 `-TaskName`。安装升级请先备份配置、历史和状态，核对供电稳定且没有待执行的保护操作。程序占用文件时安装器会中止，升级前应在原程序中自行退出后台及桌面端。
+
+### 开发者验证
+
+```powershell
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
-cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
-cargo test --manifest-path rust/Cargo.toml --workspace --locked
-
-# 2. Release 编译与一键打包（产出 dist/river3-v3-windows-x86_64.zip、Setup EXE 与 SHA256SUMS.txt）
-cargo build --manifest-path rust/Cargo.toml --workspace --release --locked
-powershell -ExecutionPolicy Bypass -File rust/packaging/build-release.ps1 -SkipBuild
+cargo clippy --manifest-path rust/Cargo.toml --workspace --release --all-targets --locked -- -D warnings
+cargo check --manifest-path rust/Cargo.toml --workspace --all-targets --release --locked
+.\rust\packaging\tests\support.ps1
+.\rust\packaging\tests\contracts.ps1
+.\rust\packaging\tests\release.ps1
 ```
 
-### 3. 从 V2 平滑升级迁移
-将 V3 三个二进制文件放入原有 V2 目录（与现有 `config.toml`、`logs/history.csv` 同级），或直接运行 V3 安装包覆盖：
-
-```powershell
-# 1. 迁移旧配置键、使用 Windows DPAPI 保护明文凭据，并幂等导入 logs/history.csv -> state/river3.db
-.\river3.exe -c .\config.toml migrate
-
-# 2. 运行 7 项环境诊断与实时设备连通探测
-.\river3.exe -c .\config.toml doctor --no-notify
-.\river3.exe -c .\config.toml probe --no-notify
-
-# 3. 启动独立后台守护进程并打开原生桌面仪表盘
-.\river3.exe -c .\config.toml daemon start
-.\river3-desktop.exe --config .\config.toml
-```
-
-> 如需注册/更新开机自启计划任务与原生 Toast 身份，可执行 `powershell -ExecutionPolicy Bypass -File .\install-v3.ps1 -Install`。
+本分支工作流不自动发布。Windows 单元测试程序和安装测试另行复核。发行前需核对最终签名、文件清单、许可、安装/升级/卸载证据和安全软件复核结果，详见 [发行核对](docs/personal/RELEASE.md)。
 
 ---
 
@@ -196,9 +207,10 @@ enabled = true
 | 命令 | 说明 |
 | :--- | :--- |
 | `river3 daemon start \| stop \| status \| reload` | 启动/停止/查询后台守护进程，或热重载配置不中断采集 |
-| `river3 daemon install \| uninstall \| restart` | 通过原生 Windows COM (`ITaskService`) 管理开机自启计划任务 |
+| `river3 daemon install \| uninstall \| restart` | 通过原生 Windows COM (`ITaskService`) 管理登录自启计划任务 |
 | `river3 run [--verbose] [--dry-run]` | 前台运行监控引擎 |
 | `river3 status [--json]` / `river3 watch` | 查询主设备实时状态或订阅 Named Pipe 实时事件流 |
+| `river3 health [--json]` | 只读核对 Windows 登录任务、守护 IPC 和最近样本，不使用历史记录 |
 | `river3 ble scan` / `river3 ble read` / `river3 probe` | 扫描附近蓝牙设备、单次 BLE 读数或探测当前数据源 |
 | `river3 drill` / `river3 cancel-shutdown` | 触发低电量关机演练或紧急撤销 Windows 关机倒计时 |
 | `river3 test-notify [--channel NAME]` | 测试全部或指定通知渠道 |
@@ -208,12 +220,22 @@ enabled = true
 
 ---
 
-## 验证状态与历史版本说明
+### 自动化健康检查
 
-详细对照矩阵见 [docs/v3-parity-matrix.md](docs/v3-parity-matrix.md)。
+运行 `river3 --config .\config.toml health` 查看中文结果。加 `--json` 输出 `river3.health.v1`。Windows 默认核对 `EcoFlow-River3-Monitor` 的启用状态、登录触发器、标准启动命令和配置路径。自定义任务名用 `--task-name`。非 Windows 或明确指定 `--telemetry-only` 时，`startup` 为 `not_checked`。检查不启动守护、不修改配置、不执行关机。任务注册正常不保证下次登录成功。
 
-- **自动化验证**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、**129/129 Rust 单元与集成测试**（含核心状态机、协议解码、两阶段关机租约恢复、SQLite 索引计划与 10 万行后台分批清理并发采样延迟测试、DPAPI/通知/传输/守护进程与桌面端深/浅双主题无头渲染测试），以及 Windows CI 的 **MSRV 1.89 编译校验**、CLI 离线回放与 **Inno Setup 安装包 V2 覆盖升级 E2E 验证**（DPAPI 凭据可读、历史幂等去重、计划任务自启与迁移失败诊断可见）。
-- **实体硬件验收（Windows 11 + EcoFlow RIVER 3）**：已通过 WinRT BLE 零外网直连、EcoFlow CN App TLS 1.3 MQTT、Auto 自动降级与热重载回切、实机拔电/复电时间线、真实 `shutdown /s /t 90` 触发与磁盘租约持久化、手动撤销防复发、GUI 强杀进程隔离、单实例拦截、Web/SSE、原生独立 AUMID WinRT Toast 及 226,487 行真实 V2 历史导入验收。
-- **长期与按需验证边界**：168 小时连续长稳压测（内置 [soak_sampler.ps1](rust/tools/soak_sampler.ps1)）、实机未撤销倒计时期间复电自动 `shutdown /a` 撤防（已通过自动化集成测试）、线上 OpenAPI 密钥 / 物理 USB HID UPS / 多设备并发与 SECP160r1 常量时间标量乘后续加固；如需运行跨语言差分脚本 [diff_v2_v3.py](rust/tools/diff_v2_v3.py)，请检出 `v2.2.0` 标签目录并将其加入 `PYTHONPATH`。
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 已检查的项目正常 |
+| 10 / 11 | 找不到该配置的守护管道 / 无法读取或验证应答 |
+| 12 | 无样本、读数过期、离线或市电状态待确认 |
+| 13 | 指定 `--require-shutdown-configured` 且自动关机未启用或处于演练模式 |
+| 14 / 15 / 16 | 自启任务缺失 / 已禁用、触发器或目标失效 / 无法核实（含拒绝访问、超时） |
 
-> **历史版本归档**：原 V2 Python / PySide6 版本已归档至 [`v2.2.0`](https://github.com/HLenu/River3Monitor/releases/tag/v2.2.0) 标签及 `fix/v2.2.0-shutdown-safety` 分支。
+`state` 优先报告当前故障。请同时看 `live_state`、`startup` 和 `reason`，避免遗漏并发问题。示例：`startup=missing` 且 `live_state=healthy` 表示当前仍有新样本，下次登录可能无法自动启动。
+
+`--max-snapshot-age` 默认 45 秒，同时限制快照和样本的估算年龄。样本时间 `sample_at_ms` 从守护启动起算，只能在同一进程里比较。估算用发布时的整秒运行时长减去样本时刻，再加快照年龄，会受整秒截断和发布延迟影响。一次检查仅证明近期有读数，连续检查才可验证样本推进。
+
+## 当前验证范围
+
+本分支区分静态检查、隔离测试、当前安装版的只读验证和最终安装包验收。具体证据跟随候选构建交付。早期版本记录见 [旧版对照矩阵](docs/v3-parity-matrix.md) 和 [V2 归档](https://github.com/HLenu/River3Monitor/releases/tag/v2.2.0)。未复测部分不作效果承诺。

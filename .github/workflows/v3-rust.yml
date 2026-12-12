@@ -13,11 +13,9 @@ permissions:
 
 jobs:
   verify-windows:
-    name: Verify & Package (Windows x86_64)
+    name: Windows verification (no publication)
     runs-on: windows-latest
     timeout-minutes: 25
-    permissions:
-      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,99 +36,67 @@ jobs:
 
       - name: Run Clippy lints
         working-directory: rust
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Run workspace test suite
+      - name: Verify the desktop and daemon without running release binaries
+        working-directory: rust
+        run: cargo check --release --workspace --all-targets --locked
+
+      - name: Use Node for offline customer-tool tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Test the free companion package without publishing it
+        run: python -X utf8 -B rust/tools/test_build_free.py
+
+      - name: Test the offline report, support states and release gates
+        shell: pwsh
+        run: |
+          node --test rust/packaging/tests/toolkit.test.cjs rust/packaging/tests/desk.test.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./rust/packaging/tests/support.ps1
+          ./rust/packaging/tests/release.ps1
+          ./rust/packaging/tests/contracts.ps1
+
+      - name: Describe the Windows review hold
+        if: vars.RIVER3_WINDOWS_QA_APPROVED_SHA != github.sha
+        shell: pwsh
+        run: |
+          'Windows binary QA pending independent review of the reported 360 alert. No Windows test executable, installer, or release asset produced by this job.' >> $env:GITHUB_STEP_SUMMARY
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            throw 'Tag is on hold. Do not publish unverified binaries.'
+          }
+
+      - name: Run approved Windows QA only on the reviewed revision
+        if: vars.RIVER3_WINDOWS_QA_APPROVED_SHA == github.sha && github.event_name != 'pull_request'
         working-directory: rust
         run: cargo test --workspace --locked
 
-      - name: Build release binaries
-        working-directory: rust
-        run: cargo build --workspace --release --locked
-
-      - name: Smoke-test river3.exe CLI & replay fixtures
-        working-directory: rust
-        shell: bash
-        run: |
-          ./target/release/river3.exe selftest
-          ./target/release/river3.exe replay-frames < examples/mqtt.frames
-          ./target/release/river3.exe replay --simulate-shutdown < examples/outage.csv
-
-      - name: Ensure Inno Setup (ISCC.exe) is installed
+      - name: Exercise installer only on a clean hosted runner
+        if: vars.RIVER3_WINDOWS_QA_APPROVED_SHA == github.sha && github.event_name != 'pull_request'
+        timeout-minutes: 12
         shell: pwsh
         run: |
-          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
-          if (-not $iscc) {
-            $candidates = @(
-              (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
-              (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe")
-            )
-            $found = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
-            if (-not $found) {
-              choco install innosetup -y --no-progress
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            }
-          }
-
-      - name: Package Windows release bundle
-        shell: pwsh
-        run: |
-          $version = "3.0.1"
-          if ("${{ github.ref }}" -like "refs/tags/v*") {
-            $version = "${{ github.ref_name }}" -replace '^v', ''
-          }
-          pwsh -File rust/packaging/build-release.ps1 -SkipBuild -Version $version
-
-      - name: Verify V2->V3 Setup overwrite-upgrade E2E
-        timeout-minutes: 5
-        shell: pwsh
-        run: |
-          $version = "3.0.1"
-          if ("${{ github.ref }}" -like "refs/tags/v*") {
-            $version = "${{ github.ref_name }}" -replace '^v', ''
-          }
-          pwsh -File rust/packaging/test-installer-upgrade.ps1 -SetupExe "dist/River3Monitor-$version-setup.exe"
-
-      - name: Upload Windows release artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: river3-v3-windows-x86_64
-          if-no-files-found: error
-          path: |
-            dist/river3-v3-windows-x86_64.zip
-            dist/River3Monitor-*-setup.exe
-            dist/SHA256SUMS.txt
-            rust/target/release/river3d.exe
-            rust/target/release/river3-desktop.exe
-            rust/target/release/river3.exe
-
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $tag = "${{ github.ref_name }}"
-          $version = $tag -replace '^v', ''
-          $setup = "dist/River3Monitor-$version-setup.exe"
-          $zip = "dist/river3-v3-windows-x86_64.zip"
-          $sums = "dist/SHA256SUMS.txt"
-          foreach ($f in @($setup, $zip, $sums)) {
-            if (-not (Test-Path -LiteralPath $f)) {
-              throw "Missing required release asset: $f"
-            }
-          }
-          $prevEap = $ErrorActionPreference
-          $ErrorActionPreference = 'Continue'
-          gh release view $tag --json tagName *> $null
-          $exists = ($LASTEXITCODE -eq 0)
-          $ErrorActionPreference = $prevEap
-          if ($exists) {
-            gh release upload $tag $setup $zip $sums --clobber
-          } else {
-            gh release create $tag $setup $zip $sums --title "River3Monitor $tag" --generate-notes
-          }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $manifest = Get-Content -LiteralPath rust/Cargo.toml -Raw
+          if ($manifest -cnotmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+(?:-rc\.\d+)?)"') { throw 'No version' }
+          $version = $Matches[1]
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") { throw 'Tag mismatch' }
+          ./rust/packaging/build-release.ps1 -Version $version
+          $sourceCli = (Get-FileHash -LiteralPath 'rust/target/release/river3.exe').Hash
+          $staged = 'dist/River3Monitor-v3/river3.exe'
+          python -B -X utf8 rust/packaging/tests/setup_cli.py --binary $staged --sha256 $sourceCli
+          if ($LASTEXITCODE -ne 0) { throw 'Personal setup preflight regression' }
+          python -B -X utf8 rust/packaging/tests/migrate_cli.py --binary $staged --sha256 $sourceCli
+          if ($LASTEXITCODE -ne 0) { throw 'Personal upgrade regression' }
+          ./rust/target/release/river3.exe selftest
+          if ($LASTEXITCODE -ne 0) { throw 'Self-test failed' }
+          ./rust/packaging/test-installer-upgrade.ps1 -DisposableVm -SetupExe "dist/River3Monitor-$version-setup.exe"
+          'QA results only. Sign and verify final bytes with Test-PersonalRelease.ps1 outside this build job. No automatic publication.' >> $env:GITHUB_STEP_SUMMARY
 
   verify-linux-core:
     name: Verify Domain & Protocol Portability (Linux)

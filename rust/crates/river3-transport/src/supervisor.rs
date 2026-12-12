@@ -1,5 +1,6 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -86,14 +87,20 @@ enum Primary {
 }
 
 impl Primary {
-    async fn start(cfg: &Config, source: Source, origin: Instant) -> Result<Self, TransportError> {
+    async fn start(
+        cfg: &Config,
+        source: Source,
+        origin: Instant,
+        base_dir: &Path,
+    ) -> Result<Self, TransportError> {
         let timeout = Duration::from_secs(cfg.monitor.http_timeout);
         match source {
-            Source::Ble => Ok(Self::Ble(BleSource::start(
+            Source::Ble => Ok(Self::Ble(BleSource::start_with_cache_dir(
                 &cfg.ble,
                 &cfg.ecoflow,
                 timeout,
                 origin,
+                base_dir,
             )?)),
             Source::App => Ok(Self::App(
                 AppMqttSource::start(&cfg.ecoflow, timeout, origin).await?,
@@ -206,6 +213,7 @@ impl Drop for Fallback {
 
 pub struct SourceSupervisor {
     cfg: Config,
+    base_dir: PathBuf,
     origin: Instant,
     primary: Option<Primary>,
     source: Source,
@@ -218,16 +226,27 @@ pub struct SourceSupervisor {
 
 impl SourceSupervisor {
     pub async fn start(cfg: &Config, origin: Instant) -> Result<Self, TransportError> {
+        Self::start_in(cfg, origin, Path::new(".")).await
+    }
+
+    /// A login task and a desktop launch may have different working directories.
+    /// Keep the BLE identity cache relative to the loaded configuration on reload too.
+    pub async fn start_in(
+        cfg: &Config,
+        origin: Instant,
+        base_dir: &Path,
+    ) -> Result<Self, TransportError> {
         let source = resolve_source(cfg)?;
         let heartbeat = if cfg.heartbeat.enabled || source == Source::Heartbeat {
             Some(bind_heartbeat(&cfg.heartbeat, origin).await?)
         } else {
             None
         };
-        let primary = Primary::start(cfg, source, origin).await?;
+        let primary = Primary::start(cfg, source, origin, base_dir).await?;
         let extras = Self::start_extras(cfg, origin);
         Ok(Self {
             cfg: cfg.clone(),
+            base_dir: base_dir.to_owned(),
             origin,
             primary: Some(primary),
             source,
@@ -322,7 +341,7 @@ impl SourceSupervisor {
             } else {
                 None
             };
-            let primary = match Primary::start(new_cfg, source, self.origin).await {
+            let primary = match Primary::start(new_cfg, source, self.origin, &self.base_dir).await {
                 Ok(primary) => primary,
                 Err(error) => {
                     if let Some(listener) = replacement {

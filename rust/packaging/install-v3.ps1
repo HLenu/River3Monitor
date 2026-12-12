@@ -1,138 +1,63 @@
-<#
+﻿<#
 .SYNOPSIS
-    River3Monitor V3 Windows Task Scheduler & Migration Helper (zero Python required).
+    Windows maintenance for a single installed River3Monitor folder.
 .DESCRIPTION
-    Replaces V2 install_task.ps1 by delegating directly to river3.exe.
-    Examples:
-        powershell -ExecutionPolicy Bypass -File .\install-v3.ps1 -Install
-        powershell -ExecutionPolicy Bypass -File .\install-v3.ps1 -Migrate -Install
-        powershell -ExecutionPolicy Bypass -File .\install-v3.ps1 -Status
-        powershell -ExecutionPolicy Bypass -File .\install-v3.ps1 -Restart
-        powershell -ExecutionPolicy Bypass -File .\install-v3.ps1 -Uninstall
+    By default read one monitor snapshot and the exact logon registration.
+    No configuration is created unless -Install is explicitly requested.
+    .\install-v3.ps1 -Health -ObserveSeconds 35
+    .\install-v3.ps1 -Status
+    .\install-v3.ps1 -Migrate -Install
 #>
-
 [CmdletBinding()]
 param(
-    [switch]$Install,
-    [switch]$Uninstall,
-    [switch]$Status,
-    [switch]$Restart,
-    [switch]$Migrate,
-    [string]$ConfigPath = "",
-    [string]$TaskName = "EcoFlow-River3-Monitor"
+    [switch]$Install, [switch]$Uninstall, [switch]$Status, [switch]$Health,
+    [switch]$Restart, [switch]$Migrate,
+    [string]$ConfigPath = (Join-Path $PSScriptRoot 'config.toml'),
+    [string]$TaskName = 'EcoFlow-River3-Monitor',
+    [ValidateRange(0,180)][int]$ObserveSeconds = 0,
+    [ValidateRange(1,3600)][int]$PollSeconds = 10
 )
-
-$ErrorActionPreference = "Stop"
-
-function Resolve-River3Exe {
-    $candidates = @(
-        (Join-Path $PSScriptRoot "river3.exe"),
-        (Join-Path (Join-Path (Join-Path (Split-Path -Parent $PSScriptRoot) "target") "release") "river3.exe"),
-        (Join-Path (Join-Path (Join-Path (Split-Path -Parent $PSScriptRoot) "target") "debug") "river3.exe")
-    )
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate) {
-            return (Resolve-Path -LiteralPath $candidate).Path
-        }
-    }
-    $onPath = Get-Command "river3.exe" -ErrorAction SilentlyContinue
-    if ($onPath) {
-        return $onPath.Source
-    }
-    throw "Cannot locate river3.exe next to install-v3.ps1, in rust/target/release, or on PATH."
+$ErrorActionPreference = 'Stop'
+$actions=@($Install,$Uninstall,$Status,$Health,$Restart | Where-Object { $_ })
+if ($actions.Count -gt 1 -or ($Migrate -and $actions.Count -gt 0 -and -not $Install)) {
+    throw 'Choose one action. Only -Install may be combined with -Migrate.'
 }
-
-function Resolve-ConfigFile([string]$ExplicitPath) {
-    if ($ExplicitPath -and $ExplicitPath.Trim().Length -gt 0) {
-        return [System.IO.Path]::GetFullPath($ExplicitPath)
-    }
-    $localCfg = Join-Path $PSScriptRoot "config.toml"
-    if (Test-Path -LiteralPath $localCfg) {
-        return $localCfg
-    }
-    $cwdCfg = Join-Path (Get-Location).Path "config.toml"
-    if (Test-Path -LiteralPath $cwdCfg) {
-        return $cwdCfg
-    }
-    return $localCfg
+if (-not $TaskName.Trim()) { throw 'A task name is required.' }
+$resolvedConfig = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ConfigPath)
+if ($Health -or ($actions.Count -eq 0 -and -not $Migrate)) {
+    & (Join-Path $PSScriptRoot 'Get-River3Support.ps1') -ConfigPath $resolvedConfig -TaskName $TaskName -ObserveSeconds $ObserveSeconds -PollSeconds $PollSeconds -Json
+    return
 }
-
-function Ensure-ConfigExists([string]$CfgPath) {
-    if (Test-Path -LiteralPath $CfgPath) {
+$river3 = Join-Path $PSScriptRoot 'river3.exe'
+if (-not (Test-Path -LiteralPath $river3 -PathType Leaf)) { throw 'Missing river3.exe in this installation.' }
+function Invoke-River3Cli([string[]]$Arguments) {
+    & $river3 --config $resolvedConfig @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "Command failed with exit code $LASTEXITCODE. Inspect local diagnostics." }
+}
+if ($Status) { Invoke-River3Cli @('daemon','status'); return }
+if ($Uninstall) { Invoke-River3Cli @('daemon','uninstall','--if-owned','--task-name',$TaskName); return }
+if ($Restart) {
+    $report = & (Join-Path $PSScriptRoot 'Get-River3Support.ps1') -ConfigPath $resolvedConfig -TaskName $TaskName -ObserveSeconds 0 -Json | ConvertFrom-Json
+    if ($report.startup -ne 'enabled') { throw 'Task not verified. Nothing was restarted.' }
+    Invoke-River3Cli @('setup-check')
+    Invoke-River3Cli @('daemon','restart','--task-name',$TaskName)
+    return
+}
+if ($Migrate) {
+    if (-not (Test-Path -LiteralPath $resolvedConfig -PathType Leaf)) { throw 'No configuration to migrate.' }
+    Invoke-River3Cli @('migrate')
+}
+if ($Install) {
+    if (-not (Test-Path -LiteralPath $resolvedConfig)) {
+        [IO.File]::Copy((Join-Path $PSScriptRoot 'config.example.toml'),$resolvedConfig,$false)
+        Write-Host '已创建初始配置。请先在桌面端连接设备，收到三次新采样后再启用登录自启。未注册任务，未启动后台。'
         return
     }
-    $cfgDir = Split-Path -Parent $CfgPath
-    $exampleCandidates = @(
-        (Join-Path $cfgDir "config.example.toml"),
-        (Join-Path $PSScriptRoot "config.example.toml"),
-        (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "config.example.toml")
-    )
-    foreach ($example in $exampleCandidates) {
-        if (Test-Path -LiteralPath $example) {
-            if (-not (Test-Path -LiteralPath $cfgDir)) {
-                New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null
-            }
-            Copy-Item -LiteralPath $example -Destination $CfgPath -Force
-            Write-Host "Created starter config from example: $CfgPath" -ForegroundColor Yellow
-            Write-Host "Edit $CfgPath to enter EcoFlow credentials and notification channels." -ForegroundColor Yellow
-            return
-        }
-    }
-    throw "Configuration file not found: $CfgPath"
-}
-
-function Invoke-River3([string]$ExePath, [string[]]$CliArgs) {
-    & $ExePath @CliArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "river3.exe $($CliArgs -join ' ') failed with exit code $LASTEXITCODE"
-    }
-}
-
-$actionCount = 0
-if ($Install) { $actionCount++ }
-if ($Uninstall) { $actionCount++ }
-if ($Status) { $actionCount++ }
-if ($Restart) { $actionCount++ }
-
-if ($actionCount -gt 1) {
-    throw "Specify at most one of -Install, -Uninstall, -Status, or -Restart."
-}
-
-if ($actionCount -eq 0 -and -not $Migrate) {
-    $Install = $true
-}
-
-$river3 = Resolve-River3Exe
-$resolvedConfig = Resolve-ConfigFile $ConfigPath
-
-if ($Uninstall) {
-    Invoke-River3 $river3 @("--config", $resolvedConfig, "daemon", "uninstall", "--task-name", $TaskName)
-    exit 0
-}
-
-if ($Status) {
-    Invoke-River3 $river3 @("--config", $resolvedConfig, "daemon", "status")
-    exit 0
-}
-
-if ($Restart) {
-    Invoke-River3 $river3 @("--config", $resolvedConfig, "daemon", "restart", "--task-name", $TaskName)
-    exit 0
-}
-
-if ($Migrate) {
-    if (-not (Test-Path -LiteralPath $resolvedConfig)) {
-        throw "Cannot migrate missing config file: $resolvedConfig"
-    }
-    Write-Host "Migrating V2 configuration and CSV history..." -ForegroundColor Cyan
-    Invoke-River3 $river3 @("--config", $resolvedConfig, "migrate")
-}
-
-if ($Install) {
-    Ensure-ConfigExists $resolvedConfig
-    $aumidKey = "HKCU:\Software\Classes\AppUserModelId\睿3 供电监控"
-    New-Item -Path $aumidKey -Force | Out-Null
-    New-ItemProperty -Path $aumidKey -Name "DisplayName" -Value "睿3 供电监控" -PropertyType String -Force | Out-Null
-    Write-Host "Registering scheduled task [$TaskName] using $river3..." -ForegroundColor Cyan
-    Invoke-River3 $river3 @("--config", $resolvedConfig, "daemon", "install", "--task-name", $TaskName)
+    Invoke-River3Cli @('setup-check')
+    Invoke-River3Cli @('daemon','install','--register-only','--task-name',$TaskName)
+    $key='HKCU:\Software\Classes\AppUserModelId\睿3 供电监控'
+    New-Item -Path $key -Force | Out-Null
+    New-ItemProperty -Path $key -Name 'DisplayName' -Value '睿3 供电监控' -PropertyType String -Force | Out-Null
+    Invoke-River3Cli @('daemon','start')
+    Write-Host '后台已响应。请打开系统诊断，确认连续 3 次新采样和登录自启状态。'
 }

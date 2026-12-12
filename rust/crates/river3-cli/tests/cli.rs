@@ -38,11 +38,52 @@ fn success(output: &Output) -> String {
 }
 
 #[test]
+fn setup_preflight_is_read_only_and_does_not_echo_config() {
+    let dir = std::env::temp_dir().join(format!("river3-preflight-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("setup.toml");
+    for (body, code) in [
+        ("", 20),
+        ("[broken", 21),
+        ("[ecoflow]\nsource='local'", 0),
+        ("[ecoflow]\nsource='app'", 20),
+        ("[ecoflow]\nsource='ble'", 20),
+        ("[ecoflow]\nsource='public'", 20),
+        ("[ecoflow]\nsource='ble'\ndevice_sn='unit123'\n[ble]\naddress='test'\nuser_id='auto'", 20),
+        ("[ecoflow]\nsource='ble'\ndevice_sn='unit123'\n[ble]\naddress='test'\nuser_id='unit123'", 0),
+        ("[safety]\nauto_shutdown=true", 22),
+        (
+            "[ecoflow]\nsource='local'\napp_email='private@example.invalid'",
+            0,
+        ),
+    ] {
+        std::fs::write(&path, body).unwrap();
+        let out = invoke(&["--config", path.to_str().unwrap(), "setup-check"], None);
+        assert_eq!(out.status.code(), Some(code));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("private@example.invalid"));
+        assert!(out.stderr.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn parses_all_command_paths_and_flags() {
     let cases: &[(&[&str], &str)] = &[
         (
             &["run", "-v", "--stdout-status", "--dry-run", "--no-ipc"],
             "river3 run",
+        ),
+        (&["setup-check"], "river3 setup-check"),
+        (
+            &["daemon", "install", "--register-only"],
+            "river3 daemon install",
+        ),
+        (
+            &["daemon", "uninstall", "--if-owned"],
+            "river3 daemon uninstall",
         ),
         (&["daemon", "start"], "river3 daemon start"),
         (&["daemon", "stop"], "river3 daemon stop"),
@@ -60,6 +101,7 @@ fn parses_all_command_paths_and_flags() {
             "river3 daemon restart",
         ),
         (&["status", "--json"], "river3 status"),
+        (&["health", "--json"], "river3 health"),
         (&["watch"], "river3 watch"),
         (&["probe", "--ble", "--no-notify"], "river3 probe"),
         (
@@ -299,7 +341,11 @@ history_file = "logs/history.csv"
     // Syntax error in TOML also gets recorded in log_file before load_config bails
     let broken_toml = dir.join("broken.toml");
     let broken_log = dir.join("logs/broken_fail.log");
-    std::fs::write(&broken_toml, "[ecoflow\nnot valid toml").unwrap();
+    std::fs::write(
+        &broken_toml,
+        "[ecoflow]\napp_password = {PRIVATE_FIXTURE_MARKER",
+    )
+    .unwrap();
     let broken_s = broken_toml.to_string_lossy().into_owned();
     let broken_log_s = broken_log.to_string_lossy().into_owned();
     let out_broken = invoke(
@@ -316,6 +362,120 @@ history_file = "logs/history.csv"
     let broken_log_text = std::fs::read_to_string(&broken_log).unwrap();
     assert!(broken_log_text.contains("status=FAILED"));
     assert!(broken_log_text.contains("error:"));
+    assert!(broken_log_text.contains("R3-I40"));
+    assert!(!broken_log_text.contains("PRIVATE_FIXTURE_MARKER"));
+    assert!(!String::from_utf8_lossy(&out_broken.stderr).contains("PRIVATE_FIXTURE_MARKER"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn health_unreachable_is_machine_readable_and_does_not_create_config() {
+    let path = std::env::temp_dir().join(format!(
+        "river3-health-absent-{}-{}.toml",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    let output = invoke(
+        &["--config", path.to_str().unwrap(), "health", "--json"],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(10));
+    assert!(output.stderr.is_empty());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["schema"], "river3.health.v1");
+    assert_eq!(value["state"], "ipc_unavailable");
+    assert_eq!(value["exit_code"], 10);
+    assert!(value["daemon_pid"].is_null());
+    assert!(!path.exists());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn health_cli_reads_only_get_status_from_a_fixture_pipe() {
+    use river3_ipc::{
+        decode_ndjson, encode_ndjson, pipe_name_for_config, DaemonStatus, IpcPayload, IpcRequest,
+        RpcEnvelope, RpcReply,
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::windows::named_pipe::ServerOptions,
+        time::{timeout, Duration},
+    };
+    let path = std::env::temp_dir().join(format!(
+        "river3-health-fixture-{}-{}.toml",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    for (fresh, require, old, expected_code, expected_state) in [
+        (true, false, false, 0, "healthy"),
+        (false, false, false, 12, "telemetry_unhealthy"),
+        (true, false, true, 12, "telemetry_unhealthy"),
+        (true, true, false, 13, "shutdown_not_configured"),
+    ] {
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(pipe_name_for_config(&path))
+            .unwrap();
+        let config_path = path.display().to_string();
+        let responder = tokio::spawn(async move {
+            server.connect().await.unwrap();
+            let mut connection = BufReader::new(server);
+            let mut line = String::new();
+            connection.read_line(&mut line).await.unwrap();
+            let request: RpcEnvelope = decode_ndjson(&line).unwrap();
+            assert!(matches!(request.request, IpcRequest::GetStatus));
+            let mut status: DaemonStatus =
+                serde_json::from_str(include_str!("fixtures/health-status.json")).unwrap();
+            status.primary.ts_epoch = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+            status.config_path = config_path;
+            status.primary.fresh = fresh;
+            if old {
+                status.uptime_secs += 60;
+            }
+            let reply =
+                encode_ndjson(&RpcReply::ok(request.id, IpcPayload::Status(status))).unwrap();
+            connection
+                .get_mut()
+                .write_all(reply.as_bytes())
+                .await
+                .unwrap();
+            // Keep the pipe open until the CLI reads the response and closes its handle.
+            line.clear();
+            match connection.read_line(&mut line).await {
+                Ok(0) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+                other => panic!("unexpected data after response: {other:?}"),
+            }
+        });
+        let path = path.clone();
+        let client = tokio::task::spawn_blocking(move || {
+            let mut args = vec![
+                "--config",
+                path.to_str().unwrap(),
+                "health",
+                "--json",
+                "--telemetry-only",
+            ];
+            if require {
+                args.push("--require-shutdown-configured");
+            }
+            invoke(&args, None)
+        });
+        let output = timeout(Duration::from_secs(8), client)
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(2), responder)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected_code));
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["state"], expected_state);
+        assert_eq!(value["startup"], "not_checked");
+        if old {
+            assert_eq!(value["reason"], "sample_stale");
+        }
+    }
 }

@@ -7,18 +7,39 @@
       1. Same-user Windows DPAPI credentials remain readable and intact after V2 -> V3 migration.
       2. Legacy V2 history.csv rows are imported exactly once and re-running Setup produces 0 duplicates.
       3. Windows Task Scheduler autostart task and river3d daemon start/IPC status work cleanly.
-      4. Migration failures (e.g. corrupt DPAPI secret) produce visible, actionable diagnostics in
-         both logs\migrate.log and Inno Setup's install log instead of failing silently.
+      4. An invalid account stops before replacement. A post-copy database error stops
+         before task registration and leaves a redacted local diagnostic.
 #>
 
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [string]$SetupExe
+    [string]$SetupExe,
+    [switch]$DisposableVm
 )
 
 $ErrorActionPreference = "Stop"
 
+if (-not $DisposableVm) { throw 'This suite is for a disposable Windows VM only.' }
+if (Get-Process -Name river3d,river3-desktop,River3Monitor -ErrorAction SilentlyContinue) {
+    throw 'Existing monitor found. Do not run setup tests on this computer.'
+}
+function Test-River3FixtureTask {
+    $scheduler=New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $folder=$scheduler.GetFolder('\')
+    try { $null=$folder.GetTask('EcoFlow-River3-Monitor'); return $true }
+    catch {
+        if ($_.Exception.GetBaseException().HResult -in @(-2147024894,-2147024893)) { return $false }
+        throw
+    }
+}
+if (Test-River3FixtureTask) { throw 'Existing scheduled task found. Aborting.' }
+foreach ($hive in @('HKCU:','HKLM:')) {
+    if (Test-Path -LiteralPath (Join-Path $hive 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F3B1C2E-5A4D-4E77-9C3A-1E0F9A2B4C7D}_is1')) {
+        throw 'Existing installation found. Aborting.'
+    }
+}
 $SetupPath = (Resolve-Path -LiteralPath $SetupExe).Path
 Add-Type -AssemblyName System.Security
 
@@ -61,18 +82,18 @@ function Dump-Diagnostics([string]$TargetDir, [string]$LogFile) {
         Format-Table -AutoSize -Wrap | Out-String | Write-Host
 }
 
-function Invoke-Installer([string]$TargetDir, [string]$TasksArg, [string]$LogFile) {
+function Invoke-Installer([string]$TargetDir, [string]$TasksArg, [string]$LogFile, [int]$ExpectedExit = 0) {
     $args = @(
         "/VERYSILENT",
         "/SUPPRESSMSGBOXES",
         "/NORESTART",
         "/CURRENTUSER",
-        "/DIR=$TargetDir",
+        ('/DIR="' + $TargetDir + '"'),
         "/TASKS=$TasksArg",
-        "/LOG=$LogFile"
+        ('/LOG="' + $LogFile + '"')
     )
     Write-Host "Running Setup: $SetupPath $($args -join ' ')" -ForegroundColor Cyan
-    $proc = Start-Process -FilePath $SetupPath -ArgumentList $args -PassThru
+    $proc = Start-Process -FilePath $SetupPath -ArgumentList $args -WindowStyle Hidden -PassThru
     $exited = $proc.WaitForExit(90000)
     if (-not $exited) {
         Write-Host "Setup timed out after 90s (PID $($proc.Id))!" -ForegroundColor Red
@@ -81,27 +102,66 @@ function Invoke-Installer([string]$TargetDir, [string]$TasksArg, [string]$LogFil
         throw "Setup timed out after 90s"
     }
     $proc.Refresh()
-    if ($proc.ExitCode -ne 0) {
+    if ($proc.ExitCode -ne $ExpectedExit) {
         Dump-Diagnostics -TargetDir $TargetDir -LogFile $LogFile
         throw "Setup exited with code $($proc.ExitCode)"
     }
 }
 
-function Cleanup-InstallDir([string]$TargetDir) {
+function Assert-FixtureDir([string]$TargetDir) {
+    $base=[IO.Path]::GetFullPath($tempBase).TrimEnd('\')
+    $path=(Resolve-Path -LiteralPath $TargetDir).Path.TrimEnd('\')
+    $root=(Resolve-Path -LiteralPath $workRoot).Path.TrimEnd('\')
+    if ((Split-Path -Parent $root) -ne $base -or
+        (Split-Path -Leaf $root) -cne ('river3-setup-e2e-'+$nonce) -or
+        ($path -ne $root -and $path -notin @($v2Dir,$failDir,$cleanDir)) -or
+        ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Refusing to operate outside this VM fixture.'
+    }
+}
+
+function Cleanup-InstallDir([string]$TargetDir, [switch]$VerifyPreserved) {
+    if (-not (Test-Path -LiteralPath $TargetDir)) { return }
+    Assert-FixtureDir $TargetDir
     $cli = Join-Path $TargetDir "river3.exe"
     $cfg = Join-Path $TargetDir "config.toml"
     if (Test-Path -LiteralPath $cli) {
         & $cli --config $cfg daemon stop *> $null
-        & $cli --config $cfg daemon uninstall *> $null
+        Start-Sleep -Milliseconds 750
     }
     $unins = Join-Path $TargetDir "unins000.exe"
+    if ($VerifyPreserved) {
+        Assert-True (Test-Path -LiteralPath $unins -PathType Leaf) 'Missing uninstaller'
+        $sentinel = Join-Path $TargetDir 'state\qa-retain.txt'
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $sentinel))
+        Write-Utf8NoBom $sentinel ('owned-by-fixture-'+$nonce)
+        $protectedFiles = @($cfg,$sentinel)
+        if ($TargetDir -eq $v2Dir) { $protectedFiles += Join-Path $TargetDir 'logs\history.csv' }
+        $snapshots = @{}
+        foreach ($file in $protectedFiles) { $snapshots[$file] = (Get-FileHash -LiteralPath $file).Hash }
+    }
     if (Test-Path -LiteralPath $unins) {
-        $p = Start-Process -FilePath $unins -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
+        $p = Start-Process -FilePath $unins -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -WindowStyle Hidden -Wait -PassThru
+        Assert-True ($p.ExitCode -eq 0) 'Uninstaller failed'
         Write-Host "Uninstaller exited with code $($p.ExitCode) for $TargetDir" -ForegroundColor DarkGray
     }
     Start-Sleep -Milliseconds 500
+    if ($VerifyPreserved) {
+        foreach ($file in $protectedFiles) {
+            Assert-True (Test-Path -LiteralPath $file -PathType Leaf) 'User data was removed by uninstall'
+            Assert-True ((Get-FileHash -LiteralPath $file).Hash -eq $snapshots[$file]) 'User data changed during uninstall'
+        }
+        if ($TargetDir -eq $v2Dir) {
+            Assert-True (Test-Path -LiteralPath (Join-Path $TargetDir 'state\river3.db') -PathType Leaf) 'History database removed'
+        }
+        foreach ($app in @('river3.exe','river3d.exe','river3-desktop.exe')) {
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $TargetDir $app))) 'Application still installed'
+        }
+        Assert-True (-not (Test-River3FixtureTask)) 'Unexpected startup registration after uninstall'
+    }
     if (Test-Path -LiteralPath $TargetDir) {
-        Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction SilentlyContinue
+        Assert-FixtureDir $TargetDir
+        Remove-Item -LiteralPath $TargetDir -Recurse -Force
     }
 }
 
@@ -110,11 +170,25 @@ $tempBase = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Temp" } else {
 $workRoot = Join-Path $tempBase "river3-setup-e2e-$nonce"
 $v2Dir = Join-Path $workRoot "v2-upgrade"
 $failDir = Join-Path $workRoot "migrate-failure"
+$cleanDir = Join-Path $workRoot "first run"
 $logsDir = Join-Path $workRoot "setup-logs"
 New-Item -ItemType Directory -Path $v2Dir, (Join-Path $v2Dir "logs"), $failDir, (Join-Path $failDir "logs"), $logsDir -Force | Out-Null
 
 try {
     # =========================================================================
+    # Clean install must not start a daemon, even if the installer task was supplied.
+    $cleanLog = Join-Path $logsDir 'clean.log'
+    Invoke-Installer -TargetDir $cleanDir -TasksArg 'autostart' -LogFile $cleanLog
+    $firstExe=Join-Path $cleanDir 'river3.exe'
+    $firstCfg=Join-Path $cleanDir 'config.toml'
+    Assert-True (Test-Path (Join-Path $cleanDir 'River3-Toolkit.html')) 'Offline toolkit absent'
+    Assert-True (Test-Path (Join-Path $cleanDir 'Get-River3Support.ps1')) 'Read-only support absent'
+    & $firstExe --config $firstCfg setup-check
+    Assert-True ($LASTEXITCODE -eq 20) 'Expected unconfigured first run'
+    Assert-True (-not (Test-River3FixtureTask)) 'No automatic registration for a blank source'
+    Assert-True (-not (Get-Process -Name river3d -ErrorAction SilentlyContinue)) 'Unexpected first-run process'
+    Cleanup-InstallDir -TargetDir $cleanDir -VerifyPreserved
+
     # Scenario 1: V2 -> V3 Overwrite Upgrade (DPAPI + CSV Idempotency + Autostart)
     # =========================================================================
     Write-Host "=== Scenario 1: V2 -> V3 Overwrite Upgrade ===" -ForegroundColor Green
@@ -169,7 +243,12 @@ dry_run = true
         "$($nowEpoch - 120),2026-12-09 10:03:00,RIVER3-V2-UPGRADE,ble,1,95.0,125,135,108,32",
         "$($nowEpoch - 60),2026-12-09 10:04:00,RIVER3-V2-UPGRADE,ble,1,97.0,118,125,115,31"
     )
-    Write-Utf8NoBom (Join-Path $v2Dir "logs\history.csv") (($csvLines -join "`n") + "`n")
+    # Real V2 exports may contain gaps before otherwise complete timestamps.
+    $csvLines[2] = ([string][char]0 * 96) + $csvLines[2]
+    $csvLines[4] = ([string][char]0 * 95) + $csvLines[4]
+    $legacyCsv = Join-Path $v2Dir "logs\history.csv"
+    Write-Utf8NoBom $legacyCsv (($csvLines -join "`n") + "`n")
+    $legacyCsvHash = (Get-FileHash -LiteralPath $legacyCsv).Hash
 
     $setupLog1 = Join-Path $logsDir "upgrade-pass1.log"
     Invoke-Installer -TargetDir $v2Dir -TasksArg "autostart" -LogFile $setupLog1
@@ -189,6 +268,10 @@ dry_run = true
     Assert-True ($migrateText1 -match "status=OK") "Pass 1 migrate.log missing status=OK"
     Assert-True ($migrateText1 -match "History rows imported\s+5") "Expected 5 imported V2 CSV rows"
 
+    Assert-True ($migrateText1 -match 'Padded V2 timestamps\s+2') 'Expected two recoverable V2 timestamps'
+    Assert-True ((Get-FileHash -LiteralPath $legacyCsv).Hash -eq $legacyCsvHash) 'Original V2 data rewritten'
+    Assert-True ((Get-Content -LiteralPath $setupLog1 -Raw).Contains('MIGRATION PREFLIGHT OK')) 'Preflight did not run'
+
     # 1a. Verify same-user Windows DPAPI credentials remain readable and preserved
     $cfgAfter = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8
     Assert-True ($cfgAfter -match 'app_password\s*=\s*"dpapi:') "app_password must remain DPAPI-encrypted on disk"
@@ -205,9 +288,9 @@ dry_run = true
     Assert-True ($doctor.failed -eq 0) "doctor reported failures: $doctorJsonRaw"
     Assert-True ($cfgCheck.status -eq "OK") "doctor config check failed: $($cfgCheck | ConvertTo-Json -Compress)"
     Assert-True ($storageCheck.status -eq "OK") "doctor storage check failed: $($storageCheck | ConvertTo-Json -Compress)"
-    Assert-True ($autostartCheck.detail -match "Ready|正在运行|Running") "doctor autostart task not registered/ready: $($autostartCheck | ConvertTo-Json -Compress)"
+    Assert-True ($autostartCheck.status -eq "OK") "doctor autostart task not registered/ready: $($autostartCheck | ConvertTo-Json -Compress)"
     $instanceCheck = $doctor.checks | Where-Object { $_.name -eq "instance" }
-    Assert-True ($instanceCheck.status -eq "OK" -and $instanceCheck.detail.Contains("运行中")) "doctor instance check expected running daemon: $($instanceCheck | ConvertTo-Json -Compress)"
+    Assert-True ($instanceCheck.status -eq "OK") "doctor instance check expected running daemon: $($instanceCheck | ConvertTo-Json -Compress)"
 
     # Decrypt a temporary copy via river3 encrypt-config --decrypt to prove exact plaintext fidelity
     $decryptCopy = Join-Path $workRoot "config-decrypt-check.toml"
@@ -234,6 +317,10 @@ dry_run = true
     $hist1 = ((& $cliExe --config $cfgPath history --hours 0 --json) -join "`n") | ConvertFrom-Json
     Assert-True ($hist1.rows -eq 5) "Expected 5 history rows after Pass 1, got $($hist1.rows)"
 
+    # This installer never kills same-named processes. Close this fixture explicitly.
+    & $cliExe --config $cfgPath daemon stop
+    Assert-True ($LASTEXITCODE -eq 0) 'Fixture stop failed'
+    Start-Sleep -Milliseconds 900
     $setupLog2 = Join-Path $logsDir "upgrade-pass2.log"
     Invoke-Installer -TargetDir $v2Dir -TasksArg "autostart" -LogFile $setupLog2
 
@@ -245,8 +332,10 @@ dry_run = true
     $hist2 = ((& $cliExe --config $cfgPath history --hours 0 --json) -join "`n") | ConvertFrom-Json
     Assert-True ($hist2.rows -eq 5) "Expected exactly 5 history rows after idempotent re-upgrade, got $($hist2.rows)"
 
+    Assert-True ((Get-FileHash -LiteralPath $legacyCsv).Hash -eq $legacyCsvHash) 'V2 CSV changed on retry'
+
     # Clean up Scenario 1 before Scenario 2 so registry/task state starts clean
-    Cleanup-InstallDir -TargetDir $v2Dir
+    Cleanup-InstallDir -TargetDir $v2Dir -VerifyPreserved
     schtasks.exe /Query /TN "EcoFlow-River3-Monitor" *> $null
     Assert-True ($LASTEXITCODE -ne 0) "Expected scheduled task to be removed after cleanup"
 
@@ -268,25 +357,47 @@ enabled = false
 "@
     Write-Utf8NoBom (Join-Path $failDir "config.toml") $badConfig
 
-    $setupLogFail = Join-Path $logsDir "upgrade-fail-case.log"
-    Invoke-Installer -TargetDir $failDir -TasksArg "" -LogFile $setupLogFail
-
+    $setupLogFail = Join-Path $logsDir "upgrade-precheck.log"
+    $failConfig = Join-Path $failDir 'config.toml'
+    $failHash = (Get-FileHash -LiteralPath $failConfig).Hash
     $failMigrateLog = Join-Path $failDir "logs\migrate.log"
-    Assert-True (Test-Path -LiteralPath $failMigrateLog) "Expected failure migrate.log at $failMigrateLog"
-    $failMigrateText = Get-Content -LiteralPath $failMigrateLog -Raw -Encoding UTF8
-    Write-Host "Failure scenario migrate.log:`n$failMigrateText"
-    Assert-True ($failMigrateText -match "status=FAILED") "Expected status=FAILED in migrate.log"
-    Assert-True ($failMigrateText.Contains("ecoflow.app_password")) "Expected failing secret key ecoflow.app_password in migrate.log"
-
+    Invoke-Installer -TargetDir $failDir -TasksArg "autostart" -LogFile $setupLogFail -ExpectedExit 7
+    Assert-True (-not (Test-River3FixtureTask)) 'No registration after preflight failure'
+    Assert-True (-not (Get-Process -Name river3d -ErrorAction SilentlyContinue)) 'No daemon after preflight failure'
+    Assert-True (-not (Test-Path -LiteralPath $failMigrateLog)) 'Preflight must not create a migration log'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $failDir 'river3.exe'))) 'Unexpected file replacement'
+    Assert-True ((Get-FileHash -LiteralPath $failConfig).Hash -eq $failHash) 'Config changed during preflight'
     $setupLogFailText = Get-Content -LiteralPath $setupLogFail -Raw
-    Assert-True ($setupLogFailText.Contains("MIGRATION FAILED")) "Expected MIGRATION FAILED recorded in Inno Setup log"
-    Assert-True ($setupLogFailText.Contains("ecoflow.app_password")) "Expected concrete failure reason ecoflow.app_password in Inno Setup log"
+    Assert-True ($setupLogFailText.Contains("MIGRATION PREFLIGHT FAILED [R3-I40]")) 'Missing preflight diagnostic'
+    Assert-True ($setupLogFailText -notmatch '!!!corrupt|ecoflow.app_password') 'Inno log leaked fields'
+
+    # A damaged database is beyond the scope of the read-only input check.
+    # Installation stops with 40 after copying and must never register or start.
+    Write-Utf8NoBom $failConfig $v2Config
+    $failHash = (Get-FileHash -LiteralPath $failConfig).Hash
+    $db = Join-Path $failDir 'state\river3.db'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $db))
+    Write-Utf8NoBom $db 'INVALID DATABASE FIXTURE'
+    $dbHash = (Get-FileHash -LiteralPath $db).Hash
+    $setupLogFail = Join-Path $logsDir "upgrade-fail-case.log"
+    Invoke-Installer -TargetDir $failDir -TasksArg "autostart" -LogFile $setupLogFail -ExpectedExit 40
+    Assert-True (-not (Test-River3FixtureTask)) 'No registration after migration failure'
+    Assert-True (-not (Get-Process -Name river3d -ErrorAction SilentlyContinue)) 'No daemon after migration failure'
+    Assert-True ((Get-FileHash -LiteralPath $failConfig).Hash -eq $failHash) 'Original config changed'
+    Assert-True ((Get-FileHash -LiteralPath $db).Hash -eq $dbHash) 'Broken database overwritten'
+    $failMigrateText = Get-Content -LiteralPath $failMigrateLog -Raw -Encoding UTF8
+    Assert-True ($failMigrateText.Contains('status=FAILED') -and $failMigrateText.Contains('R3-I40')) 'Missing migration failure'
+    $setupLogFailText = Get-Content -LiteralPath $setupLogFail -Raw
+    Assert-True ($setupLogFailText.Contains('MIGRATION FAILED [R3-I40]')) 'Missing installer diagnostic'
+    Assert-True (($setupLogFailText + $failMigrateText) -notmatch '!!!corrupt|ecoflow.app_password|INVALID DATABASE FIXTURE') 'Unexpected raw diagnostic'
 
     Write-Host "ALL V2->V3 SETUP OVERWRITE-UPGRADE E2E CHECKS PASSED!" -ForegroundColor Green
 } finally {
     Cleanup-InstallDir -TargetDir $failDir
     Cleanup-InstallDir -TargetDir $v2Dir
+    Cleanup-InstallDir -TargetDir $cleanDir
     if (Test-Path -LiteralPath $workRoot) {
-        Remove-Item -LiteralPath $workRoot -Recurse -Force -ErrorAction SilentlyContinue
+        Assert-FixtureDir $workRoot
+        Remove-Item -LiteralPath $workRoot -Recurse -Force
     }
 }

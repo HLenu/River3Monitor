@@ -1110,7 +1110,8 @@ where
         }
 
         let cfg_snapshot = ctx.loaded.config.clone();
-        let start_fut = SourceSupervisor::start(&cfg_snapshot, ctx.origin);
+        let base_dir = ctx.loaded.base_dir.clone();
+        let start_fut = SourceSupervisor::start_in(&cfg_snapshot, ctx.origin, &base_dir);
         tokio::pin!(start_fut);
 
         let mut restart_now = false;

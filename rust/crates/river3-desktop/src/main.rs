@@ -1,9 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod battery_panel;
+mod health_window;
 mod icons;
 mod ipc_client;
+mod live_display;
 mod minibar;
 mod pages;
+#[cfg(windows)]
+mod power_saver;
+mod setup;
+mod startup;
 mod theme;
 mod tray;
 mod widgets;
@@ -45,6 +53,15 @@ const RESIZE_BORDER: f32 = 5.0;
 struct Args {
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
+    /// Read-only status window. Never launch a monitor or load credentials.
+    #[arg(long, conflicts_with_all = ["minimized", "minibar"])]
+    health: bool,
+    /// Expected polling period for the read-only window, in seconds.
+    #[arg(long, requires = "health", value_parser = clap::value_parser!(u64).range(1..=3600))]
+    poll_seconds: Option<u64>,
+    /// Inspect another explicitly named Task Scheduler registration.
+    #[arg(long, requires = "health")]
+    task_name: Option<String>,
     #[arg(long)]
     minimized: bool,
     #[arg(long)]
@@ -68,6 +85,12 @@ fn config_path(explicit: Option<PathBuf>) -> PathBuf {
 fn main() -> eframe::Result<()> {
     let args = Args::parse();
     let path = config_path(args.config);
+    if args.health {
+        let task = args
+            .task_name
+            .unwrap_or_else(|| river3_daemon::task_sched::DEFAULT_TASK_NAME.into());
+        return health_window::run(path, args.poll_seconds.unwrap_or(10), task);
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_decorations(false)
@@ -75,7 +98,7 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([1000.0, 660.0])
             .with_visible(!args.minimized)
             .with_icon(egui::IconData {
-                rgba: tray::render_tray_icon_rgba(None, Grid::Unknown, false, false),
+                rgba: tray::render_tray_icon_rgba(),
                 width: 32,
                 height: 32,
             }),
@@ -90,11 +113,22 @@ fn main() -> eframe::Result<()> {
         TITLE,
         options,
         Box::new(move |cc| {
+            #[cfg(windows)]
+            let hwnd = {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                cc.window_handle().ok().and_then(|w| match w.as_raw() {
+                    RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                    _ => None,
+                })
+            };
+            #[cfg(not(windows))]
+            let hwnd = None;
             Ok(Box::new(Desktop::new(
                 &cc.egui_ctx,
                 path,
                 args.minimized,
                 args.minibar,
+                hwnd,
             )))
         }),
     )
@@ -143,8 +177,15 @@ struct Desktop {
     path: PathBuf,
     config: Config,
     config_ready: bool,
+    cached_identity: bool,
+    active_poll: u64,
+    saving_poll: Option<u64>,
     file_pending: bool,
     tray: Option<TrayController>,
+    root_hwnd: Option<isize>,
+    #[cfg(windows)]
+    battery_panel: Option<battery_panel::Handle>,
+    mini_actions: std::sync::Arc<std::sync::Mutex<minibar::MiniAction>>,
     visible: bool,
     initial_visibility: bool,
     force_exit: bool,
@@ -154,6 +195,9 @@ struct Desktop {
     page: Page,
     connected: bool,
     status: Option<Box<DaemonStatus>>,
+    live_display: live_display::LiveDisplay,
+    startup: startup::Startup,
+    registering: bool,
     title: String,
     message: Option<(bool, String)>,
     config_error: Option<String>,
@@ -191,27 +235,40 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn new(ctx: &egui::Context, path: PathBuf, minimized: bool, minibar: bool) -> Self {
+    fn new(
+        ctx: &egui::Context,
+        path: PathBuf,
+        minimized: bool,
+        minibar: bool,
+        hwnd: Option<isize>,
+    ) -> Self {
         theme::install_fonts(ctx);
         icons::install(ctx);
         let dark = ThemeMode::Auto.is_dark(ctx);
         theme::apply_theme(ctx, ThemePalette::for_mode(dark));
 
-        let (tray, message) = match TrayController::new(ctx) {
+        let (tray, message) = match TrayController::new(ctx, hwnd) {
             Ok(tray) => (Some(tray), None),
             Err(error) => (None, Some((true, error))),
         };
         let visible = !minimized || tray.is_none();
-        let client = IpcClient::new(path.clone(), ctx.clone());
+        let client = IpcClient::new(path.clone(), ctx.clone(), hwnd);
         Self {
             client,
             path,
             tray,
+            root_hwnd: hwnd,
+            #[cfg(windows)]
+            battery_panel: None,
+            mini_actions: Default::default(),
             visible,
             message,
             dark,
             config: Config::default(),
             config_ready: false,
+            cached_identity: false,
+            active_poll: 10,
+            saving_poll: None,
             file_pending: false,
             initial_visibility: true,
             force_exit: false,
@@ -221,6 +278,9 @@ impl Desktop {
             page: Page::Dashboard,
             connected: false,
             status: None,
+            live_display: live_display::LiveDisplay::default(),
+            startup: startup::Startup::default(),
+            registering: false,
             title: String::new(),
             config_error: None,
             secret_warnings: Vec::new(),
@@ -376,8 +436,31 @@ impl Desktop {
         }
     }
 
+    fn can_start(&self) -> bool {
+        !self.connected
+            && self.config_ready
+            && self.config_error.is_none()
+            && self.secret_warnings.is_empty()
+            && !self.file_pending
+            && !self.stop_pending
+            && river3_transport::setup::check_source(&self.config, self.cached_identity).is_ok()
+    }
+
+    fn start_or_review(&mut self) {
+        // Never silently arm an existing configuration from a compact surface.
+        if !self.can_start() || self.config.safety.auto_shutdown {
+            self.settings_tab = if self.can_start() { 2 } else { 0 };
+            self.navigate(Page::Settings);
+        } else {
+            self.start_daemon();
+        }
+    }
+
     fn start_daemon(&mut self) {
-        let result = self.client.start_daemon();
+        if !self.can_start() {
+            return;
+        }
+        let result = self.client.start_daemon(self.config.safety.auto_shutdown);
         if let Err(error) = result {
             self.tell(Err(error));
         }
@@ -424,14 +507,33 @@ impl Desktop {
         }
     }
 
+    fn save_ui(&mut self, previous: river3_storage::config::UiConfig) {
+        if self.config.ui == previous {
+            return;
+        }
+        let result = if !self.config_ready || self.file_pending {
+            Err("请等当前配置操作完成再修改外观".to_owned())
+        } else {
+            Config::save_ui_atomic(&self.path, &self.config.ui)
+                .map_err(|err| format!("外观设置未保存 · {err}"))
+        };
+        if let Err(error) = result {
+            self.config.ui = previous;
+            self.mini_visible = self.config.ui.mini_bar;
+            self.tell(Err(error));
+        }
+    }
+
     fn save_button(&mut self, ui: &mut egui::Ui) {
         let palette = ThemePalette::for_mode(self.dark);
         let label = if self.file_pending {
             "正在处理…"
-        } else {
+        } else if self.connected {
             "保存并重载"
+        } else {
+            "仅保存配置"
         };
-        let enabled = self.config_ready && !self.file_pending;
+        let enabled = self.config_ready && self.secret_warnings.is_empty() && !self.file_pending;
         let fill = if enabled {
             palette.pill_bg(palette.accent_ok)
         } else {
@@ -453,10 +555,25 @@ impl Desktop {
             .corner_radius(CornerRadius::same(7))
             .min_size(vec2(96.0, 30.0));
         if ui.add_enabled(enabled, button).clicked() {
-            match self.client.save(self.config.clone()) {
-                Ok(()) => self.file_pending = true,
-                Err(error) => self.tell(Err(error)),
+            self.submit_config(if self.connected {
+                ipc_client::SaveAction::Reload
+            } else {
+                ipc_client::SaveAction::Store
+            });
+        }
+    }
+
+    fn submit_config(&mut self, action: ipc_client::SaveAction) {
+        if !self.config_ready || !self.secret_warnings.is_empty() || self.file_pending {
+            self.tell(Err("配置不可写或保存中。请先处理配置警告。".into()));
+            return;
+        }
+        match self.client.save(self.config.clone(), action) {
+            Ok(()) => {
+                self.file_pending = true;
+                self.saving_poll = Some(self.config.monitor.poll_seconds);
             }
+            Err(error) => self.tell(Err(error)),
         }
     }
 
@@ -547,6 +664,13 @@ impl Desktop {
                 self.trend_last_sample = Some(sample);
             }
         }
+        self.live_display.record(
+            self.status.as_deref(),
+            &status,
+            Instant::now(),
+            now,
+            self.active_poll,
+        );
         self.status = Some(status);
         if self.connected {
             if device_changed {
@@ -665,12 +789,15 @@ impl Desktop {
         let inbox = self.client.drain();
         if !inbox.connected {
             self.connected = false;
+            self.live_display.disconnected();
         }
         if let Some(config) = inbox.config {
             match config {
-                Ok((config, warnings)) => {
+                Ok((config, warnings, cached)) => {
+                    self.cached_identity = cached;
                     self.config = *config;
                     self.config_ready = true;
+                    self.active_poll = self.config.monitor.poll_seconds;
                     self.secret_warnings = warnings;
                     if !self.mini_overridden {
                         self.mini_visible = self.config.ui.mini_bar;
@@ -681,6 +808,9 @@ impl Desktop {
                 }
                 Err(error) => self.config_error = Some(error),
             }
+        }
+        if inbox.reconnected {
+            self.live_display.disconnected();
         }
         if let Some(status) = inbox.latest_status {
             self.set_status(Box::new(status), now);
@@ -735,13 +865,17 @@ impl Desktop {
         for reply in inbox.rpc_results {
             match reply.result {
                 CommandResult::Reply(purpose, result) => self.process_reply(purpose, *result, now),
+                CommandResult::Registered(result) => {
+                    self.registering = false;
+                    self.startup.refresh();
+                    self.tell(result);
+                }
                 CommandResult::Saved(result) => {
                     self.file_pending = false;
-                    self.tell(match result {
-                        Ok(None) => Ok("配置已保存并重载".into()),
-                        Ok(Some(error)) => Err(format!("配置已保存 · 后台重载失败 · {error}")),
-                        Err(error) => Err(error),
-                    });
+                    if let Some(poll) = self.saving_poll.take().filter(|_| result.is_ok()) {
+                        self.active_poll = poll;
+                    }
+                    self.tell(result);
                 }
                 CommandResult::Encrypted(result) => {
                     self.file_pending = false;
@@ -764,13 +898,32 @@ impl Desktop {
         for action in tray.poll() {
             match action {
                 TrayAction::Show => self.restore(ctx),
+                #[cfg(windows)]
+                TrayAction::BatteryPanel(x, y) => {
+                    let previous = self.battery_panel.take();
+                    let already_closed = previous.as_ref().is_none_or(|p| p.take_exit().is_some());
+                    if let Some(panel) = previous {
+                        ctx.send_viewport_cmd_to(panel.viewport(), ViewportCommand::Visible(false));
+                        ctx.send_viewport_cmd_to(panel.viewport(), ViewportCommand::Close);
+                    }
+                    if already_closed {
+                        self.battery_panel = Some(battery_panel::Handle::new((x, y)));
+                    }
+                }
                 TrayAction::ToggleMini => {
+                    let previous = self.config.ui.clone();
                     self.mini_overridden = true;
                     self.mini_visible = !self.mini_visible;
                     self.config.ui.mini_bar = self.mini_visible;
+                    self.save_ui(previous);
                 }
                 TrayAction::Cancel => self.cancel_shutdown(now),
-                TrayAction::Start => self.start_daemon(),
+                TrayAction::Start => {
+                    if !self.can_start() || self.config.safety.auto_shutdown {
+                        self.restore(ctx);
+                    }
+                    self.start_or_review();
+                }
                 TrayAction::Stop => self.stop_daemon(false),
                 TrayAction::Doctor => {
                     self.navigate(Page::Settings);
@@ -784,31 +937,36 @@ impl Desktop {
         }
     }
 
+    fn live_view(&self) -> live_display::View<'_> {
+        self.live_display.view(
+            self.status.as_ref().map(|s| &s.primary),
+            self.connected,
+            Instant::now(),
+            self.active_poll,
+        )
+    }
+
     fn update_title(&mut self, ctx: &egui::Context) {
-        let title = self.status.as_ref().map_or_else(
-            || format!("{TITLE} · 等待后台守护"),
-            |status| {
-                let primary = &status.primary;
-                let state = if !self.connected {
-                    "守护已断开"
-                } else if primary.offline {
-                    "设备离线"
-                } else {
-                    "监控中"
-                };
-                let grid = if self.connected {
-                    primary.grid
-                } else {
-                    Grid::Unknown
-                };
-                format!(
-                    "{TITLE} · {state}  电量 {}  负载 {}  供电: {}",
-                    widgets::value(primary.soc, 0, "%"),
-                    widgets::value(primary.out_w, 0, "W"),
-                    grid.zh_text()
-                )
-            },
-        );
+        let view = self.live_view();
+        let (grid, soc, watts) = view
+            .live
+            .map_or((Grid::Unknown, None, None), |s| (s.grid, s.soc, s.out_w));
+        let title = if self.config_ready
+            && !self.connected
+            && setup::unconfigured(&self.config)
+            && self.secret_warnings.is_empty()
+        {
+            format!("{TITLE} · 等待设置 · 尚未监控")
+        } else {
+            format!(
+                "{TITLE} · {} · {}  电量 {}  负载 {}  供电: {}",
+                view.label,
+                self.startup.label(),
+                widgets::value(soc, 0, "%"),
+                widgets::value(watts, 0, "W"),
+                grid.zh_text(),
+            )
+        };
         if title != self.title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -817,6 +975,19 @@ impl Desktop {
 
     fn brand_identity(&self) -> (String, String, Color32) {
         let palette = ThemePalette::for_mode(self.dark);
+        if self.page == Page::Settings && self.settings_tab == 2 {
+            // A support screen should not put a device name or serial in the title bar.
+            let tint = if self.live_view().live.is_some() {
+                palette.accent_output
+            } else {
+                palette.accent_warn
+            };
+            return (
+                "River3Monitor".into(),
+                format!("v{}", env!("CARGO_PKG_VERSION")),
+                tint,
+            );
+        }
         let name = self
             .status
             .as_ref()
@@ -835,16 +1006,10 @@ impl Desktop {
             })
             .unwrap_or("等待设备连接")
             .to_string();
-        let dot_color = if !self.connected {
-            palette.accent_warn
-        } else if let Some(status) = &self.status {
-            if status.primary.offline || status.primary.grid == Grid::Offline {
-                palette.accent_danger
-            } else {
-                palette.accent_ok
-            }
-        } else {
-            palette.accent_ok
+        let dot_color = match self.live_view().live.map(|s| s.grid) {
+            Some(Grid::Offline) => palette.accent_danger,
+            Some(Grid::Online) => palette.accent_ok,
+            _ => palette.accent_warn,
         };
         (name, sn, dot_color)
     }
@@ -852,18 +1017,24 @@ impl Desktop {
     fn topbar(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let (device_name, device_sn, dot_color) = self.brand_identity();
+        let age_text = self.live_view().age_text();
         let daemon_tooltip = self
             .status
             .as_ref()
             .filter(|_| self.connected)
             .map(|s| {
                 format!(
-                    "守护 v{} · PID {} · 运行 {}s",
+                    "守护 v{} · PID {} · 运行 {}s\n{age_text}",
                     s.version, s.pid, s.uptime_secs
                 )
             })
-            .unwrap_or_else(|| "后台守护未连接".into());
+            .unwrap_or_else(|| format!("后台守护未连接\n{age_text}"));
 
+        let daemon_tooltip = format!(
+            "{daemon_tooltip}\n{}\n{}\nEcoFlow-River3-Monitor",
+            self.live_view().label,
+            self.startup.detail()
+        );
         egui::TopBottomPanel::top("integrated_topbar")
             .exact_height(TOPBAR_HEIGHT)
             .resizable(false)
@@ -1158,7 +1329,9 @@ impl Desktop {
                         )
                         .clicked()
                         {
+                            let previous = self.config.ui.clone();
                             self.config.ui.theme = if self.dark { "light" } else { "dark" }.into();
+                            self.save_ui(previous);
                         }
 
                         // Settings icon button (toggles Settings page)
@@ -1183,17 +1356,39 @@ impl Desktop {
 
                         ui.add_space(4.0);
 
-                        // Daemon status pill ("守护在线" / "守护离线")
-                        let (status_text, status_accent) = if self.connected {
-                            ("守护在线", palette.accent_ok)
-                        } else {
-                            ("守护离线", palette.accent_warn)
+                        let check = self.setup_check();
+                        let (status_text, status_accent) = match check.state {
+                            'C' => ("检查配置", palette.accent_warn),
+                            'F' => ("等待设置", palette.accent_warn),
+                            'G' => ("市电待确认", palette.accent_warn),
+                            'R' if !self.startup.healthy() => {
+                                (self.startup.label(), palette.accent_warn)
+                            }
+                            'R' if check.count < 3 => ("核对采样", palette.accent_warn),
+                            'R' => ("运行正常", palette.accent_ok),
+                            _ => (self.live_view().label, palette.accent_warn),
                         };
-                        ui.scope(|ui| {
-                            widgets::semantic_pill(ui, palette, status_text, status_accent, true);
-                        })
-                        .response
-                        .on_hover_text(daemon_tooltip);
+                        if ui
+                            .scope(|ui| {
+                                widgets::semantic_pill(
+                                    ui,
+                                    palette,
+                                    status_text,
+                                    status_accent,
+                                    true,
+                                );
+                            })
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_text(format!(
+                                "{daemon_tooltip}\n{}\n点击查看诊断",
+                                check.hint
+                            ))
+                            .clicked()
+                        {
+                            self.settings_tab = 2;
+                            self.navigate(Page::Settings);
+                        }
                     },
                 );
             });
@@ -1386,16 +1581,31 @@ impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = epoch_now();
         self.drain_updates(now);
+        self.startup.update(ctx, &self.path, self.root_hwnd);
         self.tray_actions(ctx, now);
-        if self.force_exit {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-            return;
+        if self.force_exit && !self.file_pending {
+            #[cfg(windows)]
+            {
+                // A hidden Winit parent can miss its second close repaint.
+                // Drop the shell icon first, and exit only the desktop process.
+                self.tray.take();
+                std::process::exit(0);
+            }
+            #[cfg(not(windows))]
+            {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
         }
+
         if std::mem::take(&mut self.initial_visibility) {
             ctx.send_viewport_cmd(ViewportCommand::Visible(self.visible));
         }
         if ctx.input(|input| input.viewport().close_requested()) {
-            if self.config.ui.close_to_tray && self.tray.is_some() {
+            if self.file_pending && !(self.config.ui.close_to_tray && self.tray.is_some()) {
+                self.force_exit = true;
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            } else if self.config.ui.close_to_tray && self.tray.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 self.visible = false;
@@ -1422,8 +1632,18 @@ impl eframe::App for Desktop {
         }
         self.update_title(ctx);
         let can_cancel = self.can_cancel(now);
+        let view = self.live_display.view(
+            self.status.as_ref().map(|s| &s.primary),
+            self.connected,
+            Instant::now(),
+            self.active_poll,
+        );
         if let Some(tray) = &mut self.tray {
             tray.update(
+                live_display::Surface {
+                    view,
+                    startup: self.startup.label(),
+                },
                 self.status.as_deref(),
                 self.connected,
                 self.mini_visible,
@@ -1432,24 +1652,67 @@ impl eframe::App for Desktop {
             );
         }
 
+        #[cfg(windows)]
+        if let Some(panel) = self.battery_panel.as_ref() {
+            if let Some(show_main) = panel.take_exit() {
+                let view = panel.viewport();
+                self.battery_panel = None;
+                ctx.send_viewport_cmd_to(view, ViewportCommand::Visible(false));
+                ctx.send_viewport_cmd_to(view, ViewportCommand::Close);
+                if show_main {
+                    self.restore(ctx);
+                }
+            } else {
+                panel.show(
+                    ctx,
+                    palette,
+                    &self.live_view(),
+                    self.startup.label(),
+                    self.root_hwnd,
+                );
+            }
+        }
+
         let mut animating = false;
         if self.visible {
             animating = self.content(ctx, palette, now);
         }
         if self.mini_visible {
-            let action = minibar::show(ctx, palette, self.status.as_deref(), self.connected, now);
+            let action = self
+                .mini_actions
+                .lock()
+                .ok()
+                .map(|mut a| std::mem::take(&mut *a))
+                .unwrap_or_default();
             if action.show_main {
                 self.restore(ctx);
             }
             if action.close {
+                let previous = self.config.ui.clone();
                 self.mini_overridden = true;
                 self.mini_visible = false;
                 self.config.ui.mini_bar = false;
+                self.save_ui(previous);
                 ctx.send_viewport_cmd_to(
                     egui::ViewportId::from_hash_of("river3_minibar"),
                     ViewportCommand::Close,
                 );
             }
+        }
+
+        if self.mini_visible {
+            minibar::show(
+                ctx,
+                palette,
+                self.status.as_deref(),
+                live_display::Surface {
+                    view: self.live_view(),
+                    startup: self.startup.label(),
+                },
+                now,
+                self.mini_actions.clone(),
+                self.root_hwnd,
+            );
         }
 
         let mut next_repaint: Option<Duration> = None;
@@ -1476,8 +1739,27 @@ impl eframe::App for Desktop {
                 schedule(Duration::from_secs(1));
             }
         }
+        let hidden = !self.visible || minimized_now;
+        if hidden {
+            if let Some(due) = self.startup.remaining() {
+                schedule(due.max(Duration::from_millis(10)));
+            }
+        }
+        // Repaint once at expiry even if IPC pushes stop. Do not poll a hidden window.
+        if self.live_view().live.is_some() {
+            if let Some(remaining) = self
+                .live_display
+                .remaining(Instant::now(), self.active_poll)
+            {
+                schedule(remaining.max(Duration::from_millis(10)));
+            }
+        }
         if let Some(delay) = next_repaint {
-            ctx.request_repaint_after(delay);
+            if hidden {
+                self.client.wake_after(delay);
+            } else {
+                ctx.request_repaint_after(delay);
+            }
         }
     }
 
@@ -1517,6 +1799,73 @@ mod tests {
     use super::*;
     use river3_core::monitor::{LiveSnapshot, Source};
     use river3_ipc::{EventRecord, UptimeSlot};
+
+    #[test]
+    fn stale_dashboard_replaces_live_numbers_and_keeps_shutdown_deadline() {
+        fn rendered_text(shape: &egui::Shape, output: &mut String) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    output.push_str(&text.galley.job.text);
+                    output.push('\n');
+                }
+                egui::Shape::Vec(shapes) => {
+                    for child in shapes {
+                        rendered_text(child, output);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut status: DaemonStatus =
+            serde_json::from_str(include_str!("../tests/fixtures/live-display-status.json"))
+                .unwrap();
+        status.primary.out_w = Some(283.0);
+        status.shutdown.active_deadline_epoch = Some(160.0);
+        let mut tracker = live_display::LiveDisplay::default();
+        let now = Instant::now();
+        tracker.observe(None, &status, now, 1000.0);
+        for (connected, label) in [(true, "监控中"), (false, "守护离线")] {
+            let view = tracker.view(Some(&status.primary), connected, now, 10);
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            icons::install(&ctx);
+            let palette = ThemePalette::for_mode(true);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))),
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    widgets::energy_flow::show_energy_flow_card_with_label(
+                        ui,
+                        palette,
+                        view.live,
+                        connected,
+                        view.label,
+                        360.0,
+                        || {},
+                    );
+                    widgets::gauges::show_system_metrics_card(
+                        ui, palette, view.live, 600.0, connected, 240.0,
+                    );
+                });
+            });
+            let mut text = String::new();
+            for shape in &output.shapes {
+                rendered_text(&shape.shape, &mut text);
+            }
+            assert_eq!(view.label, label);
+            assert_eq!(text.contains("283"), connected, "{text}");
+            if !connected {
+                assert!(text.contains("守护离线"), "{text}");
+            }
+            assert_eq!(
+                widgets::active_deadline(&status.shutdown, 100.0),
+                Some(160.0)
+            );
+        }
+    }
 
     #[test]
     fn headless_bento_renders_dark_and_light_with_embedded_fonts_and_svgs() {
@@ -1621,11 +1970,12 @@ mod tests {
             };
             let output = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let animating = widgets::energy_flow::show_energy_flow_card(
+                    let animating = widgets::energy_flow::show_energy_flow_card_with_label(
                         ui,
                         palette,
                         Some(&snapshot),
                         true,
+                        "等待采样",
                         360.0,
                         || {},
                     );

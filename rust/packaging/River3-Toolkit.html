@@ -1,0 +1,731 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>River3Monitor · 免费工具箱</title>
+<style>
+*{box-sizing:border-box} [hidden]{display:none!important}
+:root{color-scheme:light;--bg:#f4f6f3;--paper:#fff;--ink:#172e2a;--muted:#556963;--slate:#64776f;--line:#dce5df;--soft:#edf3ef;--green:#07694e;--dark:#113d34;--mint:#e0f3e7;--gold:#964812;--warm:#fff3df;--alert:#9b3125;--shadow:0 2px 3px rgba(33,63,47,.03);font:15px/1.65 "Segoe UI Variable", "Microsoft YaHei UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif}
+body{background:var(--bg);color:var(--ink);margin:0;font-variant-numeric:tabular-nums}svg{width:19px;height:19px;vertical-align:middle;stroke:currentColor;stroke-width:1.85;stroke-linejoin:round;stroke-linecap:round;fill:none;flex-shrink:0}.defs{position:absolute}
+h1,h2,h3,p,ol{margin:0}h1{font-size:clamp(29px,3.1vw,40px);letter-spacing:-.045em;line-height:1.25;font-weight:680;margin:5px 0 10px}h2{font-size:20px;line-height:1.42;letter-spacing:-.02em;font-weight:670}h3{font-size:16px}h1:focus,h2:focus{outline:none}strong{font-weight:650}
+button,input,select,textarea{font:inherit;color:inherit}input,select,textarea{min-width:0;background:var(--paper);border:1px solid #b6c9be;border-radius:9px;padding:8px 11px}input:focus,select:focus,textarea:focus,button:focus-visible,summary:focus-visible{outline:3px solid #308cbd;outline-offset:3px}button{border:0;background:none;display:inline-flex;min-height:40px;padding:8px 16px;justify-content:center;align-items:center;gap:8px;font-weight:600;cursor:pointer;border-radius:10px;white-space:nowrap;line-height:1.5;font-size:14px}button:disabled{opacity:.5;cursor:default}button:hover:not(:disabled){background:var(--soft)}.primary{background:var(--green);color:white}.primary:hover:not(:disabled){background:#08513e}.lite{border:1px solid var(--line);background:var(--paper);box-shadow:var(--shadow)}.text{color:var(--green);padding:6px 8px;font-size:13px}
+.wrap{width:min(1136px,92vw);margin:0 auto}header{background:var(--paper);border-bottom:1px solid var(--line)}.head,.wordmark,nav,.inline,.local,.intro,.progressTitle,.controls,.drop,.legend{display:flex;align-items:center;gap:12px}.head,.intro,.between,.progressTitle{justify-content:space-between}.head{min-height:80px;display:grid;grid-template-columns:1fr auto 1fr}.wordmark{font-family:"Segoe UI",system-ui,sans-serif;letter-spacing:-.03em;line-height:1.2;font-size:19px;font-weight:700;gap:10px}.mark{display:grid;place-content:center;width:40px;height:40px;border-radius:12px;background:var(--dark);color:#c1f789}.mark svg{width:25px;height:25px;stroke-width:2.2}.wordmark small{display:block;font-size:11px;letter-spacing:.15em;font-weight:600;color:var(--muted);margin-top:3px}.wordmark b{letter-spacing:.01em;color:var(--green);font-family:Consolas,monospace}.local{font-size:13px;gap:5px;color:var(--muted);justify-self:end}.local svg{width:16px}nav{gap:4px;color:var(--muted)}nav button{min-height:42px;padding:8px 18px}nav [aria-current=page],nav [aria-current=page]:hover:not(:disabled){background:var(--mint);color:var(--green)}
+main{min-height:calc(100vh - 178px);padding:40px 0 56px}.intro{margin:0 0 26px}.intro>div>p:last-child,.sub{color:var(--muted)}.intro>button{margin-top:18px}.eyebrow,.stepNo{font:650 12px/1.55 "Segoe UI","Microsoft YaHei UI",sans-serif;letter-spacing:.13em;color:var(--green)}.stepNo{font-family:Consolas,"Microsoft YaHei",monospace;font-size:13px;letter-spacing:.06em}
+.sheet,.progressPane,.drop,.metric{background:var(--paper);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);min-width:0}.sheet{padding:25px 28px}.guideGrid,.supportGrid{display:grid;grid-template-columns:minmax(280px,33%) minmax(0,1fr);gap:22px;align-items:start}.progressPane{overflow:hidden;padding:0 22px 22px}.art{margin:0 -22px 20px;background:#123f34}.art svg{width:100%;height:144px;display:block;stroke:none}.progressTitle span{display:block;font:600 13px/1.5 Consolas,monospace;color:var(--green)}progress{width:100%;height:5px;appearance:none;display:block;border:none;border-radius:5px;overflow:hidden;margin:10px 0 14px;color:var(--green);background:var(--soft)}progress::-webkit-progress-bar{background:var(--soft)}progress::-webkit-progress-value{background:var(--green)}progress::-moz-progress-bar{background:var(--green)}
+#steps button{display:flex;width:100%;justify-content:flex-start;font-size:14px;gap:11px;padding:10px 12px;margin-top:3px;min-height:48px;color:var(--muted)}#steps button[aria-current=step]{background:var(--mint);color:var(--green)}.idx{border:1px solid var(--line);border-radius:50%;width:25px;height:25px;display:grid;place-content:center;font:600 12px/1 Consolas,monospace;background:var(--paper)}[aria-current=step] .idx,.done .idx{background:var(--green);color:white;border-color:transparent}.done .idx svg{width:16px}.dim{font-size:13px;color:var(--slate);line-height:1.65}#guideNote{margin:15px 4px 0;font-size:12px}.stepSheet{padding:22px 34px 28px}.stepSheet h2,.result h2{font-size:25px;margin:3px 0 15px}.choice{display:inline-flex;gap:2px;padding:4px;background:var(--soft);border-radius:12px}.choice button{color:var(--muted);padding:7px 16px;min-height:35px;font-size:13px}.choice [aria-pressed=true],.choice [aria-pressed=true]:hover:not(:disabled){color:var(--green);background:var(--paper);box-shadow:0 1px 4px #0d3a2315}
+ol{padding:0;list-style:none;counter-reset:step;margin:17px 0}ol li{display:flex;gap:13px;align-items:flex-start;counter-increment:step;padding:7px 0;line-height:1.75;overflow-wrap:anywhere}ol li:before{content:counter(step);font:600 12px/1 Consolas,monospace;height:22px;min-width:22px;display:grid;place-items:center;border-radius:7px;background:var(--soft);color:var(--green);margin-top:3px}.callout,.error{color:var(--muted);background:var(--soft);border-radius:11px;padding:13px 16px;font-size:14px;line-height:1.75}.warn{background:var(--warm);color:var(--gold)}.error{color:var(--alert);margin-top:12px;background:#fff1ee;overflow-wrap:anywhere}.confirm{display:flex;align-items:flex-start;gap:10px;cursor:pointer;font-size:14px;font-weight:600;margin:19px 0 21px}.confirm input{width:18px;height:18px;flex-shrink:0;margin:3px 0;accent-color:var(--green)}
+.supportGrid{grid-template-columns:minmax(340px,40%) minmax(0,1fr)}.stack{display:grid;gap:18px;min-width:0}.sub{font-size:14px;margin-top:8px}.caption{font-size:13px;margin:16px 0 6px;font-weight:600;color:var(--muted);display:block}#code{font:600 17px/1.4 Consolas,monospace;flex:1;letter-spacing:.045em;text-transform:uppercase}#code::placeholder{color:var(--slate);font-weight:400}.supportGrid .dim{margin-top:12px}.issues{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}.issues button{white-space:normal;border:1px solid var(--line);font-size:13px;padding:7px 12px;min-height:36px;font-weight:500}.issues button[aria-pressed=true]{background:var(--mint);border-color:var(--green);color:var(--green)}.result{padding:31px 34px}.result h2{margin-top:10px}.result p:not(.eyebrow){line-height:1.85}.result h3{margin:17px 0 6px}.result .callout{margin-top:15px}.result details{margin-top:25px;border-top:1px solid var(--line);padding-top:18px}.result summary{cursor:pointer;font-size:15px;color:var(--green);font-weight:650;width:fit-content}textarea{display:block;width:100%;font-size:14px;resize:vertical;margin-bottom:14px}
+.drop{display:grid;grid-template-columns:auto 1fr auto;padding:22px 25px;border:1px dashed #87a999;gap:17px}.drop>svg{width:45px;height:45px;padding:11px;border-radius:12px;background:var(--mint);color:var(--green)}.drop.drag{background:var(--mint);border-color:var(--green)}.blank{margin-top:20px;text-align:center;padding:64px 22px}.miniChart{height:88px;display:flex;align-items:flex-end;justify-content:center;gap:8px;margin:0 auto 24px}.miniChart i{width:13px;height:30%;background:#b2dacf;border-radius:4px}.miniChart i:nth-child(2n){height:58%}.miniChart i:nth-child(3n){height:78%;background:#74bca1}.miniChart i:nth-child(5){height:98%;background:#23876b}.miniChart i:nth-child(7){height:46%}
+.controls{gap:20px;flex-wrap:wrap;margin:18px 0}.controls label{font-size:13px;color:var(--muted);font-weight:600}.controls select,.controls input{margin-left:8px;font-weight:500;color:var(--ink);padding:6px 9px;max-width:160px}#interval{width:92px}#clear{margin-left:auto}.range{font-size:14px;color:var(--muted);margin:21px 0 15px;flex-wrap:wrap}.range strong{font-size:12.5px;padding:4px 10px;border-radius:7px;background:var(--mint);color:var(--green)}.range strong.warn{background:var(--warm);color:var(--gold)}.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}.metric{display:grid;align-content:start;gap:3px;padding:18px 21px;color:var(--muted);font-size:14px}.metric b{font-size:clamp(23px,2.35vw,31px);font-weight:650;letter-spacing:-.03em;color:var(--ink);white-space:nowrap;line-height:1.5}.metric:first-child{background:#113d34;border-color:#113d34;color:#d0e6de}.metric:first-child b{color:#c2f58b}.metric:first-child .dim{color:#c8dcd6}.graph,.history,.notes{margin-top:18px}.legend{flex-wrap:wrap;gap:8px 17px;margin:15px 0 9px;font-size:13px;color:var(--muted)}.legend i{display:inline-block;width:10px;height:10px;background:var(--color);border-radius:3px;margin-right:5px}.legend span{white-space:nowrap}#timeline svg{width:100%;height:auto;display:block;overflow:visible;stroke:none}#timeline text{font-family:Consolas,monospace;font-size:12px;fill:var(--muted)}#observation{margin-top:15px}
+table{width:100%;border-collapse:collapse;text-align:left;margin-top:12px;font-size:14px}th,td{padding:10px;border-bottom:1px solid var(--line)}th{font-size:13px;font-weight:600;color:var(--muted)}td:nth-child(2),td:nth-child(3){font-family:Consolas,monospace}th:last-child,td:last-child{text-align:right}tr:last-child td{border:none}.notes p{font-size:13px;color:var(--muted);margin-top:8px;line-height:1.85}footer{display:flex;gap:8px;justify-content:space-between;border-top:1px solid var(--line);padding:19px 0 26px;color:var(--slate);font-size:12px;flex-wrap:wrap}
+#verify{padding:12px 0 0;font-size:14px;min-width:0;overflow-wrap:anywhere}#verify summary{cursor:pointer;color:var(--green);font-weight:620}#verify summary span{font:600 13px Consolas,monospace}#verify input{display:block;width:100%;max-width:100%;font:14px/1.5 Consolas,"Microsoft YaHei UI",sans-serif}#verify .inline{margin:14px 0 8px}#verify .callout{margin:9px 0}#verify .dim{line-height:1.7}
+@media(max-width:920px){
+.head{grid-template-columns:1fr auto}.local{display:none}main{padding:28px 0 38px}.intro{margin-bottom:20px}.guideGrid,.supportGrid{gap:14px;grid-template-columns:minmax(244px,34%) 1fr}.supportGrid{grid-template-columns:minmax(305px,40%) 1fr}.sheet{padding:20px}.choice button{padding:7px 11px}.metrics{grid-template-columns:repeat(2,1fr)}.drop{padding:16px}.intro>button{align-self:flex-end}
+}
+@media(max-width:750px){
+.wrap{width:calc(100% - 32px)}.head{padding:14px 0 10px;gap:11px}.local{display:flex;grid-row:1;grid-column:2}.wordmark{font-size:17px}.wordmark small{font-size:10px}.mark{width:35px;height:35px}nav{grid-column:1/-1;justify-content:stretch}nav button{flex:1;gap:5px;padding:7px 5px;min-height:37px;font-size:13px}nav svg{width:16px}main{padding:22px 0 34px}.intro{align-items:flex-start;flex-direction:column;gap:9px}.intro>button{margin:0;align-self:flex-start;font-size:13px;min-height:36px}.intro p:last-child{font-size:14px}.guideGrid,.supportGrid{display:flex;flex-direction:column}.guideGrid>* ,.supportGrid>*{width:100%}.progressPane{padding:13px}.art,#guideNote{display:none}#steps{display:flex;align-items:stretch;justify-content:space-between;gap:3px}#steps button{padding:6px 1px;flex-direction:column;gap:4px;font-size:12px;margin:0;min-height:32px}.idx{width:20px;height:20px;font-size:11px}.progressTitle{font-size:13px}progress{margin:6px 0 8px;height:4px}
+.stepSheet h2,.result h2{font-size:21px}.stepSheet{padding-top:12px}.choice{display:flex}.choice button{padding:6px 4px;flex:1;font-size:12px}.sheet{padding-left:17px;padding-right:17px}.stepSheet,.result,.drop,.metric{border-radius:14px}ol li{font-size:14px;line-height:1.7}.callout{font-size:13px;padding:12px 13px}.stack{gap:14px}.drop{grid-template-columns:auto 1fr;gap:14px 10px}.drop>svg{width:37px;height:37px;padding:8px}.drop .inline{grid-column:1/-1}.drop button{flex:1}.controls{gap:10px}#clear{margin:0}.metrics{gap:9px}.metric{padding:13px;gap:5px;font-size:13px}.metric b{font-size:clamp(18px,5.35vw,26px)}.dim{font-size:12px}.range{gap:5px;font-size:12px}.legend{font-size:12px;gap:5px 12px}.history .between,.graph .between{flex-wrap:wrap;gap:5px}h2{font-size:18px}
+table{font-size:12px}th,td{padding:9px 3px;line-height:1.45}td:first-child{max-width:5em}th{font-size:12px}td:nth-child(2),td:nth-child(3){width:25%;font-size:11px}footer{display:grid}
+}
+@media(max-width:365px){.wrap{width:calc(100% - 22px)}.sheet{padding:14px}nav svg{display:none}.local{font-size:12px}.metric{padding:10px}.metric b{font-size:17px}.choice button{font-size:11px}.drop .inline{gap:5px}.drop button{padding:6px}.controls label{font-size:12px}.inline{gap:7px}}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101c18;--paper:#192923;--ink:#eff8f2;--muted:#bacdc4;--slate:#a2b9ae;--line:#364c43;--soft:#253b31;--green:#86dbb9;--mint:#234938;--gold:#ffd596;--warm:#42321e;--alert:#ffc8bc}.primary,[aria-current=step] .idx,.done .idx{color:#11382e}.primary:hover:not(:disabled){background:#a3f3cf}input,select,textarea{border-color:#50695e}.error{background:#4b251e}.metric:first-child{border-color:#39785a}}
+@page{size:A4;margin:12mm}
+@media print{
+:root{color-scheme:light;--bg:white;--ink:#14251f;--line:#c8d5ce;--green:#096647;--soft:#eef4ef;--muted:#31483f;--paper:white;--slate:#475f53;font-size:11px}body{print-color-adjust:exact;-webkit-print-color-adjust:exact}header,.screen,footer{display:none!important}.wrap{width:100%}main{margin:0;padding:0;min-height:0}.intro{margin-bottom:6px}h1{font-size:20px;margin:0}h2{font-size:14px}.range{margin:4px 0 8px;font-size:11px}.range strong,.legend,.dim,th,td,.notes p,#observation{font-size:10px}.sheet,.metric{box-shadow:none;border-radius:8px;break-inside:avoid}.metrics{grid-template-columns:repeat(4,1fr);gap:6px}.metric,.sheet{padding:9px 12px}.metric{font-size:11px}.metric b{font-size:18px}.graph,.history,.notes{margin-top:9px}.legend{margin:4px auto}.notes p{margin:3px 0;line-height:1.45}#observation{padding:5px 9px;margin-top:4px}table{margin-top:3px}th,td{padding:3px}#timeline svg{height:156px}
+}
+.metric.compact b{white-space:normal;overflow-wrap:anywhere;font-size:clamp(16px,1.85vw,24px)}
+@media(max-width:750px){.metric.compact b{font-size:16px}.range{overflow-wrap:anywhere}}
+@media print{.metric.compact b{font-size:14px}.progressPane,.stack,.confirm,button,summary,.intro>button{display:none!important}.guideGrid,.supportGrid{display:block}.guideGrid .sheet,.supportGrid .sheet{width:100%;padding:18px}}
+
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" class="defs"><defs>
+<symbol id="i-bolt" viewBox="0 0 24 24"><path d="M14 2 4 14h7l-1 8 10-13h-7z"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4 10-10"/></symbol>
+<symbol id="i-next" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+<symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></symbol>
+<symbol id="i-tool" viewBox="0 0 24 24"><path d="M19 4a5 5 0 0 0-7 6L4 18a2 2 0 1 0 3 3l8-8a5 5 0 0 0 6-7l-4 4-2-2z"/></symbol>
+<symbol id="i-guide" viewBox="0 0 24 24"><path d="M5 21V4h13a1 1 0 0 1 1 1v13H8a3 3 0 0 0-3 3zM5 21h14M9 8h6m-6 4h4"/></symbol>
+<symbol id="i-report" viewBox="0 0 24 24"><path d="M3 4v16h18M7 15v-5m6 5V5m6 10V8"/></symbol>
+<symbol id="i-up" viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5M4 15v5h16v-5"/></symbol>
+<symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M5 16H4V3h12v2"/></symbol>
+</defs></svg>
+<header>
+<div class="wrap head">
+<div class="wordmark"><span class="mark"><svg><use href="#i-bolt"/></svg></span><div>River3Monitor<small>免费工具箱 <b>1.2</b></small></div></div>
+<nav aria-label="工具"><button data-page="guide" aria-current="page"><svg><use href="#i-guide"/></svg>安装指南</button><button data-page="support"><svg><use href="#i-tool"/></svg>自助排查</button><button data-page="report"><svg><use href="#i-report"/></svg>供电报告</button></nav>
+<span class="local"><svg><use href="#i-lock"/></svg>离线使用</span>
+</div>
+</header>
+<noscript>此工具使用本地 JavaScript。请在受信任的浏览器中打开完整 HTML 文件。</noscript>
+<main class="wrap">
+<section id="guide" aria-labelledby="guideTitle">
+<div class="intro"><div><p class="eyebrow">安装指南　/　WINDOWS</p><h1 id="guideTitle" tabindex="-1">接入第一台设备</h1><p>按你的连接方式逐步核对。此页不会连接设备或更改电脑设置。</p></div>
+<button class="lite" data-go="support">已经安装，去排查 <svg><use href="#i-next"/></svg></button></div>
+<div class="guideGrid">
+<div class="progressPane">
+<div class="art" aria-hidden="true">
+<svg viewBox="0 0 360 140" fill="none" stroke-linecap="round" stroke-linejoin="round">
+<defs><pattern id="dot" width="17" height="17" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.1" fill="#709c8b" opacity=".34"/></pattern><linearGradient id="lid"><stop stop-color="#f2ffed"/><stop offset="1" stop-color="#a2dbc9"/></linearGradient></defs>
+<rect width="360" height="140" fill="url(#dot)"/>
+<path d="M0 97h39l12-27 11 34 11-16h32m147-7h38l12-20 9 27 10-9h39" stroke="#bef375" stroke-width="3"/>
+<g stroke="#163e36" stroke-width="2.5">
+<path d="m99 40 41-20h108l-40 20Z" fill="url(#lid)"/>
+<path d="m208 40 40-20 8 10v64l-40 21Z" fill="#76a69a"/>
+<path d="m121 32 23-11 19 1-23 11z" fill="#367766"/><path d="m183 32 22-11 19 1-22 11z" fill="#367766"/>
+<rect x="95" y="39" width="121" height="77" rx="11" fill="#d7f1e6"/>
+<rect x="104" y="48" width="102" height="32" rx="6" fill="#133f37"/>
+<rect x="111" y="57" width="26" height="13" rx="2" stroke="#b9f880"/><path d="M116 61v5m5-5v5m5-5v5m15-5v4" stroke="#b9f880" stroke-width="3.5"/>
+<path d="M156 65h8l4-9 6 16 5-7h17" stroke="#86deba"/>
+<circle cx="119" cy="97" r="9" fill="#719789"/><circle cx="146" cy="97" r="9" fill="#719789"/><path d="M169 94h27m-27 7h17" stroke-width="4"/>
+<path d="m226 54 19-10m-19 18 19-10m-19 18 19-10m-19 18 19-10m-19 18 19-10" stroke-width="3"/>
+</g></svg>
+</div>
+<div class="progressTitle"><strong>安装清单</strong><span id="count">0 / 4</span></div>
+<progress id="progress" max="4" value="0" aria-label="已核对的步骤"></progress>
+<div id="steps" aria-label="切换步骤"></div>
+<p class="dim" id="guideNote">进度仅保留在当前页面。请按实际情况勾选。</p>
+</div>
+<div class="sheet stepSheet">
+<div class="inline between"><span class="stepNo" id="stepNo"></span><button class="text" id="resetGuide">重新开始</button></div>
+<h2 id="stepTitle" tabindex="-1"></h2>
+<div class="choice" id="method" aria-label="连接方式"><button data-method="ble" aria-pressed="true">蓝牙直读</button><button data-method="local" aria-pressed="false">USB / 本机电池</button><button data-method="cloud" aria-pressed="false">App 云端</button></div>
+<ol id="instructions"></ol>
+<div class="callout" id="notice"></div>
+<details id="verify">
+<summary>本地核对安装包 <span>SHA-256</span></summary>
+<p class="sub">仅限来源可信、未被拦截的安装包。请先在项目发布页找到与版本、文件类型对应的校验值，不要从下载的压缩包内取值。遇到安全告警时保留隔离，暂停安装。</p>
+<label for="expected" class="caption">渠道公布的 64 位校验值</label>
+<input id="expected" type="text" autocomplete="off" maxlength="128" spellcheck="false" placeholder="仅粘贴 SHA-256，不含文件名">
+<label for="packageFile" class="caption">本地文件（.zip 或 .exe，最多 128 MB）</label>
+<input type="file" id="packageFile" accept=".exe,.zip">
+<div class="inline"><button class="lite" id="compare">核对文件</button><button class="text" id="clearHash">清空</button></div>
+<div id="hashStatus" aria-live="polite" role="status"></div>
+<p class="dim">只在此页读取所选文件，不上传、不执行。不会验证签名或扫描病毒。还需在安装程序的「属性 → 数字签名」中核对渠道公布的发布者和签名状态。</p>
+</details>
+<label class="confirm"><input id="confirm" type="checkbox"><span id="confirmLabel"></span></label>
+<div class="inline between"><button class="lite" id="prev">上一步</button><button class="primary" id="next">下一步</button></div>
+</div>
+</div>
+</section>
+<section id="support" aria-labelledby="supportTitle" hidden>
+<div class="intro"><div><p class="eyebrow">自助排查　/　SUPPORT</p><h1 id="supportTitle" tabindex="-1">哪里出了问题？</h1><p>有售后码就直接解读。旧版用户可以按症状排查。</p></div></div>
+<div class="callout warn" id="fictional" hidden>这是演示短码，与本机无关。输入自己的售后码或点击症状后，可生成真实的反馈说明。</div>
+<div class="supportGrid">
+<div class="stack">
+<div class="sheet">
+<h2>解读售后码</h2><p class="sub">支持新版「设置与工具 → 系统诊断 → 复制售后码」。</p>
+<label for="code" class="caption">售后码或安装编号</label>
+<div class="inline"><input type="text" id="code" placeholder="R3S1-•••••" spellcheck="false" autocomplete="off" autocapitalize="characters" maxlength="32"><button class="primary" id="read">解读</button></div>
+<div class="error" id="badCode" role="alert" hidden></div>
+<p class="dim">也支持 R3-I40 至 R3-I43。请勿粘贴账号、配置、日志或设备照片。</p>
+</div>
+<div class="sheet"><h2>按症状排查</h2><div id="issues" class="issues"></div></div>
+</div>
+<div class="sheet result">
+<p id="resultTag" class="eyebrow"></p><h2 id="resultTitle" tabindex="-1"></h2>
+<div id="resultBody" aria-live="polite"></div>
+<details id="contact"><summary>生成售后说明</summary>
+<p class="sub">只包含下方所示信息。请自行核对，再决定是否发到项目反馈页。公开反馈对所有人可见，此页不会自动发送。</p>
+<label class="caption" for="system">Windows 版本</label>
+<select id="system"><option>未提供</option><option>Windows 11</option><option>Windows 10</option></select>
+<label class="caption" for="summary">将要复制的文字</label>
+<textarea readonly rows="8" id="summary"></textarea>
+<div class="inline"><button class="primary" id="copy"><svg><use href="#i-copy"/></svg>复制说明</button><button class="lite" id="txt">保存 TXT</button></div>
+<p class="dim" id="copyStatus" role="status"></p></details>
+</div></div>
+</section>
+<section id="report" aria-labelledby="reportTitle" hidden>
+<div class="intro"><div><p class="eyebrow">供电报告　/　HISTORY</p><h1 id="reportTitle" tabindex="-1">看懂这段供电记录</h1><p class="screen">从桌面端「历史分析 → 导出 CSV」获取文件，原始数据留在当前页面。</p></div>
+<button class="lite screen" id="print" disabled>打印 / 存为 PDF</button></div>
+<div id="drop" class="drop screen"><svg><use href="#i-up"/></svg><div><strong>选择或拖入历史 CSV</strong><div class="dim">UTF-8 · 最多 24 MB，25 万行 · 一次一份</div></div><input hidden id="file" type="file" accept=".csv,text/csv">
+<div class="inline"><button class="primary" id="choose">选择文件</button><button id="demo" class="lite">查看示例</button></div></div>
+<div id="reportError" class="error screen" role="alert" hidden></div>
+<div class="sheet blank screen" id="empty">
+<div class="miniChart" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+<h2>选择文件后生成报告</h2>
+<p class="sub">查看市电中断片段、估算输出电量和缺失时段。<br>示例使用虚构数据，不会读取当前设备。</p>
+</div>
+<div id="reportData" hidden>
+<div class="controls screen"><label>设备<select id="device"></select></label>
+<label>采样间隔（秒）<input type="number" min="1" max="3600" step="1" value="10" id="interval"></label><button class="text" id="clear">清除数据</button></div>
+<div id="reportBody">
+<div class="inline range"><strong id="origin"></strong><span id="dates"></span></div>
+<div id="metrics" class="metrics"></div>
+<div class="sheet graph">
+<div class="inline between"><h2>供电与电量</h2><span class="dim" id="rowCount"></span></div>
+<div class="legend" id="legend"></div>
+<div id="timeline" role="img" aria-label="上方为电量变化，下方为供电分类时间轴"></div>
+<p id="observation" class="callout"></p>
+</div>
+<div class="sheet history"><div class="inline between"><h2>值得回看的时段</h2><span class="dim" id="periodNote"></span></div>
+<table><thead><tr><th>类别</th><th>开始</th><th>结束</th><th>持续</th></tr></thead><tbody id="periods"></tbody></table>
+</div>
+<div class="sheet notes">
+<h2>如何读这份报告</h2>
+<p id="explain"></p><p id="quality"></p>
+<p>按设备显示名称分组，同名设备可能混合，请按设备单独导出。时刻按本机时区显示。CSV 不包含每条记录的新鲜度，结果仅描述已记录的状态，不能验证监控在线率、实际断电次数或 UPS 保护效果。</p>
+<p class="screen">导出的 PDF 会保留报告日期、用电汇总和图表。分享前请核对内容，并在打印设置中关闭页眉和页脚，以免带出本地路径。</p>
+</div></div>
+</div>
+</section>
+</main>
+<footer class="wrap"><span>River3Monitor　·　免费工具箱 1.2</span><span>独立工具，与设备厂商无隶属关系　·　关闭页面即清空本页数据</span></footer>
+<script id="core">
+"use strict";
+const R3 = (() => {
+  const header = "ts,time,device,source,grid,soc,out_w,in_w,remain_min,temp";
+  const maxBytes = 24 * 1024 * 1024;
+  const fail = (msg) => { throw new Error(msg); };
+  const need = (ok, msg) => { if (!ok) fail(msg); };
+  const number = (s, min, max, line) => {
+    if (s === "") return null;
+    const n = Number(s);
+    need(/^-?\d+(?:\.\d+)?$/.test(s) && Number.isFinite(n) && n>=min && n<=max,
+      "第 "+line+" 条记录的数字格式或范围异常，请重新导出原始 CSV。");
+    return n;
+  };
+  function csv(text) {
+    need(typeof text==="string" && text.length<=maxBytes && !text.includes("\0"),"请选择不超过 24 MB 的 UTF-8 CSV。");
+    text = text.replace(/^\uFEFF/,"");
+    const devices = new Map();
+    let line=0, field="", row=[], quoted=false, ended=false;
+    function cell(){
+      need(row.length < 10,"列数过多。请直接使用历史分析页导出的 CSV。");
+      row.push(field); field=""; ended=false;
+    }
+    function finish(){
+      cell();
+      const r=row; row=[];
+      if(r.length===1 && r[0]==="")return;
+      line++;
+      if(line===1){
+        need(r.length===10 && r.join(",")===header,"列名不匹配。请从 River3Monitor V3 的历史分析页重新导出 CSV。");
+        return;
+      }
+      need(line<=250001,"超过 25 万行。请选择较短的导出时段。");
+      need(r.length===10,"第 "+line+" 条记录的列数不正确。");
+      const [ts,,device,source,grid,soc,out,inp,remain,temp]=r;
+      need(/^\d{9,10}$/.test(ts) && Number(ts)>=946684800 && Number(ts)<4102444800,
+        "第 "+line+" 条记录的时间戳不在有效范围内。");
+      need(["1","0",""].includes(grid),"第 "+line+" 条记录含有未知的供电标记。");
+      need(device.trim().length>0 && device.length<=256 && source.length<=64, "设备或数据源字段异常。");
+      const point={t:Number(ts),g:grid==="1"?1:grid==="0"?0:null,
+        s:number(soc,0,100,line),w:number(out,0,1e6,line),source};
+      number(inp, -1e6,1e6,line);number(remain,-1,1e7,line);number(temp,-273.15,1000,line);
+      if(!devices.has(device)){
+        need(devices.size<24,"设备数超过 24 台。请分设备导出。");
+        devices.set(device,[]);
+      }
+      devices.get(device).push(point);
+    }
+    for(let i=0;i<text.length;i++){
+      const c=text[i];
+      if(quoted) {
+        if(c==='"'){
+          if(text[i+1]==='"'){field+='"';i++;}
+          else {quoted=false;ended=true;}
+        } else field+=c;
+      } else if(c===',')cell();
+      else if(c==='\r'||c==='\n'){if(c==='\r'&&text[i+1]==='\n')i++;finish();}
+      else if(!ended && c==='"' && field==="")quoted=true;
+      else {need(!ended && c!=='"', "CSV 引号不完整，请重新导出。");field+=c;}
+      need(field.length<=512,"CSV 字段过长。请选择由本程序直接导出的文件。");
+    }
+    need(!quoted,"CSV 尾部不完整，请重新导出。");
+    if(field!==""||row.length||ended)finish();
+    need(devices.size,"文件中没有历史采样。请扩大导出时间范围。");
+    return [...devices.values()].map(points => {
+      points.sort((a,b)=>a.t-b.t);
+      const rows=[];
+      let duplicates=0, conflicts=0;
+      for (const point of points) {
+        const last=rows[rows.length-1];
+        if (!last || point.t!==last.t){rows.push(point);continue;}
+        duplicates++;
+        if (!last.conflict && (point.g!==last.g||point.s!==last.s||point.w!==last.w||point.source!==last.source)) {
+          Object.assign(last,{s:null,w:null,g:null,conflict:true});
+          conflicts++;
+        }
+      }
+      return {rows,duplicates,conflicts};
+    });
+  }
+  function summary(set, poll=10) {
+    need(Number.isInteger(poll) && poll>=1 && poll<=3600,"采样间隔请输入 1 到 3600 之间的整数秒。");
+    const {rows,duplicates,conflicts}=set;
+    need(rows.length>=2,"这台设备只有一个采样时刻，暂时无法计算时长。请扩大导出范围。");
+    const start=rows[0].t, end=rows.at(-1).t, span=end-start, maxGap=Math.max(15,poll*3);
+    const periods=[];
+    let online=0,off=0,gap=0,unknown=0,wh=0,wSeconds=0,peak=null,minSoc=null,outages=0,longest=0;
+    for(let i=0;i<rows.length;i++){
+      const a=rows[i];
+      if(a.s!==null)minSoc=minSoc===null?a.s:Math.min(minSoc,a.s);
+      if(a.w!==null)peak=peak===null?a.w:Math.max(peak,a.w);
+      if(!i)continue;
+      const b=rows[i-1], dt=a.t-b.t;
+      let state="unknown";
+      if(dt>maxGap){gap+=dt;state="gap";}
+      else {
+        const compatible=!a.conflict && !b.conflict && a.source===b.source;
+        if(compatible && a.g===1 && b.g===1){online+=dt;state="online";}
+        else if(compatible && a.g===0 && b.g===0){off+=dt;state="off";}
+        else unknown+=dt;
+        if (compatible && a.w!==null && b.w!==null){
+          wh+=(a.w+b.w)*0.5*(dt/3600);
+          wSeconds+=dt;
+        }
+      }
+      const last=periods.at(-1);
+      // Adjacent long intervals share an actual sample. Keep that evidence visible in the table.
+      if(last && last.state===state && state!=="gap")last.end=a.t;
+      else {
+        periods.push({state,start:b.t,end:a.t});
+        if(state==="off")outages++;
+      }
+      if(state==="off")longest=Math.max(longest,a.t-periods.at(-1).start);
+    }
+    return {start,end,span,maxGap,online,off,gap,unknown,wh:wSeconds?wh:null,wSeconds,peak,minSoc,outages,longest,
+      periods,rows,duplicates,conflicts,coverage:(online+off)/span};
+  }
+  function demo() {
+    const data=[header];
+    for(let i=0;i<=2160;i++){
+      if(i>1310&&i<1370)continue;
+      const t=Date.UTC(2026,10,3,0,0,0)/1000+i*10;
+      const loss=(i>=265&&i<=379)||(i>=1615&&i<=1680);
+      const soc=i<265?98:i<=379?98-(i-265)*0.15:i<800?Math.min(98,81+(i-379)*0.08):
+                i<1615?98:i<=1680?98-(i-1615)*0.16:Math.min(98,87.6+(i-1680)*0.06);
+      const power=58+9*Math.sin(i*.024)+4*Math.cos(i*.072)+((i>670&&i<1080)?48:0)+(i>1500?9:0);
+      data.push([t,"","sample","ble",i>990&&i<1000?"":loss?0:1,soc.toFixed(1),Math.round(power),loss?0:125,"",26].join(","));
+    }
+    return csv(data.join("\r\n"));
+  }
+  const sources = {B:"蓝牙",L:"本机电池",A:"App 云端",P:"OpenAPI",H:"市电心跳",U:"待识别"};
+  const states = {
+    F:["尚未配置","在「数据源与账号」查看连接检查，按所选方式补齐信息。使用蓝牙时先到蓝牙工具绑定自己的设备，再填写序列号和本机身份。"],
+    C:["检查本机配置","先保留原配置，使用最初设置软件的 Windows 账户打开。若仍有凭据读取警告，请暂停覆盖保存并联系售后。"],
+    D:["后台未连接","先确认正在使用原安装目录中的配置并核对自动关机策略。没有安全告警时，再从「系统诊断」启动后台。仅打开界面无法证明设备正在采样。"],
+    W:["等待首个样本","保持设备开启，等待至少 3 个采样周期。仍无读数时，检查设备身份和数据源。"],
+    S:["没有新样本","检查电脑时钟和设备连接。等待样本时间向前推进，旧读数和重复刷新不能证明监控有效。"],
+    O:["设备离线","确认设备供电和位置，避免多个客户端抢占连接。不要拔掉电源来测试。"],
+    G:["市电状态待确认","已有设备读数，但市电状态未知或尚在变化。核对设备与数据源，等待状态稳定，暂时不要据此开启自动关机。"],
+    R:["正在接收数据","核对当前设备和供电状态，等 3 次读数连续更新后再验收。"]
+  };
+  const tasks = {
+    E:["登录自启已注册","已检测到启用的登录任务，命令和配置路径匹配。仍需在下次正常登录时确认。"],
+    M:["未找到登录任务","收到连续 3 次新采样后，可在新版「系统诊断」点击「启用登录自启」。只想手动监控可保留现状。"],
+    D:["登录任务已禁用","检查任务是否由你主动禁用。希望恢复时，请优先使用已核验的原版本维护入口。"],
+    N:["登录触发器无效","没有启用的登录触发器。请保留配置，在确认安全后使用原安装渠道进行维护。"],
+    T:["启动目标不匹配","请核对软件安装目录和配置位置。保留原任务及配置，不要直接删除同名任务。"],
+    U:["无法核实自启","访问权限或任务计划程序查询异常。请用安装时的 Windows 用户重试，不要把它当成任务缺失。"],
+    Q:["尚未检查自启","等待约一分钟后刷新诊断。仅检查读数的模式不会验证登录任务。"]
+  };
+  const safety={O:"自动关机关闭",A:"自动关机已启用",D:"演练模式",U:"自动关机状态未知"};
+  const channels={B:"蓝牙连接时，请确认电脑蓝牙已开，暂时断开手机或其他正在连接设备的客户端。",
+    L:"Windows 可能报告电脑内置电池，请先核对实际连接的 UPS。",
+    A:"核对账号所在区域及网络，勿向他人发送密码。",
+    P:"请在本机核对服务区域和凭据是否有效。",
+    H:"请单独核对心跳发送端及其供电状态。",U:"请先在桌面端确认数据源。"};
+  const bad="售后码无法识别。请复制完整的 R3S1 短码，或手动选择下方症状。";
+  function interpret(raw){
+    const code=String(raw).trim().toUpperCase();
+    const match=/^R3S1-([BLAPHU])([FCDWSOGR])([EMDNTUQ])([0-3])([OADU])$/.exec(code);
+    need(match,bad);
+    const [,src,state,task,n,safe]=match;
+    need((state==="R" || n==="0")&&(!"FD".includes(state)||safe==="U")&&(!"WSOGR".includes(state)||safe!=="U"),bad);
+    const good = state==="R" && n==="3" && src!=="U";
+    const ready=good && task==="E";
+    return {code,ready,src,state,task,n,safe,source:sources[src],safety:safety[safe],
+      title:good?"已收到连续 3 次采样":states[state][0],taskTitle:tasks[task][0],
+      note:good?"请核对设备和供电状态。售后码只反映复制时的状态，无法证明此刻仍在线。":states[state][1],
+      taskNote:tasks[task][1], channel:channels[src],
+      text:["River3Monitor V3 · 免费版支持", "售后码 "+code, "数据源 "+sources[src],
+        "采样 "+(good?"连续更新":states[state][0])+"（"+n+"/3）","自启 "+tasks[task][0],safety[safe]].join("\n")};
+  }
+  return Object.freeze({header,maxBytes,csv,summary,demo,interpret});
+})();
+</script>
+<script id="ui">
+"use strict";
+(() => {
+  const $ = id => document.getElementById(id);
+  const all = s=>Array.from(document.querySelectorAll(s));
+  function node(tag,name,text){
+    const e=document.createElement(tag);
+    if(name)e.className=name;
+    if(text!==undefined)e.textContent=text;
+    return e;
+  }
+  function openPage(page){
+    if(!["guide","support","report"].includes(page))return;
+    for(const b of all("[data-page]")){
+      const current=b.dataset.page===page;
+      if(current)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current");
+      $(b.dataset.page).hidden=!current;
+    }
+    $(page+"Title").focus({preventScroll:true});window.scrollTo(0,0);
+    if(page==="report")draw();
+  }
+  for(const b of all("[data-page],[data-go]"))b.onclick=()=>openPage(b.dataset.page||b.dataset.go);
+  const paths={
+    ble:{
+      check:"电脑需要低功耗蓝牙适配器。保持设备开启并靠近电脑，暂时断开正在连接它的其他客户端。",
+      how:["在「设置与工具 → 蓝牙工具」点击扫描。核对设备名称和地址，选中自己的设备，点击绑定。",
+        "回到「数据源与账号」，选择 ble，填写设备信息页中的序列号 SN。核对绑定的蓝牙地址。",
+        "首次获取用户 ID 时，按界面提示在本机填写自己的 App 账号并核对区域。已有用户 ID 可直接在本机填写。确认自动关机关闭后，点击「保存并连接」。"],
+      note:"扫描只发现附近设备，绑定只写入草稿。首次获取身份可能联网，本机会缓存用户 ID。选择 auto 时还可能回退到云端。",
+      action:"已核对蓝牙设备并提交连接"
+    },
+    local:{
+      check:"先核对具体型号、数据端口和厂商说明。只有 Windows 能识别为 UPS 的设备才能尝试本机电池模式。普通 USB 充电接口无法用于此步骤。",
+      how:["按设备说明连接支持数据传输的 USB 线。在 Windows 中确认能识别对应 UPS。",
+        "打开「设置与工具 → 数据源与账号」，选择 local。该方式读取 Windows 报告的电池状态，可能没有功率数据。",
+        "核对自动关机关闭后点击「保存并连接」。将读数与设备屏幕核对，确认没有误用笔记本自带电池。"],
+      note:"本机模式无法保证区分所有电池。无法确认具体设备时改用蓝牙，不要据此开启自动关机。",
+      action:"已核实 Windows 识别的是目标 UPS"
+    },
+    cloud:{
+      check:"确认当前设备已关联你自己的 EcoFlow App 账号，电脑与设备均能联网。云端延迟和服务可用性会影响数据更新。",
+      how:["打开「设置与工具 → 数据源与账号」，选择 app。填写设备信息页显示的序列号 SN。",
+        "只在本机填写自己的账号和密码，核对账号区域。连接会向相应厂商服务发送登录请求。",
+        "保持自动关机关闭，点击「保存并连接」。保持网络畅通，等待第一条设备读数。"],
+      note:"登录失败时先核对区域和网络。请勿把密码、密钥或配置文件发给售后。",
+      action:"已核对账号区域并提交连接"
+    }
+  };
+  let method="ble",step=0,done=[false,false,false,false];
+  const names=["准备","安装","连接","验收"];
+  const checklist=()=>{
+    const p=paths[method];
+    return [
+      ["先确认设备和安装包",[p.check,"使用受支持的 64 位 Windows。升级前将原配置、state 和历史数据库备份到自己可控的位置。","仅从可信的项目发布页获取安装包。对照渠道公布的版本、签名发布者和校验值。"],
+        "如遇安全软件拦截、签名不符或安装包来历不明，请暂停安装并打开「自助排查 → 安全软件拦截」。", "我已核对连接方式和安装包来源"],
+      ["安装到当前 Windows 账户",["确认没有正在进行的保护操作或倒计时。新用户优先使用默认的当前用户目录，升级时核对原安装目录。","首次安装请先完成设备配置。升级时可选择为已有配置注册登录自启，未勾选会保留原有任务。","完成后打开桌面端。新安装需要配置数据源。若提示原配置不可读，请暂停保存。"],
+        "工具箱没有安装功能。只有安装器和桌面端能执行安装或连接。旧版界面可能与本指南略有差异。","桌面端已打开，原配置无读取警告"],
+      ["连接自己的设备",p.how,p.note,p.action],
+      ["核对三次新采样",["在「设置与工具 → 系统诊断」确认后台已连接，数据源与实际一致，连续采样达到 3/3。旧版请核对设备读数的更新时间连续变化。","对照设备屏幕核实市电状态。想要自动监控时，在系统诊断点击「启用登录自启」，确认任务有效，下次正常登录时复核。","首次验收保持自动关机关闭。按需单独配置通知。确认历史中有记录后，可以导出 CSV 到「供电报告」。"],
+        "这里只记录你的自查进度，无法验证电脑或设备的真实状态。不要通过拔电、重启或实际关机测试。","已核对连续读数、自启选择和自动关机状态"]
+    ];
+  };
+  function guide(){
+    const [title,list,note,action]=checklist()[step];
+    $("stepNo").textContent="STEP 0"+(step+1)+"  /  04";
+    $("stepTitle").textContent=title;
+    $("instructions").replaceChildren(...list.map(t=>node("li","",t)));
+    $("notice").textContent=note;
+    $("verify").hidden=step!==0;
+    $("confirm").disabled=step===0&&hashBlocked;
+    $("notice").classList.toggle("warn",step===0 || step===3 || (method==="local"&&step===2));
+    $("confirmLabel").textContent=action;$("confirm").checked=done[step];
+    $("prev").disabled=step===0;
+    $("next").textContent=step<3?"下一步 →":done.every(Boolean)?"查看供电报告 →":"返回未完成步骤";
+    $("next").disabled=!done[step];
+    const count=done.filter(Boolean).length;
+    $("progress").value=count;$("count").textContent=count+" / 4";
+    $("guideNote").textContent=count===4?"已完成手动核对。请以桌面端的实时状态为准。":"进度仅保留在当前页面。请按实际情况勾选。";
+    $("steps").replaceChildren(...names.map((t,i)=>{
+      const b=node("button",done[i]?"done":"");
+      b.append(node("span","idx",done[i]?"✓":String(i+1)),node("span","",t));
+      b.setAttribute("aria-label",t+(done[i]?"，已核对":"，未核对"));
+      if(step===i)b.setAttribute("aria-current","step");
+      b.onclick=()=>jump(i);return b;
+    }));
+    for(const b of all("[data-method]"))b.setAttribute("aria-pressed",String(method===b.dataset.method));
+  }
+  function jump(i){ step=i;guide();$("stepTitle").focus({preventScroll:true});if(window.innerWidth<=750)$("stepNo").scrollIntoView({block:"start"}); }
+  for(const b of all("[data-method]"))b.onclick=()=>{
+    if(method===b.dataset.method)return;
+    method=b.dataset.method;done=[false,done[1],false,false];step=0;guide();
+  };
+  $("prev").onclick=()=>jump(Math.max(0,step-1));
+  $("next").onclick=()=>{if(!done[step])return;if(step<3)jump(step+1);else if(done.every(Boolean))openPage("report");else jump(done.indexOf(false));};
+  $("confirm").onchange=()=>{done[step]=$("confirm").checked; if(!done[step]) for(let i=step+1;i<4;i++)done[i]=false; guide();};
+  let hashRevision=0,hashBlocked=false;
+  function invalidateHash(clear=false){
+    ++hashRevision;
+    if(clear){ $("expected").value=""; $("packageFile").value=""; }
+    $("compare").disabled=false;
+    $("hashStatus").replaceChildren();
+    $("hashStatus").className="";
+    hashBlocked=!!($("expected").value.trim() || $("packageFile").files.length);
+    if(hashBlocked)done.fill(false);
+    guide();
+  }
+  $("expected").oninput=()=>invalidateHash();
+  $("packageFile").onchange=()=>invalidateHash();
+  $("clearHash").onclick=()=>invalidateHash(true);
+  $("compare").onclick=async()=>{
+    const revision=++hashRevision;
+    const blob=$("packageFile").files[0];
+    const expected=$("expected").value.trim().toLowerCase();
+    const status=$("hashStatus");
+    function say(msg,ok=false){
+      if(revision!==hashRevision)return;
+      status.className=ok?"callout":"callout warn";
+      status.textContent=msg;hashBlocked=!ok;
+      if(!ok)done.fill(false);
+      guide();
+    }
+    if(!/^[a-f0-9]{64}$/.test(expected))return say("请从原渠道复制完整的 64 位十六进制校验值。");
+    if(!blob || !/\.(exe|zip)$/i.test(blob.name) || !blob.size || blob.size>128*1024*1024)
+      return say("请选择未被拦截且大小在 128 MB 以内的非空 ZIP 或 EXE 文件。");
+    if(!globalThis.crypto?.subtle)return say("当前浏览器不支持本地校验。请升级浏览器，或使用 Windows 自带的文件校验工具。");
+    $("compare").disabled=true;
+    say("正在本地核对文件，请稍候。");
+    try{
+      const bytes=new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256",await blob.arrayBuffer()));
+      const actual=Array.from(bytes,x=>x.toString(16).padStart(2,"0")).join("");
+      if(revision!==hashRevision)return;
+      if(actual===expected)say("校验值一致。还需核对发布者和数字签名。如有告警，请停止安装并保留隔离。",true);
+      else say("校验值不一致，暂停安装。请在原渠道核对版本、文件类型和下载来源。");
+    }catch{say("无法读取文件或完成核对。请暂停安装并检查是否存在安全告警。");}
+    finally{if(revision===hashRevision)$("compare").disabled=false;}
+  };
+  $("resetGuide").onclick=()=>{done.fill(false);invalidateHash(true);$("verify").open=false;jump(0);};
+  guide();
+  const issues=[
+    ["后台未连接","先核对后台和配置",["在「设置与工具 → 数据源与账号」检查当前来源。首次使用请先按安装指南填写必要信息。","核对电源策略和原配置。未遇到安全拦截时，可在「系统诊断」尝试启动后台一次。","后台已连接后，等待连续 3 次新采样。仍未连接时生成下方售后说明。"],"出现安全软件告警时，先按「安全软件拦截」处理。不要反复启动。"],
+    ["安全软件拦截","暂停安装，保留隔离",["不要恢复、放行或重复运行告警文件。保持安全软件正常开启。","记录软件版本、告警名称、拦截时间和文件名。截图时遮盖 Windows 用户名、完整路径及其他隐私。","通过项目反馈页联系支持，核对发布者、文件校验值和复核进度。等待经核验的发布包。"],"仅凭告警名称无法认定误报。此工具不会执行或修复被拦截的程序。"],
+    ["找不到设备","检查蓝牙和连接占用",["确认 Windows 已启用蓝牙，设备开启且靠近电脑。暂时断开其他正在连接它的客户端。","进入「蓝牙工具」手动扫描，核对是自己的设备再绑定。首次连接要填写设备信息页的 SN。","若扫描按钮灰色且后台未连接，可能是旧版需要先启动后台。请联系原渠道确认支持首装扫描的版本。"],"不要把设备序列号、蓝牙地址、账号密码或用户 ID 发给售后。"],
+    ["无新样本","区分后台连接和设备更新",["查看设备是否在线，检查 Windows 时间和数据源。勿仅凭托盘电量判断监控有效。","蓝牙要检查连接占用，云端要核对账号区域和网络，本机电池要确认 Windows 识别了正确的 UPS。","等待至少 3 个采样周期。仍无新读数时保留原配置，复制售后码。"],"数据恢复后再次确认市电状态。旧历史记录无法证明监控仍在运行。"],
+    ["登录后没启动","核对登录任务",["先查看系统诊断的自启行。任务缺失、已禁用、目标不匹配和查询失败需要分别处理。","如主动选择手动运行，可保留现状。若计划自动运行，请确认登录账户和安装时一致。","确认可信安装包且已备份后，可使用原维护入口核对「登录后自动监控」。下次正常登录时验证，无需现在注销。"],"后台当前在运行，也可能缺失登录任务。请勿直接删除或覆盖同名任务。"],
+    ["配置无法读取","保留原配置和历史",["先暂停保存和自动修复。核对是否使用了安装时的 Windows 账户和原目录。","部分凭据可能绑定原 Windows 账户。跨电脑或跨账户复制配置后，需在本机重新配置自己的凭据。","请先向原渠道确认恢复步骤，再从自己保管的备份恢复。"],"售后无需你的 config.toml、日志、数据库、用户 ID 或密码。"],
+    ["安装异常","按安装器编号处理",["R3-I40　升级检查或迁移未完成。保留备份，核对账户、历史文件和目录权限。R3-I41　请检查原配置。","R3-I42　注册登录任务后无法确认，或遇到同名任务。请核对原安装路径，不要直接删除任务。","R3-I43　后台未按时响应。先检查安全软件是否拦截。若没有告警，再到系统诊断核对进程与数据源。"],"这些结果都不能证明监控已经恢复。处理完毕请重新检查三次连续采样。"],
+    ["免费重新获取","从项目发布页核对版本",["重装或换机无需注册码。请直接查看项目公布的免费版本、兼容清单和发布状态。","确认安装包已完成复核且未撤回，再核对发布者、签名和对应文件的 SHA-256。暂缓发布时请勿使用第三方镜像。","请先备份原配置和历史。换电脑或 Windows 账户后，可能需要重新在本机填写凭据。"],"当前预览包只有离线工具。本次 Windows 原生候选仍待复核。"]
+  ];
+  let baseText="";
+  function syncText(){
+    $("summary").value=baseText+"\n系统 "+$("system").value;
+    $("copyStatus").textContent="";
+  }
+  function result(tag,title,children,text){
+    $("resultTag").textContent=tag;$("resultTitle").textContent=title;
+    $("resultBody").replaceChildren(...children);baseText=text;syncText();
+  }
+  function markIssue(num){
+    all("#issues button").forEach((b,i)=>b.setAttribute("aria-pressed",String(i===num)));
+  }
+  function issue(i,focus=true){
+    $("fictional").hidden=true;
+    const [name,title,list,note]=issues[i],ol=node("ol");
+    $("contact").hidden=false;
+    ol.append(...list.map(v=>node("li","",v)));
+    $("code").value="";$("badCode").hidden=true;markIssue(i);
+    result("按症状排查",title,[ol,node("p",i===1?"callout warn":"callout",note)],
+      "River3Monitor V3 · 免费版支持\n问题 "+name+"\n售后码 未提供\n请告知下一步核对方法。");
+    if(focus)$("resultTitle").focus();
+  }
+  issues.forEach(([t],i)=>{const b=node("button","",t);b.onclick=()=>issue(i);$("issues").append(b);});issue(0,false);
+  function read(){
+    $("fictional").hidden=true;
+    const installer=/^R3-I(4[0-3])$/i.exec($("code").value.trim());
+    if(installer){
+      const ref="R3-I"+installer[1];
+      const [title,first,second]={
+        "40":["升级检查或迁移未完成","保留原目录、配置与历史备份，暂时不要反复覆盖安装。","如提示尚未替换程序文件，可在原目录点击「只读检查升级兼容性」。若程序已复制，核对数据库和写入权限，再到开始菜单检查监控。只反馈诊断编号，不发送原始日志。"],
+        "41":["配置检查未完成","请先保留原配置。核对是否使用原 Windows 账户，查看有无凭据读取警告。","若仍有警告，停止保存。请通过项目反馈页确认恢复方法。不要发送密码、密钥或配置。"],
+        "42":["登录自启未确认","同名任务可能指向其他安装目录。原任务和配置先保留，不要直接删除。","在「系统诊断」核对自启、权限和所用 Windows 账户。单独检查当前后台是否已有新读数。"],
+        "43":["后台启动未确认","先查看是否有安全告警。有告警请保留隔离并停止尝试，选择「安全软件拦截」。","若没有告警，在「系统诊断」查看后台状态、自动关机策略和数据源，不要反复启动。"]
+      }[installer[1]];
+      $("contact").hidden=false;$("badCode").hidden=true;markIssue(6);$("code").value=ref;
+      const steps=node("ol");steps.append(node("li","",first),node("li","",second));
+      result("安装诊断　/　"+ref,title,[steps,node("p","callout warn","安装结束不能证明监控已恢复。处理后请核对设备及 3 次新样本。")],
+        "River3Monitor V3 · 免费版支持\n问题 "+title+"\n安装编号 "+ref+"\n请告知下一步核对方法。");
+      $("resultTitle").focus();return;
+    }
+    let d;try{d=R3.interpret($("code").value);}catch(error){
+      $("badCode").textContent=error.message;$("badCode").hidden=false;
+      $("code").value="";markIssue(-1);$("contact").hidden=true;
+      result("等待输入","请重新核对短码",[node("p","sub","也可以直接选择症状。")],"");return;
+    }
+    markIssue(-1);$("badCode").hidden=true;$("contact").hidden=false;
+    $("code").value=d.code;
+    const nodes=[node("p","sub",d.source+" · 连续采样 "+d.n+"/3 · "+d.safety),node("p","callout",d.note),
+      node("h3","",d.taskTitle),node("p","sub",d.task==="M"&&(d.safe!=="O"||d.n!=="3"||d.src==="U")?"请先核对电源策略和连续采样情况。如仅手动监控，可保留现状。":d.taskNote)];
+    if(!d.ready||d.src==="L")nodes.push(node("p","sub",d.channel));
+    if(d.safe==="A")nodes.push(node("p","callout warn","自动关机已启用。如有倒计时，请优先在桌面端查看和处理，勿依赖此离线页取消操作。"));
+    result("售后码　/　"+d.code,d.title,nodes,d.text);$("resultTitle").focus();
+  }
+  $("code").addEventListener("keydown",e=>{if(e.key==="Enter")read();});
+  $("code").oninput=()=>{$("fictional").hidden=true;markIssue(-1);$("badCode").hidden=true;$("contact").hidden=true;result("等待解读","请点击解读",[node("p","sub","只接受新版桌面端生成的售后短码。")],"");};
+  $("read").onclick=read;$("system").onchange=syncText;
+  $("copy").onclick=async()=>{
+    syncText();
+    try{await navigator.clipboard.writeText($("summary").value);$("copyStatus").textContent="已复制。请在发送前再次检查。";}
+    catch{$("summary").select();$("copyStatus").textContent="已选中说明。请按 Ctrl+C 复制，或保存为 TXT。";}
+  };
+  $("txt").onclick=()=>{
+    syncText();
+    const url=URL.createObjectURL(new Blob(["\uFEFF"+$("summary").value],{type:"text/plain;charset=utf-8"}));
+    const a=node("a");a.href=url;a.download="River3-Support.txt";a.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1500);
+  };
+
+  const words={online:"市电正常",off:"市电中断",gap:"采样空白",unknown:"状态不明"};
+  const colors={online:"#47ac83",off:"#e38a3c",gap:"#9da7aa",unknown:"#9780b6"};
+  const pad=n=>String(n).padStart(2,"0");
+  function stamp(t,format="full"){
+    const d=new Date(t*1000),date=pad(d.getMonth()+1)+"/"+pad(d.getDate()),time=pad(d.getHours())+":"+pad(d.getMinutes());
+    if(format==="short")return time;
+    if(format==="day")return date;
+    return (format==="full"?d.getFullYear()+"/":"")+date+" "+time+":"+pad(d.getSeconds());
+  }
+  function duration(s){
+    if(!s)return "0 秒";
+    const d=Math.floor(s/86400),h=Math.floor(s/3600)%24,m=Math.floor(s/60)%60;
+    return (d?d+"天":"")+(h?h+"时":"")+(m?m+"分":"")+(s%60?s%60+"秒":"");
+  }
+  const pct=n=>n>0.999 && n<1?">99.9%":n>0 && n<0.001?"<0.1%":(100*n).toFixed(1)+"%";
+  const value=(x,s)=>x===null?"—":x+s;
+  let sets=[],demo=false,active=null,generation=0;
+  function draw(){
+    if(!active || $("report").hidden || $("reportBody").hidden)return;
+    const s=active;
+    const ns="http://www.w3.org/2000/svg";
+    const width=Math.max(260,Math.round($("timeline").clientWidth)),left=38,right=9,height=215,span=width-left-right;
+    const x=t=>left+(t-s.start)*span/s.span;
+    const svg=document.createElementNS(ns,"svg");
+    svg.setAttribute("viewBox","0 0 "+width+" "+height);
+    function el(name,attrs,text){
+      const e=document.createElementNS(ns,name);
+      for(const [key,value] of Object.entries(attrs))e.setAttribute(key,String(value));
+      if(text!==undefined)e.textContent=text;
+      svg.append(e);return e;
+    }
+    const y=n=>139-n*1.22;
+    for(const n of [0,25,50,75,100]){
+      el("line",{x1:left,y1:y(n),x2:width-right,y2:y(n),stroke:"var(--line)","stroke-width":1,"stroke-dasharray":"3 5"});
+      el("text",{x:29,y:y(n)+4,"text-anchor":"end"},n+"%");
+    }
+    const bins=new Array(Math.floor(span)+1);
+    let previous=null,block=0;
+    for(const p of s.rows){
+      if(p.s===null || !previous || previous.source!==p.source || p.t-previous.t>s.maxGap)block++;
+      if(p.s!==null){
+        const i=Math.floor(x(p.t)-left);
+        if(!bins[i])bins[i]={start:block,end:block,min:p.s,max:p.s,last:p.s};
+        else {const b=bins[i];b.min=Math.min(p.s,b.min);b.max=Math.max(p.s,b.max);b.last=p.s;b.end=block;}
+      }
+      previous=p;
+    }
+    let path="",peaks="",lastBlock=-1;
+    bins.forEach((b,i)=>{
+      const X=i+left;
+      path+=(lastBlock===b.start?"L":"M")+X+" "+y(b.last).toFixed(2);
+      peaks+="M"+X+" "+y(b.min).toFixed(2)+"V"+y(b.max).toFixed(2);
+      lastBlock=b.end;
+    });
+    if(path)el("path",{d:path+peaks,fill:"none",stroke:"var(--green)","stroke-width":2.1});
+    else el("text",{x:left+span/2,y:80,"text-anchor":"middle"},"暂无可用电量");
+    // Summarize sub-pixel intervals without growing the DOM with the CSV.
+    const bar=new Array(Math.floor(span));
+    const rank={online:0,unknown:1,gap:2,off:3};
+    for(const p of s.periods){
+      const start=Math.floor(x(p.start)-left),end=Math.min(bar.length,Math.ceil(x(p.end)-left));
+      for(let i=start;i<end;i++)if(!bar[i]||rank[p.state]>rank[bar[i]])bar[i]=p.state;
+    }
+    for(let i=0;i<bar.length;){
+      let j=i+1;while(j<bar.length && bar[j]===bar[i])j++;
+      el("rect",{x:left+i,y:154,width:j-i,height:15,fill:colors[bar[i]]});i=j;
+    }
+    const ticks=width<430?2:width<720?4:6;
+    for(let i=0;i<=ticks;i++){
+      const t=s.start+Math.round(i*s.span/ticks),align=i===0?"start":i===ticks?"end":"middle";
+      el("text",{x:x(t),y:188,"text-anchor":align},stamp(t,"short"));
+      if(stamp(s.start,"day")!==stamp(s.end,"day"))el("text",{x:x(t),y:204,"text-anchor":align},stamp(t,"day"));
+    }
+    $("timeline").replaceChildren(svg);
+  }
+  function showReport(){
+    $("reportBody").hidden=true;$("reportError").hidden=true;$("print").disabled=true;
+    active=null;
+    if(!sets.length)return;
+    let s;
+    try{s=R3.summary(sets[Number($("device").value)],$("interval").valueAsNumber);}
+    catch(error){problem(error.message);return;}
+    active=s;$("reportBody").hidden=false;$("print").disabled=false;
+    $("origin").classList.toggle("warn",demo);
+    $("origin").textContent=demo?"示例数据 · 未连接设备":"本地 CSV · 设备 "+(Number($("device").value)+1);
+    $("dates").textContent=stamp(s.start)+" — "+stamp(s.end)+"　·　"+duration(s.span);
+    $("rowCount").textContent=s.rows.length.toLocaleString("zh-CN")+" 个采样时刻";
+    const energy=s.wh===null?"—":s.wh>=1000?(s.wh/1000).toFixed(2)+" kWh":s.wh>0&&s.wh<0.1?"<0.1 Wh":s.wh.toFixed(1)+" Wh";
+    const metrics=[
+      ["可判定时长占比",pct(s.coverage),"覆盖 "+duration(s.online+s.off)],
+      ["市电中断记录",s.off?duration(s.off):"无连续记录",s.outages+" 段 · 最长 "+duration(s.longest)],
+      ["估算输出电量",energy,"功率覆盖 "+pct(s.wSeconds/s.span)],
+      ["最低记录电量",value(s.minSoc,"%"),"峰值输出 "+value(s.peak," W")]
+    ];
+    $("metrics").replaceChildren(...metrics.map(([a,b,c])=>{const div=node("div",b.length>9?"metric compact":"metric");div.append(node("span","",a),node("b","",b),node("span","dim",c));return div;}));
+    $("legend").replaceChildren(...Object.keys(words).map(k=>{
+      const label=node("span","",words[k]+" "+duration(s[k])),i=node("i");
+      i.style.setProperty("--color",colors[k]);label.prepend(i);return label;
+    }));
+    $("observation").textContent=(s.off?"记录中有 "+s.outages+" 段连续市电中断，最长 "+duration(s.longest)+"。":"没有读到连续的市电中断记录。")+
+      (s.gap+s.unknown?"有 "+duration(s.gap+s.unknown)+" 未计入市电正常或中断，不能推断这段时间的实际供电情况。":"本段数据没有跨过设定阈值的空白时段。");
+    const featured=s.periods.filter(p=>p.state!=="online").sort((a,b)=>(b.end-b.start)-(a.end-a.start)||a.start-b.start);
+    $("periodNote").textContent=featured.length?"按时长显示前 "+Math.min(6,featured.length)+" 段，共 "+featured.length+" 段":"未发现需回看的时段";
+    $("periods").replaceChildren(...featured.slice(0,6).map(p=>{
+      const tr=node("tr");for(const t of [words[p.state],stamp(p.start,"row"),stamp(p.end,"row"),duration(p.end-p.start)])tr.append(node("td","",t));return tr;
+    }));
+    $("explain").textContent="按相邻采样计算。间隔超过 "+s.maxGap+" 秒（3 倍采样周期与 15 秒取较大者）记为空白。两端来源和市电状态一致且有效才计入对应时长。状态变化、来源切换和缺值归入状态不明。输出电量用同源、相邻有效功率的均值乘时长估算，不跨空白。";
+    $("quality").textContent="同一秒合并 "+s.duplicates+" 条重复记录，其中 "+s.conflicts+" 个冲突时刻按未知处理。图表按屏幕宽度简化，时长以汇总数据为准。";
+    draw();
+  }
+  function clearData(){
+    generation++;sets=[];active=null;demo=false;$("file").value="";$("interval").value="10";$("device").replaceChildren();
+    $("reportData").hidden=true;$("reportBody").hidden=true;$("empty").hidden=false;
+    $("reportError").hidden=true;$("print").disabled=true;
+    for(const id of ["origin","dates","metrics","rowCount","legend","timeline","observation","periodNote","periods","explain","quality"])$(id).replaceChildren();
+  }
+  function problem(msg){$("reportError").textContent=msg;$("reportError").hidden=false;}
+  function present(data,isDemo){
+    sets=data;demo=isDemo;
+    $("reportData").hidden=false;$("empty").hidden=true;
+    $("device").replaceChildren(...sets.map((d,i)=>{const o=node("option","","设备 "+(i+1)+" · "+d.rows.length+" 个时刻");o.value=i;return o;}));
+    $("device").disabled=sets.length===1;
+    showReport();
+  }
+  async function ingest(files){
+    const list=Array.from(files);if(!list.length)return;
+    clearData();const token=generation;
+    if(list.length!==1)return problem("请一次选择一份历史 CSV。");
+    const file=list[0];
+    if(!/\.csv$/i.test(file.name)||file.size>R3.maxBytes)return problem("请选择一份不超过 24 MB 的历史 CSV。");
+    let text;
+    try{text=new TextDecoder("utf-8",{fatal:true}).decode(await file.arrayBuffer());}
+    catch{if(token===generation)problem("无法读取，请使用 UTF-8 编码的原始 CSV。");return;}
+    if(token!==generation)return;
+    try{present(R3.csv(text),false);}catch(error){problem(error.message);}
+  }
+  $("choose").onclick=()=>$("file").click();
+  $("file").onchange=e=>ingest(e.target.files);
+  $("clear").onclick=clearData;
+  $("demo").onclick=()=>{clearData();present(R3.demo(),true);};
+  $("device").onchange=showReport;$("interval").oninput=showReport;
+  $("print").onclick=()=>{if(active)window.print();};
+  window.addEventListener("resize",draw);window.addEventListener("beforeprint",draw);window.addEventListener("afterprint",draw);
+  for(const type of ["dragover","drop"])window.addEventListener(type,e=>e.preventDefault());
+  $("drop").ondragover=e=>{e.preventDefault();$("drop").classList.add("drag");};
+  $("drop").ondragleave=()=>$("drop").classList.remove("drag");
+  $("drop").ondrop=e=>{e.preventDefault();$("drop").classList.remove("drag");ingest(e.dataTransfer.files);};
+  // Only named scenarios can be linked. Never reflect arbitrary fragments as user data.
+  const demoCodes={running:"R3S1-BRE3O",missing:"R3S1-BRM3O",stopped:"R3S1-UDE0U",stale:"R3S1-BSE0O"};
+  const entry=location.hash.slice(1);
+  if(Object.hasOwn(demoCodes,entry)){
+    openPage("support");$("code").value=demoCodes[entry];read();
+    $("fictional").hidden=false;$("contact").hidden=true;$("code").value="";
+    $("summary").value="";baseText="";$("supportTitle").focus({preventScroll:true});window.scrollTo(0,0);
+  }else if(entry==="demo"){openPage("report");$("demo").click();}
+  else if(entry==="checkfile"){openPage("guide");$("verify").open=true;$("verify").scrollIntoView();}
+  else if(entry==="safety"){openPage("support");issue(1,false);}
+  else if(entry==="redownload"){openPage("support");issue(7,false);}
+  else if(["support","guide","report"].includes(entry))openPage(entry);
+})();
+</script>
+</body>
+</html>

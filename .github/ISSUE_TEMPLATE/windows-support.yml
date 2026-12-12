@@ -1,0 +1,61 @@
+name: Windows 桌面软件问题
+description: 反馈安装、连接、诊断、升级或卸载问题
+title: "[Windows] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这里是公开问题区，内容可能被搜索到。请勿提交账号、密码、设备编号、蓝牙地址、文件路径、配置、日志或整屏截图。
+        遇到安全软件拦截，请保留隔离，写明告警名、版本和文件名即可，不要上传程序或样本。
+        若软件已安装，可先打开“只读检查监控”，核对连续采样和登录自启。不要为重现问题断电或关闭系统。
+  - type: input
+    id: version
+    attributes:
+      label: 软件版本
+      description: 可查看“设置与工具 → 外观与托盘”中的版本，也可以填“不知道”。
+      placeholder: 例如 3.1.0-rc.4
+    validations:
+      required: true
+  - type: dropdown
+    id: windows
+    attributes:
+      label: Windows 版本
+      options:
+        - Windows 11
+        - Windows 10
+        - 其他或不清楚
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 遇到问题的步骤
+      options:
+        - 获取或安装
+        - 首次接入设备
+        - 后台或连续采样
+        - 登录自启
+        - 提醒或电源策略
+        - 升级或卸载
+        - 安全软件提示
+        - 其他
+    validations:
+      required: true
+  - type: input
+    id: support
+    attributes:
+      label: 售后码或安装诊断编号（选填）
+      description: 售后码会透露数据源类型、采样、自启和自动关机模式，愿意公开时再填。
+      placeholder: R3S1-… 或 R3-I…
+  - type: textarea
+    id: problem
+    attributes:
+      label: 做了什么、看到了什么、预期是什么
+      description: 只需说明操作与提示，隐去设备、账户、路径和联系方式。
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 公开前确认
+      options:
+        - label: 我检查过内容，没有附带敏感信息或程序样本。
+          required: true

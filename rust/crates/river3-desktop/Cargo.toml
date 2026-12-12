@@ -10,9 +10,11 @@ name = "river3-desktop"
 path = "src/main.rs"
 
 [dependencies]
+river3-daemon.workspace = true
 river3-core.workspace = true
 river3-ipc.workspace = true
 river3-storage.workspace = true
+river3-transport.workspace = true
 chrono.workspace = true
 clap.workspace = true
 eframe.workspace = true
@@ -24,4 +26,5 @@ tracing.workspace = true
 tray-icon.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+raw-window-handle = "0.6"
+windows-sys = { workspace = true, features = ["Win32_System_Registry"] }

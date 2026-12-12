@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result};
 use chrono::{Local, Utc};
 use river3_storage::{
     active_deadline, dpapi_available, lease_path_for, load_lease, Config, HistoryStore,
-    LoadedConfig, DPAPI_PREFIX, SECRET_PATHS,
+    LoadedConfig, V2Import, DPAPI_PREFIX, SECRET_PATHS,
 };
 use serde_json::json;
 use toml_edit::{DocumentMut, Item};
@@ -15,7 +15,7 @@ pub(crate) fn now_epoch() -> f64 {
     Utc::now().timestamp_millis() as f64 / 1000.0
 }
 
-fn import_history(store: &HistoryStore, loaded: &LoadedConfig) -> Result<usize> {
+fn import_history(store: &HistoryStore, loaded: &LoadedConfig, upgrade: bool) -> Result<V2Import> {
     let configured_csv = loaded.resolve_path(&loaded.config.monitor.history_file);
     let csv = if configured_csv.try_exists()? {
         configured_csv
@@ -23,12 +23,46 @@ fn import_history(store: &HistoryStore, loaded: &LoadedConfig) -> Result<usize> 
         loaded.resolve_path("logs/history.csv")
     };
     if csv.try_exists()? {
-        store
-            .import_v2_csv(&csv)
-            .with_context(|| format!("importing {}", csv.display()))
+        let imported = if upgrade {
+            store.import_v2_csv_for_upgrade(&csv)
+        } else {
+            store.import_v2_csv(&csv).map(|inserted| V2Import {
+                inserted,
+                ..V2Import::default()
+            })
+        };
+        imported.with_context(|| format!("importing {}", csv.display()))
     } else {
-        Ok(0)
+        Ok(V2Import::default())
     }
+}
+
+/// A successful preflight only covers source data. The real transaction still
+/// validates it again, checks database access and performs the atomic save.
+pub(crate) fn check_migration(path: &Path) -> u8 {
+    // Only return stable categories. Paths, account details, individual fields
+    // and lines of TOML or CSV must not leak into installer diagnostics.
+    let Ok(loaded) = Config::load(path) else {
+        eprintln!("R3-I40 CONFIG unreadable or invalid configuration");
+        return 30;
+    };
+    if !loaded.secret_warnings.is_empty() {
+        eprintln!("R3-I40 ACCOUNT protected fields unavailable");
+        return 31;
+    }
+    let Ok(scratch) = HistoryStore::open_in_memory() else {
+        eprintln!("R3-I40 CHECK could not prepare an in-memory check");
+        return 33;
+    };
+    let Ok(report) = import_history(&scratch, &loaded, true) else {
+        eprintln!("R3-I40 CSV unreadable or invalid legacy history");
+        return 32;
+    };
+    println!(
+        "CHECK OK unique_csv_rows={} padded_timestamps={}",
+        report.inserted, report.padded_timestamps
+    );
+    0
 }
 
 pub(crate) fn offline_status(loaded: &LoadedConfig, json: bool) -> Result<()> {
@@ -90,7 +124,7 @@ pub(crate) fn history(
     );
     let store = HistoryStore::open(&loaded.resolve_path(&loaded.config.monitor.db_file))?;
     if store.get_meta("v2_csv_imported")?.is_none() {
-        import_history(&store, loaded)?;
+        import_history(&store, loaded, false)?;
     }
     if let Some(path) = export {
         let rows = store.export_csv(path, device, Some(hours))?;
@@ -124,19 +158,49 @@ pub(crate) fn history(
 }
 
 pub(crate) fn migrate_with_log(path: &Path, log_file: Option<&Path>) -> Result<()> {
+    if let Some(log) = log_file {
+        // A diagnostic destination must never replace the user's input config.
+        let config_target = fs::canonicalize(path).ok();
+        ensure!(
+            log != path && (config_target.is_none() || fs::canonicalize(log).ok() != config_target),
+            "diagnostic file must differ from the configuration (R3-I40)"
+        );
+    }
     let outcome = (|| -> Result<String> {
-        let loaded = Config::load(path).with_context(|| format!("loading {}", path.display()))?;
-        migrate(&loaded)
+        let original = fs::read_to_string(path).map_err(|_| {
+            anyhow::anyhow!("configuration could not be read or validated (R3-I40)")
+        })?;
+        let loaded = Config::load(path).map_err(|_| {
+            anyhow::anyhow!("configuration could not be read or validated (R3-I40)")
+        })?;
+        if !loaded.secret_warnings.is_empty() {
+            // A TOML error may contain an entire line of source. Only report
+            // the names of fields already published in the template.
+            let affected = SECRET_PATHS
+                .iter()
+                .filter(|key| {
+                    loaded
+                        .secret_warnings
+                        .iter()
+                        .any(|warning| warning.starts_with(&format!("{key}:")))
+                })
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!("protected fields unavailable (R3-I40) {affected}");
+        }
+        migrate(&loaded, &original).map_err(|_| {
+            anyhow::anyhow!(
+                "migration incomplete (R3-I40), check write access, history format and backup"
+            )
+        })
     })();
 
     if let Some(log_path) = log_file {
         let ts = Local::now().format("%F %T");
         let content = match &outcome {
-            Ok(summary) => format!("[{ts}] status=OK config={}\n{summary}\n", path.display()),
-            Err(err) => format!(
-                "[{ts}] status=FAILED config={}\nerror: {err:#}\n",
-                path.display()
-            ),
+            Ok(summary) => format!("[{ts}] status=OK\n{summary}\n"),
+            Err(err) => format!("[{ts}] status=FAILED\nerror: {err}\n"),
         };
         if let Some(parent) = log_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -160,9 +224,9 @@ pub(crate) fn migrate_with_log(path: &Path, log_file: Option<&Path>) -> Result<(
     }
 }
 
-pub(crate) fn migrate(loaded: &LoadedConfig) -> Result<String> {
+fn migrate(loaded: &LoadedConfig, original: &str) -> Result<String> {
     let path = &loaded.path;
-    let before: DocumentMut = fs::read_to_string(path)?.parse()?;
+    let before: DocumentMut = original.parse()?;
     let keys = [
         ("ecoflow.device_name", "ecoflow.device_name_match"),
         ("monitor.battery_wh", "monitor.capacity_wh"),
@@ -184,18 +248,32 @@ pub(crate) fn migrate(loaded: &LoadedConfig) -> Result<String> {
             loaded.secret_warnings.join("; ")
         );
     }
+    // The database transaction is idempotent. Finish it before replacing the
+    // V2 config so a missing drive, corrupt CSV or locked DB leaves it intact.
+    // If the last atomic save fails, a retry will skip already imported rows.
+    let store = HistoryStore::open(&loaded.resolve_path(&loaded.config.monitor.db_file))?;
+    let imported = import_history(&store, loaded, true)?;
+    ensure!(
+        fs::read_to_string(path)? == original,
+        "configuration changed during migration"
+    );
     Config::save_atomic(path, &loaded.config, encrypt, false)?;
     let after: DocumentMut = fs::read_to_string(path)?.parse()?;
     let protected = protected_count(&after).saturating_sub(protected_count(&before));
-    let store = HistoryStore::open(&loaded.resolve_path(&loaded.config.monitor.db_file))?;
-    let imported = import_history(&store, loaded)?;
 
     let mut lines = vec![format!("Migrated configuration keys  {}", migrated.len())];
     for key in migrated {
         lines.push(format!("  {key}"));
     }
     lines.push(format!("Secrets protected            {protected}"));
-    lines.push(format!("History rows imported        {imported}"));
+    lines.push(format!(
+        "History rows imported        {}",
+        imported.inserted
+    ));
+    lines.push(format!(
+        "Padded V2 timestamps         {}",
+        imported.padded_timestamps
+    ));
     Ok(lines.join("\n"))
 }
 

@@ -25,4 +25,4 @@ pub use logging::{
 pub use secrets::{
     available as dpapi_available, protect, unprotect, SecretError, DPAPI_PREFIX, SECRET_PATHS,
 };
-pub use sqlite::{HistoryStore, SampleRow};
+pub use sqlite::{HistoryStore, SampleRow, V2Import};

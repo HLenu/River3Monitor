@@ -1,7 +1,10 @@
 //! Comprehensive 7-point self-diagnosis and optional maintenance cleanup (`doctor`).
 
 use crate::instance::InstanceGuard;
-use crate::task_sched::{query_autostart_status, DEFAULT_TASK_NAME};
+use crate::task_sched::{
+    logon::{check_bounded, Logon},
+    DEFAULT_TASK_NAME,
+};
 use river3_core::monitor::Source;
 use river3_ipc::{DoctorCheck, DoctorReport};
 use river3_notify::send_test_notify;
@@ -29,7 +32,11 @@ pub async fn run_doctor(loaded: &LoadedConfig, fix: bool, send_notify: bool) -> 
     checks.push(check_storage(loaded, fix));
     checks.push(check_ble(loaded, &resolved_source).await);
     checks.push(check_notify(loaded, send_notify).await);
-    checks.push(check_autostart());
+    let path = loaded.path.clone();
+    let registration = tokio::task::spawn_blocking(move || check_bounded(DEFAULT_TASK_NAME, &path))
+        .await
+        .unwrap_or(Logon::Unknown);
+    checks.push(check_autostart(registration));
     checks.push(check_instance(loaded));
 
     let passed = checks.iter().filter(|c| c.status == "OK").count();
@@ -438,30 +445,34 @@ async fn check_notify(loaded: &LoadedConfig, send_notify: bool) -> DoctorCheck {
     }
 }
 
-fn check_autostart() -> DoctorCheck {
-    let st = query_autostart_status(Some(DEFAULT_TASK_NAME));
-    if st.state.eq_ignore_ascii_case("Running") {
-        mk_check(
-            "autostart",
-            "OK",
-            format!("计划任务 [{DEFAULT_TASK_NAME}] 正在运行"),
-        )
-    } else {
-        mk_check(
-            "autostart",
-            "WARN",
-            format!(
-                "计划任务 [{DEFAULT_TASK_NAME}] 状态: {}（{}）",
-                st.state, st.detail
-            ),
-        )
-    }
+fn check_autostart(result: Logon) -> DoctorCheck {
+    let msg = match result {
+        Logon::Enabled => "当前用户的登录任务已启用。请另外核对后台和采样。",
+        Logon::Missing => "未找到登录任务。只手动监控时可保留现状。",
+        Logon::Disabled => "登录任务已禁用。",
+        Logon::NoTrigger => "没有适用于当前用户的有效登录触发器。",
+        Logon::WrongTarget => "请核对任务运行账户、程序及配置路径。",
+        Logon::Unknown | Logon::NotChecked => "无法核实登录任务，请检查权限。",
+    };
+    mk_check(
+        "autostart",
+        if result == Logon::Enabled {
+            "OK"
+        } else {
+            "WARN"
+        },
+        msg,
+    )
 }
 
 fn check_instance(loaded: &LoadedConfig) -> DoctorCheck {
     if InstanceGuard::is_instance_active(&loaded.path) {
-        mk_check("instance", "OK", "监控实例锁已被持有（守护进程运行中）")
+        mk_check("instance", "OK", "已发现实例锁。采样状态请另行核对。")
     } else {
-        mk_check("instance", "OK", "监控实例锁当前空闲（未运行）")
+        mk_check(
+            "instance",
+            "WARN",
+            "未发现运行中的监控实例，或无法核实实例状态。",
+        )
     }
 }

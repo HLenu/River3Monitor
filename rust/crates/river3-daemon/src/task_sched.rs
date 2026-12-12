@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub mod logon;
 pub const DEFAULT_TASK_NAME: &str = "EcoFlow-River3-Monitor";
 
 /// Current status of a scheduled autostart task.
@@ -164,6 +165,24 @@ pub fn install_autostart(
     config_path: &Path,
     task_name: Option<&str>,
 ) -> Result<String, String> {
+    register(exe_path, config_path, task_name, false)
+}
+
+/// Explicit user opt-in during setup. Never update or immediately run an existing task.
+pub fn register_for_setup(
+    exe_path: &Path,
+    config_path: &Path,
+    task_name: Option<&str>,
+) -> Result<String, String> {
+    register(exe_path, config_path, task_name, true)
+}
+
+fn register(
+    exe_path: &Path,
+    config_path: &Path,
+    task_name: Option<&str>,
+    setup: bool,
+) -> Result<String, String> {
     let name = resolve_task_name(task_name)?;
 
     #[cfg(windows)]
@@ -181,10 +200,27 @@ pub fn install_autostart(
         run_com_task(move |folder| {
             use windows::core::BSTR;
             use windows::Win32::System::TaskScheduler::{
-                TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN,
+                TASK_CREATE, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN,
             };
             use windows::Win32::System::Variant::VARIANT;
 
+            if setup {
+                // SAFETY: same COM apartment. TASK_CREATE also closes the check/create race.
+                match unsafe { folder.GetTask(&BSTR::from(name_owned.as_str())) } {
+                    Ok(existing) => {
+                        if logon::target(&existing, &abs_cfg, Some(&abs_exe)).ok()
+                            == Some(logon::Logon::Enabled)
+                            && logon::inspect(&existing, &abs_cfg).ok()
+                                == Some(logon::Logon::Enabled)
+                        {
+                            return Ok("已有匹配的登录任务，保持原设置".to_owned());
+                        }
+                        return Err("同名任务已存在但未通过核对，已保留原设置".to_owned());
+                    }
+                    Err(error) if logon::lookup_error(error.code()) == logon::Logon::Missing => {}
+                    Err(_) => return Err("无法核对已有任务，未写入".to_owned()),
+                }
+            }
             let empty = VARIANT::default();
             let user_var = if user_id.trim().is_empty() {
                 VARIANT::default()
@@ -196,7 +232,11 @@ pub fn install_autostart(
                 folder.RegisterTask(
                     &BSTR::from(name_owned.as_str()),
                     &BSTR::from(xml.as_str()),
-                    TASK_CREATE_OR_UPDATE.0,
+                    if setup {
+                        TASK_CREATE.0
+                    } else {
+                        TASK_CREATE_OR_UPDATE.0
+                    },
                     &user_var,
                     &empty,
                     TASK_LOGON_INTERACTIVE_TOKEN,
@@ -205,16 +245,61 @@ pub fn install_autostart(
             }
             .map_err(|e| format!("注册计划任务失败: {e}"))?;
 
-            // Trigger immediate start matching V2 behavior; non-fatal if already running.
-            let _ = unsafe { registered.Run(&empty) };
-            Ok(format!("已注册开机自启计划任务 [{name_owned}]"))
+            if setup {
+                if logon::inspect(&registered, &abs_cfg).ok() != Some(logon::Logon::Enabled)
+                    || logon::target(&registered, &abs_cfg, Some(&abs_exe)).ok()
+                        != Some(logon::Logon::Enabled)
+                {
+                    return Err("登录任务写入后未能核实，请检查系统诊断".to_owned());
+                }
+            } else {
+                // Preserve the existing explicit CLI install behavior.
+                let _ = unsafe { registered.Run(&empty) };
+            }
+            Ok(format!("已注册登录自启计划任务 [{name_owned}]"))
         })
     }
 
     #[cfg(not(windows))]
     {
-        let _ = (exe_path, config_path, name);
+        let _ = (exe_path, config_path, name, setup);
         Err("Windows Task Scheduler is only supported on Windows".to_string())
+    }
+}
+
+/// Setup may only remove a task targeting this installation and config.
+pub fn remove_for_setup(
+    exe: &Path,
+    config: &Path,
+    task_name: Option<&str>,
+) -> Result<String, String> {
+    let name = resolve_task_name(task_name)?;
+    #[cfg(windows)]
+    {
+        let (exe, config, name) = (exe.to_owned(), config.to_owned(), name.to_owned());
+        run_com_task(move |folder| {
+            use windows::core::BSTR;
+            let task_name = BSTR::from(name.as_str());
+            // SAFETY: all COM interfaces stay in the worker apartment.
+            let task = match unsafe { folder.GetTask(&task_name) } {
+                Ok(task) => task,
+                Err(e) if logon::lookup_error(e.code()) == logon::Logon::Missing => {
+                    return Ok("未找到登录任务".to_owned())
+                }
+                Err(_) => return Err("登录任务查询失败，已保留原任务".to_owned()),
+            };
+            if logon::target(&task, &config, Some(&exe)).ok() != Some(logon::Logon::Enabled) {
+                return Err("同名任务不属于此安装或无法核实，已保留原任务".to_owned());
+            }
+            unsafe { folder.DeleteTask(&task_name, 0) }
+                .map_err(|_| "无法注销匹配的登录任务".to_owned())?;
+            Ok("已注销本安装的登录任务".to_owned())
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe, config, name);
+        Err("Windows Task Scheduler is only supported on Windows".to_owned())
     }
 }
 

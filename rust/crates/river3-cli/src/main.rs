@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod diagnostics;
+mod health;
 mod ipc;
 mod lifecycle;
 mod replay;
@@ -43,10 +44,29 @@ enum Command {
         #[command(subcommand)]
         action: Option<lifecycle::DaemonAction>,
     },
+    /// Read-only setup preflight. 20 no source, 21 unreadable, 22 shutdown policy needs owner review.
+    SetupCheck,
     /// Show the latest monitor status.
     Status {
         #[arg(long)]
         json: bool,
+    },
+    /// Check live monitor readiness without starting it or triggering shutdown.
+    Health {
+        #[arg(long)]
+        json: bool,
+        /// Maximum age in seconds for both the snapshot and the estimated sample age.
+        #[arg(long, default_value_t = 45, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        max_snapshot_age: u64,
+        /// Also require real automatic shutdown to be configured (does not test execution).
+        #[arg(long)]
+        require_shutdown_configured: bool,
+        /// Exact Windows task name to verify against this config.
+        #[arg(long, default_value = river3_daemon::task_sched::DEFAULT_TASK_NAME)]
+        task_name: String,
+        /// Limit this check to live telemetry, skipping Windows task verification.
+        #[arg(long, conflicts_with = "task_name")]
+        telemetry_only: bool,
     },
     /// Stream monitor updates and device events.
     Watch,
@@ -98,6 +118,9 @@ enum Command {
     },
     /// Migrate V2 configuration and CSV history.
     Migrate {
+        /// Check config and CSV in memory, without changing files, tasks or the running monitor.
+        #[arg(long, conflicts_with = "log_file")]
+        check_only: bool,
         /// Optional path to write migration status and failure diagnostics.
         #[arg(long, value_name = "PATH")]
         log_file: Option<PathBuf>,
@@ -168,7 +191,7 @@ enum BleAction {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     match execute(Cli::parse()).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("river3: {error:#}");
             ExitCode::FAILURE
@@ -176,7 +199,47 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn execute(cli: Cli) -> Result<()> {
+async fn execute(cli: Cli) -> Result<u8> {
+    if let Command::Migrate {
+        check_only: true, ..
+    } = &cli.command
+    {
+        return Ok(storage::check_migration(&cli.config));
+    }
+    if matches!(&cli.command, Command::SetupCheck) {
+        let code = lifecycle::setup_check(&cli.config);
+        println!(
+            "{}",
+            match code {
+                0 => "configured",
+                20 => "setup_required",
+                22 => "review_shutdown_policy",
+                _ => "configuration_unavailable",
+            }
+        );
+        return Ok(code);
+    }
+    if let Command::Health {
+        json,
+        max_snapshot_age,
+        require_shutdown_configured,
+        task_name,
+        telemetry_only,
+    } = &cli.command
+    {
+        return health::check(
+            &cli.config,
+            *json,
+            *max_snapshot_age,
+            *require_shutdown_configured,
+            (!*telemetry_only).then_some(task_name.as_str()),
+        )
+        .await;
+    }
+    execute_ordinary(cli).await.map(|()| 0)
+}
+
+async fn execute_ordinary(cli: Cli) -> Result<()> {
     let path = &cli.config;
     match cli.command {
         Command::Run(args) => foreground(cli.config, &args).await,
@@ -186,6 +249,9 @@ async fn execute(cli: Cli) -> Result<()> {
             action: Some(action),
         } => lifecycle::daemon(path, action).await,
         Command::Status { json } => lifecycle::status(path, json).await,
+        Command::Health { .. } | Command::SetupCheck => {
+            unreachable!("preflight checks run before ordinary commands")
+        }
         Command::Watch => ipc::watch(path).await,
         Command::Probe { ble: true, .. } => {
             let loaded = load_config(path)?;
@@ -280,7 +346,13 @@ async fn execute(cli: Cli) -> Result<()> {
             println!("{action} {count} secrets");
             Ok(())
         }
-        Command::Migrate { log_file } => storage::migrate_with_log(path, log_file.as_deref()),
+        Command::Migrate {
+            check_only: true, ..
+        } => unreachable!("handled before ordinary commands"),
+        Command::Migrate {
+            check_only: false,
+            log_file,
+        } => storage::migrate_with_log(path, log_file.as_deref()),
         Command::HeartbeatSend {
             host,
             port,

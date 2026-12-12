@@ -668,6 +668,37 @@ impl Config {
         Ok(())
     }
 
+    /// Persist local desktop controls without re-encrypting secrets or changing daemon policy.
+    pub fn save_ui_atomic(path: &Path, ui: &UiConfig) -> Result<(), StorageError> {
+        let existing = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut doc: toml_edit::DocumentMut = existing.parse()?;
+        if !doc.as_table().contains_key("ui") {
+            doc["ui"] = toml_edit::Item::Table(toml_edit::Table::new());
+        }
+        let inline = doc["ui"].is_inline_table();
+        let table = doc["ui"]
+            .as_table_like_mut()
+            .ok_or_else(|| StorageError::InvalidConfig("ui must be a table".into()))?;
+        let values = toml::Value::try_from(ui)?;
+        if let Some(values) = values.as_table() {
+            apply_table_to_doc(table, values, inline);
+        }
+        let output = doc.to_string();
+        if output == existing {
+            return Ok(());
+        }
+        let parsed: toml::Value = toml::from_str(&output)?;
+        let _: Config = parsed.try_into()?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        atomic_write(path, output.as_bytes())
+    }
+
     /// Saves `cfg` to `path` atomically, preserving existing TOML comments via `toml_edit`.
     ///
     /// Security invariant: if the existing file on disk contains any plaintext secrets,

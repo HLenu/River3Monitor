@@ -7,8 +7,8 @@ use river3_daemon::{
     instance::InstanceGuard,
     shutdown::{cancel_shutdown_manual, OsCommandRunner, ShutdownExecutor},
     task_sched::{
-        install_autostart, query_autostart_status, restart_autostart, uninstall_autostart,
-        DEFAULT_TASK_NAME,
+        install_autostart, query_autostart_status, register_for_setup, remove_for_setup,
+        restart_autostart, uninstall_autostart, DEFAULT_TASK_NAME,
     },
 };
 use river3_ipc::{DaemonStatus, IpcPayload, IpcRequest};
@@ -26,10 +26,16 @@ pub(crate) enum DaemonAction {
     Status,
     Reload,
     Install {
+        /// Opt-in setup mode. Never overwrite a task or start a daemon.
+        #[arg(long)]
+        register_only: bool,
         #[arg(long, default_value = DEFAULT_TASK_NAME)]
         task_name: String,
     },
     Uninstall {
+        /// Only unregister a task pointing to this installation and config.
+        #[arg(long)]
+        if_owned: bool,
         #[arg(long, default_value = DEFAULT_TASK_NAME)]
         task_name: String,
     },
@@ -78,22 +84,63 @@ pub(crate) async fn daemon(path: &Path, action: DaemonAction) -> Result<()> {
             }
             Ok(())
         }
-        DaemonAction::Install { task_name } => {
+        DaemonAction::Install {
+            task_name,
+            register_only,
+        } => {
             let exe = std::env::current_exe()?;
             let daemon = exe.with_file_name("river3d.exe");
             let target = if daemon.is_file() { &daemon } else { &exe };
             let config_path = path
                 .canonicalize()
                 .with_context(|| format!("resolving {}", path.display()))?;
-            print_task_result(install_autostart(target, &config_path, Some(&task_name)))
+            if register_only {
+                if !daemon.is_file() {
+                    bail!("当前目录缺少后台程序。未注册登录任务。");
+                }
+                if setup_check(path) != 0 {
+                    bail!("请先配置监控数据源并检查自动关机状态");
+                }
+                print_task_result(register_for_setup(target, &config_path, Some(&task_name)))
+            } else {
+                print_task_result(install_autostart(target, &config_path, Some(&task_name)))
+            }
         }
-        DaemonAction::Uninstall { task_name } => {
-            print_task_result(uninstall_autostart(Some(&task_name)))
+        DaemonAction::Uninstall {
+            task_name,
+            if_owned,
+        } => {
+            if if_owned {
+                let daemon = std::env::current_exe()?.with_file_name("river3d.exe");
+                print_task_result(remove_for_setup(&daemon, path, Some(&task_name)))
+            } else {
+                print_task_result(uninstall_autostart(Some(&task_name)))
+            }
         }
         DaemonAction::Restart { task_name } => {
             print_task_result(restart_autostart(Some(&task_name)))
         }
     }
+}
+
+/// Never start the daemon to learn whether a fresh installation is configured.
+pub(crate) fn setup_check(path: &Path) -> u8 {
+    let loaded = match river3_storage::Config::load(path) {
+        Ok(data) if data.secret_warnings.is_empty() => data,
+        _ => return 21,
+    };
+    if loaded.config.safety.auto_shutdown {
+        return 22;
+    }
+    if river3_transport::setup::check_source(
+        &loaded.config,
+        river3_transport::setup::has_cached_identity(&loaded.base_dir),
+    )
+    .is_err()
+    {
+        return 20;
+    }
+    0
 }
 
 fn print_task_result(result: std::result::Result<String, String>) -> Result<()> {
