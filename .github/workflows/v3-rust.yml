@@ -8,6 +8,11 @@ on:
     branches: ['main', 'v3-rust']
   workflow_dispatch:
     inputs:
+      attest_rc5_downloads:
+        description: Sign only the pinned public RC5 checksums on the dedicated signing branch
+        type: boolean
+        required: false
+        default: false
       recheck_published_preview:
         description: Verify the existing GitHub prerelease for the workspace version, without publishing
         type: boolean
@@ -156,3 +161,114 @@ jobs:
       - name: Check entire workspace compiles on MSRV 1.89
         working-directory: rust
         run: cargo check --workspace --all-targets --locked
+
+  attest-rc5-downloads:
+    name: Sign the existing RC5 download digests
+    needs: [verify-windows, verify-linux-core, verify-msrv]
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'HLenu/River3Monitor' &&
+      github.ref == 'refs/heads/sign/rc5-downloads' &&
+      inputs.recheck_published_preview && inputs.attest_rc5_downloads
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download only the three existing public assets without checking out or running code
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo='HLenu/River3Monitor'
+          tag='v3.1.0-rc.5'
+          gh api "repos/$repo/releases/tags/$tag" > release.json
+          gh api "repos/$repo/commits/$tag" --jq .sha > commit.txt
+          mkdir downloads
+          gh release download "$tag" --repo "$repo" --dir downloads \
+            --pattern 'River3Monitor-3.1.0-rc.5-setup.exe' \
+            --pattern 'river3-v3-windows-x86_64.zip' --pattern 'SHA256SUMS.txt'
+
+      - name: Check release, tag, asset IDs, lengths, SHA-256 and manifest
+        shell: python
+        run: |
+          from hashlib import sha256
+          import json
+          from pathlib import Path
+
+          tag = 'v3.1.0-rc.5'
+          commit = '7db7ae4b958a674aa7a379815983b87547f3b710'
+          release_id = 479419753
+          # Only previously verified public bytes can be signed. Never execute a download.
+          expected = {
+              'river3-v3-windows-x86_64.zip': (869851070, 21438194,
+                  '6f1a758411843c9bd0691623e97c14ff437447f72a9dadc9f1ba9a6b4652a1ca'),
+              'River3Monitor-3.1.0-rc.5-setup.exe': (869849914, 16261578,
+                  'd31e7bf20f897b71d75d74a56f48327f26889c47fe8324a6594a0b5f427f5f20'),
+              'SHA256SUMS.txt': (869848479, 198,
+                  'c3e96438c9580c081587e84c4c6ae12f8c55f3bfb6278de724f9b35fe114819a'),
+          }
+
+
+          def require(ok, what):
+              if not ok:
+                  raise SystemExit('Refused to sign: ' + what)
+
+
+          info = json.loads(Path('release.json').read_text(encoding='utf-8'))
+          target = Path('commit.txt').read_text(encoding='ascii').strip()
+          require(target == commit and info['target_commitish'] == commit, 'source commit')
+          require(info['id'] == release_id and info['tag_name'] == tag and
+                  info['draft'] is False and info['prerelease'] is True, 'release identity')
+          assets = {a['name']: a for a in info['assets']}
+          require(len(info['assets']) == len(expected) and assets.keys() == expected.keys(),
+                  'unexpected asset list')
+          root = Path('downloads')
+          require({p.name for p in root.iterdir()} == expected.keys(), 'unexpected local file')
+          lines = []
+          for name, (asset_id, size, digest) in expected.items():
+              asset = assets[name]
+              require(asset['state'] == 'uploaded' and asset['id'] == asset_id and
+                      asset['size'] == size and asset['digest'] == 'sha256:' + digest, name + ' metadata')
+              file = root / name
+              require(file.is_file() and not file.is_symlink() and file.stat().st_size == size and
+                      sha256(file.read_bytes()).hexdigest() == digest, name + ' contents')
+              lines.append(f'{digest}  {name}\n')
+          require((root / 'SHA256SUMS.txt').read_text(encoding='utf-8-sig') == ''.join(lines[:-1]),
+                  'checksum file')
+          Path('subjects.txt').write_text(''.join(lines), encoding='ascii', newline='\n')
+          predicate = {
+              'repository': 'HLenu/River3Monitor',
+              'releaseId': release_id,
+              'releaseTag': tag,
+              'releaseCommit': commit,
+              'prerelease': True,
+              'assets': [{'name': name, 'assetId': asset_id, 'size': size}
+                         for name, (asset_id, size, _) in expected.items()],
+              'scope': 'Existing release downloads matched the pinned SHA-256 digests. '
+                       'No build provenance, Windows Authenticode signature or security approval is asserted.'
+          }
+          Path('predicate.json').write_text(json.dumps(predicate), encoding='utf-8')
+          print('Verified all three existing RC5 downloads and the published checksum list.')
+
+      - name: Sign the download list using a custom in-toto statement
+        id: attestation
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: subjects.txt
+          predicate-type: 'https://github.com/HLenu/River3Monitor/blob/sign/rc5-downloads/docs/personal/RC5-ATTESTATION.md'
+          predicate-path: predicate.json
+          create-storage-record: false
+
+      - name: Record the detached signature
+        env:
+          RECEIPT: ${{ steps.attestation.outputs.attestation-url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$RECEIPT"
+          printf 'RC5 release asset signature: %s\n' "$RECEIPT" | tee -a "$GITHUB_STEP_SUMMARY"
+          printf 'Verifies existing downloads only. No Windows or malware review approval.\n' >> "$GITHUB_STEP_SUMMARY"
