@@ -46,25 +46,39 @@ pub fn section(
     icon: Option<Icon>,
     contents: impl FnOnce(&mut Ui),
 ) {
-    widgets::card(palette).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if let Some(icon) = icon {
-                ui.add(icon_16(icon, palette.text_secondary));
-            }
-            ui.label(heading_text(title, 15.0, palette.text_primary));
-        });
-        ui.add_space(8.0);
-        contents(ui);
+    prepare_section(ui, palette, title, icon, contents).end(ui);
+}
+
+fn prepare_section(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    title: &str,
+    icon: Option<Icon>,
+    contents: impl FnOnce(&mut Ui),
+) -> egui::frame::Prepared {
+    let mut card = widgets::card(palette).begin(ui);
+    let ui = &mut card.content_ui;
+    ui.set_min_width(ui.available_width());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if let Some(icon) = icon {
+            ui.add(icon_16(icon, palette.text_secondary));
+        }
+        ui.label(heading_text(title, 15.0, palette.text_primary));
     });
+    ui.add_space(8.0);
+    contents(ui);
+    card
 }
 
 pub fn form_row_label(ui: &mut Ui, palette: &ThemePalette, name: &str) {
+    // allocate_ui_with_layout alone shrinks to the measured label width.
+    let width = (ui.available_width() - 152.0).clamp(0.0, 152.0);
     ui.allocate_ui_with_layout(
-        vec2(142.0, 26.0),
+        vec2(width, 26.0),
         Layout::left_to_right(Align::Center),
         |ui| {
+            ui.set_min_width(width);
             ui.label(body_text(name, 13.0, palette.text_secondary));
         },
     );
@@ -211,7 +225,9 @@ pub fn string_list(
             for (idx, value) in values.iter_mut().enumerate() {
                 ui.push_id(idx, |ui| {
                     ui.horizontal(|ui| {
-                        let input_w = (ui.available_width() - 36.0).max(120.0);
+                        let input_w =
+                            (ui.available_width() - ui.spacing().item_spacing.x - 26.0 - 16.0)
+                                .max(80.0);
                         ui.add(
                             TextEdit::singleline(value)
                                 .password(secret)

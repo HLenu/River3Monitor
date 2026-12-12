@@ -1,7 +1,9 @@
-use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke, Ui};
+use eframe::egui::{
+    self, frame::Prepared, Align, Color32, CornerRadius, Layout, Margin, Stroke, Ui,
+};
 use river3_ipc::IpcRequest;
 
-use super::{card_gap, number, page_header, section, string_list, text_field};
+use super::{card_gap, number, page_header, prepare_section, string_list, text_field};
 use crate::{
     icons::{self, icon_16, labeled_button, Icon},
     ipc_client::Purpose,
@@ -21,110 +23,154 @@ pub fn show(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette, now: f64) {
     );
 
     ui.add_enabled_ui(app.config_ready, |ui| {
-        if ui.available_width() >= 860.0 {
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.x = BENTO_GAP;
-                ui.columns(2, |cols| {
-                    cols[0].spacing_mut().item_spacing.x = 8.0;
-                    cols[1].spacing_mut().item_spacing.x = 8.0;
-                    low_battery_card(&mut cols[0], app, palette);
-                    auto_shutdown_card(&mut cols[1], app, palette, now);
-                });
-            });
-            card_gap(ui);
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.x = BENTO_GAP;
-                ui.columns(2, |cols| {
-                    cols[0].spacing_mut().item_spacing.x = 8.0;
-                    cols[1].spacing_mut().item_spacing.x = 8.0;
-                    heartbeat_card(&mut cols[0], app, palette);
-                    web_card(&mut cols[1], app, palette);
-                });
-            });
-        } else {
-            low_battery_card(ui, app, palette);
-            card_gap(ui);
-            auto_shutdown_card(ui, app, palette, now);
-            card_gap(ui);
-            heartbeat_card(ui, app, palette);
-            card_gap(ui);
-            web_card(ui, app, palette);
-        }
+        card_pair(
+            ui,
+            app,
+            |ui, app| low_battery_card(ui, app, palette),
+            |ui, app| auto_shutdown_card(ui, app, palette, now),
+        );
+        card_gap(ui);
+        card_pair(
+            ui,
+            app,
+            |ui, app| heartbeat_card(ui, app, palette),
+            |ui, app| web_card(ui, app, palette),
+        );
     });
 }
 
-fn low_battery_card(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
-    section(ui, palette, "低电量告警", Some(Icon::Bell), |ui| {
+// Measure the actual contents once (including wrapped thresholds and warnings),
+// then paint both frames at the taller height. No repeated widget interactions.
+fn card_pair(
+    ui: &mut Ui,
+    app: &mut Desktop,
+    left: impl FnOnce(&mut Ui, &mut Desktop) -> Prepared,
+    right: impl FnOnce(&mut Ui, &mut Desktop) -> Prepared,
+) {
+    if ui.available_width() < 860.0 {
+        left(ui, app).end(ui);
+        card_gap(ui);
+        right(ui, app).end(ui);
+        return;
+    }
+    ui.scope(|ui| {
+        let spacing = ui.spacing().item_spacing.x;
+        ui.spacing_mut().item_spacing.x = BENTO_GAP;
+        ui.columns_const(|[a, b]| {
+            a.spacing_mut().item_spacing.x = spacing;
+            b.spacing_mut().item_spacing.x = spacing;
+            let mut first = left(a, app);
+            let mut second = right(b, app);
+            // set_min_height starts at the current cursor, after all controls.
+            // Extend the measured rectangles to one absolute bottom edge.
+            let bottom = first
+                .content_ui
+                .min_rect()
+                .bottom()
+                .max(second.content_ui.min_rect().bottom());
+            for card in [&mut first, &mut second] {
+                let mut bounds = card.content_ui.min_rect();
+                bounds.max.y = bottom;
+                card.content_ui.expand_to_include_rect(bounds);
+            }
+            first.end(a);
+            second.end(b);
+        });
+    });
+}
+
+fn threshold_chip(ui: &mut Ui, index: usize, tier: &mut f64, palette: &ThemePalette) -> bool {
+    // The entire chip must fit before egui chooses a row. Keep the field and
+    // its remove button together, including the frame's stroke and padding.
+    let frame = egui::Frame::new()
+        .fill(palette.bg_elevated)
+        .stroke(Stroke::new(1.0_f32, palette.border_hairline))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(5, 2));
+    let field_width = if tier.fract() == 0.0 { 48.0 } else { 62.0 };
+    let gap = 4.0;
+    let close_size = 18.0;
+    let size = egui::vec2(field_width + gap + close_size, ui.spacing().interact_size.y)
+        + frame.total_margin().sum();
+    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+        ui.push_id(index, |ui| {
+            frame
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui(
+                        egui::vec2(field_width, ui.spacing().interact_size.y),
+                        |ui| {
+                            ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                            ui.spacing_mut().button_padding.x = 4.0;
+                            ui.spacing_mut().interact_size.x = field_width;
+                            ui.add(egui::DragValue::new(tier).range(0.0..=100.0).suffix("%"));
+                        },
+                    );
+                    icons::icon_button(
+                        ui,
+                        Icon::Close,
+                        11.0,
+                        close_size,
+                        palette.text_secondary,
+                        false,
+                        Color32::TRANSPARENT,
+                        palette.pill_bg(palette.accent_danger),
+                        palette.accent_danger,
+                        None,
+                        "移除该阈值",
+                    )
+                    .clicked()
+                })
+                .inner
+        })
+        .inner
+    })
+    .inner
+}
+
+fn low_battery_card(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) -> Prepared {
+    prepare_section(ui, palette, "低电量告警", Some(Icon::Bell), |ui| {
         let monitor = &mut app.config.monitor;
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.label(body_text("电量阈值", 13.0, palette.text_secondary));
-            let mut remove = None;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if labeled_button(
+                    ui,
+                    Icon::RotateCcw,
+                    "重置",
+                    palette.text_secondary,
+                    palette.bg_elevated,
+                    palette.border_hairline,
+                )
+                .clicked()
+                {
+                    monitor.low_battery_thresholds = vec![50.0, 30.0, 20.0, 10.0];
+                }
+                if labeled_button(
+                    ui,
+                    Icon::Plus,
+                    "添加",
+                    palette.text_primary,
+                    palette.bg_elevated,
+                    palette.border_hairline,
+                )
+                .clicked()
+                {
+                    monitor.low_battery_thresholds.push(10.0);
+                }
+            });
+        });
+        let mut remove = None;
+        ui.horizontal_wrapped(|ui| {
             for (index, tier) in monitor.low_battery_thresholds.iter_mut().enumerate() {
-                ui.push_id(index, |ui| {
-                    egui::Frame::new()
-                        .fill(palette.bg_elevated)
-                        .stroke(Stroke::new(1.0_f32, palette.border_hairline))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(6, 2))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.scope(|ui| {
-                                    ui.style_mut().override_text_style =
-                                        Some(egui::TextStyle::Monospace);
-                                    ui.add(
-                                        egui::DragValue::new(tier).range(0.0..=100.0).suffix("%"),
-                                    );
-                                });
-                                if icons::icon_button(
-                                    ui,
-                                    Icon::Close,
-                                    11.0,
-                                    18.0,
-                                    palette.text_secondary,
-                                    false,
-                                    Color32::TRANSPARENT,
-                                    palette.pill_bg(palette.accent_danger),
-                                    palette.accent_danger,
-                                    None,
-                                    "移除该阈值",
-                                )
-                                .clicked()
-                                {
-                                    remove = Some(index);
-                                }
-                            });
-                        });
-                });
-            }
-            if let Some(index) = remove {
-                monitor.low_battery_thresholds.remove(index);
-            }
-            if labeled_button(
-                ui,
-                Icon::Plus,
-                "添加",
-                palette.text_primary,
-                palette.bg_elevated,
-                palette.border_hairline,
-            )
-            .clicked()
-            {
-                monitor.low_battery_thresholds.push(10.0);
-            }
-            if labeled_button(
-                ui,
-                Icon::RotateCcw,
-                "重置",
-                palette.text_secondary,
-                palette.bg_elevated,
-                palette.border_hairline,
-            )
-            .clicked()
-            {
-                monitor.low_battery_thresholds = vec![50.0, 30.0, 20.0, 10.0];
+                if threshold_chip(ui, index, tier, palette) {
+                    remove = Some(index);
+                }
             }
         });
+        if let Some(index) = remove {
+            monitor.low_battery_thresholds.remove(index);
+        }
         ui.checkbox(&mut monitor.auto_safe_threshold, "自动安全阈值");
         ui.checkbox(&mut monitor.low_battery_only_on_outage, "仅停电时告警");
         number(
@@ -174,11 +220,16 @@ fn low_battery_card(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
             -1..=23,
             "",
         );
-    });
+    })
 }
 
-fn auto_shutdown_card(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette, now: f64) {
-    section(ui, palette, "自动安全关机", Some(Icon::Zap), |ui| {
+fn auto_shutdown_card(
+    ui: &mut Ui,
+    app: &mut Desktop,
+    palette: &ThemePalette,
+    now: f64,
+) -> Prepared {
+    prepare_section(ui, palette, "自动安全关机", Some(Icon::Zap), |ui| {
         let confirmation_seconds = app
             .config
             .monitor
@@ -285,11 +336,11 @@ fn auto_shutdown_card(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette, no
                 }
             });
         });
-    });
+    })
 }
 
-fn heartbeat_card(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
-    section(
+fn heartbeat_card(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) -> Prepared {
+    prepare_section(
         ui,
         palette,
         "UDP 心跳否决",
@@ -315,11 +366,11 @@ fn heartbeat_card(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
                 false,
             );
         },
-    );
+    )
 }
 
-fn web_card(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
-    section(
+fn web_card(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) -> Prepared {
+    prepare_section(
         ui,
         palette,
         "Web 局域网仪表板",
@@ -364,5 +415,5 @@ fn web_card(ui: &mut Ui, app: &mut Desktop, palette: &ThemePalette) {
                 }
             }
         },
-    );
+    )
 }
