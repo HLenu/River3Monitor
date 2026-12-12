@@ -188,9 +188,11 @@ jobs:
           gh api "repos/$repo/releases/tags/$tag" > release.json
           gh api "repos/$repo/commits/$tag" --jq .sha > commit.txt
           mkdir downloads
-          gh release download "$tag" --repo "$repo" --dir downloads \
-            --pattern 'River3Monitor-3.1.0-rc.5-setup.exe' \
-            --pattern 'river3-v3-windows-x86_64.zip' --pattern 'SHA256SUMS.txt'
+          for name in 'River3Monitor-3.1.0-rc.5-setup.exe' 'river3-v3-windows-x86_64.zip' 'SHA256SUMS.txt'; do
+            curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+              --proto '=https' --proto-redir '=https' --max-filesize 25000000 \
+              --output "downloads/$name" "https://github.com/$repo/releases/download/$tag/$name"
+          done
 
       - name: Check release, tag, asset IDs, lengths, SHA-256 and manifest
         shell: python
