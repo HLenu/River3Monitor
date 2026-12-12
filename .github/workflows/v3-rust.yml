@@ -7,6 +7,12 @@ on:
   pull_request:
     branches: ['main', 'v3-rust']
   workflow_dispatch:
+    inputs:
+      recheck_published_preview:
+        description: Verify the existing GitHub prerelease for the workspace version, without publishing
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -63,14 +69,19 @@ jobs:
           ./rust/packaging/tests/release.ps1
           ./rust/packaging/tests/contracts.ps1
 
-      - name: Describe the Windows review hold
+      - name: Check pending review classification with fixtures
+        shell: pwsh
+        run: ./.github/scripts/Test-WindowsPreview.ps1
+
+      - name: Report pending Windows QA and verify any published preview
         if: vars.RIVER3_WINDOWS_QA_APPROVED_SHA != github.sha
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && github.token || '' }}
+          RECHECK_PUBLIC_PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.recheck_published_preview }}
         run: |
-          'Windows binary QA pending independent review of the reported 360 alert. No Windows test executable, installer, or release asset produced by this job.' >> $env:GITHUB_STEP_SUMMARY
-          if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            throw 'Tag is on hold. Do not publish unverified binaries.'
-          }
+          $recheck = $env:RECHECK_PUBLIC_PREVIEW -eq 'true'
+          ./.github/scripts/Assert-WindowsPreview.ps1 -RecheckPublishedPreview:$recheck
 
       - name: Run approved Windows QA only on the reviewed revision
         if: vars.RIVER3_WINDOWS_QA_APPROVED_SHA == github.sha && github.event_name != 'pull_request'
